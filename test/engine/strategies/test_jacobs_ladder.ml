@@ -2508,7 +2508,8 @@ let test_position_startup_replay_records_no_credit () =
     bool
     "startup replay records no pending buy credit"
     true
-    (state.buy_credits_since_balance = [])
+    (state.buy_credits_since_balance = []);
+  check bool "startup replay does not owe a buy rung" false state.buy_rung_owed
 ;;
 
 let test_position_replayed_uuid_fill_not_rebooked () =
@@ -7587,6 +7588,59 @@ let test_terminal_buy_not_readopted_on_skip () =
     (Hashtbl.mem state.feed_buy_index "ghost-buy")
 ;;
 
+let test_buy_fill_steps_next_rung_below_fill () =
+  (* A fill at 99 while the book still says 100 (stale/wide IEX quote) must place the
+     replacement at 99 - 1% = 98.01, not re-arm 100 - 1% = 99 and refill the same rung. *)
+  let open Dio_strategies.Strategy_api in
+  let asset =
+    { exchange = "kraken"
+    ; symbol = "RUNG_STEP/USD"
+    ; qty = "1.0"
+    ; grid_interval = 1.0
+    ; sell_mult = "1.0"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0
+    ; taker_fee = None
+    ; accumulation_buffer = 0.0
+    ; base_accumulation = false
+    ; sell_levels_persistence = false
+    }
+  in
+  let plan symbol owed =
+    let state = get_strategy_state symbol in
+    state.exchange_id <- "kraken";
+    state.grid_qty <- 1.0;
+    state.capital_low <- false;
+    state.just_filled_buy <- false;
+    state.buy_rung_owed <- owed;
+    state.last_buy_fill_price <- Some 99.0;
+    state.resuming_after_balance_flag <- false;
+    state.cached_round_price <- (fun p -> Float.round (p *. 100.0) /. 100.0);
+    Hashtbl.reset state.evicted_orders;
+    Hashtbl.reset state.amend_cooldowns;
+    Sell_orders.clear state.open_sell_orders;
+    buy_place_plan
+      ~state
+      ~now:100.0
+      ~asset:{ asset with symbol }
+      ~bid_price:100.0
+      ~ask_price:100.0
+      ~quote_balance:1000.0
+      ~oracle_halted:false
+      ~cycle:1
+      ~locked_in_buys:0.0
+      ~closest_sell_order_initial:None
+  in
+  let stepped = plan "RUNG_OWED/USD" true in
+  check
+    (float 1e-6)
+    "replacement rung is one grid interval below the fill"
+    98.01
+    stepped.bp_price;
+  let book_only = plan "RUNG_FREE/USD" false in
+  check (float 1e-6) "without an owed fill the book sets the rung" 99.0 book_only.bp_price
+;;
+
 let test_evicted_buy_does_not_block_fresh_buy () =
   (* A venue-confirmed terminal BUY eviction must not latch the wash-trade buy block: only
      an evicted sell is a crossing hazard. Before this, any eviction deferred the fresh
@@ -9418,6 +9472,10 @@ let () =
             "terminal buy is purged and not re-adopted on a skip"
             `Quick
             test_terminal_buy_not_readopted_on_skip
+        ; test_case
+            "a buy fill steps the next rung below the fill"
+            `Quick
+            test_buy_fill_steps_next_rung_below_fill
         ; test_case
             "evicted buy does not block a fresh buy"
             `Quick

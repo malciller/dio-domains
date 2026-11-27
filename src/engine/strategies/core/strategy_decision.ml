@@ -267,6 +267,18 @@ let buy_place_plan
       min buy_price (floor_for_sell companion_sell_price))
     else buy_price
   in
+  (* A filled rung is replaced below its fill: the live book alone can re-arm the same
+     price (stale/wide quote) and refill one rung until the exposure cap. *)
+  let buy_price =
+    if state.buy_rung_owed
+    then (
+      match state.last_buy_fill_price with
+      | Some fill_p when fill_p > 0.0 ->
+        let step = fill_p *. (grid_interval /. 100.0) in
+        min buy_price (state.cached_round_price (fill_p -. step))
+      | _ -> buy_price)
+    else buy_price
+  in
   Strategy_state.sub_stop state Strategy_state.Bplan_price _bp_price;
   let qty = order_qty ~price:buy_price ~exchange:asset.exchange state in
   let quote_needed = ask_price *. qty in

@@ -240,6 +240,10 @@ type strategy_state =
          (retry-until-placed) until it is placed or verified nothing-to-sell. Also armed
          on a buy placement whose sell could not be placed, so the non-accrued inventory
          is sold once the transient blocker clears. *)
+  ; mutable buy_rung_owed : bool
+      (* true until the rung of the last buy fill is replaced: the next buy must rest at
+         least one grid interval below the fill. A frozen or wide book otherwise re-arms
+         the same price and fills one rung until the exposure cap. *)
   ; mutable force_buy_reanchor : bool
       (* true when the sizing source (capital oracle) materialized the strategy or
          published a changed grid_interval: the buy-trailing leg rechecks the resting buy
@@ -731,6 +735,7 @@ let rec get_strategy_state asset_symbol =
       ; last_buy_attempted_insufficient = false
       ; resuming_after_balance_flag = false
       ; just_filled_buy = false
+      ; buy_rung_owed = false
       ; force_buy_reanchor = false
       ; reserved_quote = 0.0
       ; tif_recovery_pending = false

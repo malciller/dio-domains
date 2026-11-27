@@ -19,6 +19,10 @@ let section = "alpaca_orderbook"
     book is not replaced by a zero-spread print. *)
 let trade_tob_fallback_s = 60.0
 
+(** A cached top-of-book older than this is not a price (thin name, wedged feed); fall
+    back to the position mark. Matches the quiet-market safety tick. *)
+let quote_max_age_s = 300.0
+
 (** Arrival clock for the quote/print/mark staleness gate. Tests advance it to exercise
     the extended-hours fallback without sleeping. *)
 let arrival_clock = ref (fun () -> Unix.gettimeofday ())
@@ -108,6 +112,9 @@ module SymbolStore = struct
     ; ask_sz : float
     ; valid : bool
     ; ts : float (** venue timestamp of the last quote or print that set this book *)
+    ; data_at : float
+    (** arrival of the last quote, promoted print, or mark; unlike [quote_at] it advances
+        on promotions, so a stale cached quote can be rejected. *)
     ; quote_at : float
     (** wall-clock arrival of the last quote. Promotion is gated on this, not [ts]: a
         quiet symbol's quote timestamp stays old while the quote itself is current, which
@@ -162,6 +169,7 @@ module SymbolStore = struct
           ; ask_sz = 0.0
           ; valid = false
           ; ts = 0.0
+          ; data_at = 0.0
           ; quote_at = 0.0
           }
     ; mutex = Mutex.create ()
@@ -185,6 +193,7 @@ module SymbolStore = struct
         ; ask_px = price
         ; ask_sz = 0.0
         ; valid = true
+        ; data_at = now
         }
       in
       if not (Atomic.compare_and_set t.tob prev next)
@@ -228,6 +237,7 @@ module SymbolStore = struct
       in
       t.session <- observe_session t.session ~price:px ~volume:0.0 ~at:q.timestamp;
       let prev_pos = (Atomic.get t.tob).pos in
+      let now = now_s () in
       let cache =
         { pos = prev_pos + 1
         ; bid_px
@@ -236,7 +246,8 @@ module SymbolStore = struct
         ; ask_sz
         ; valid = q.bid_price > 0.0 || q.ask_price > 0.0
         ; ts = q.timestamp
-        ; quote_at = now_s ()
+        ; data_at = now
+        ; quote_at = now
         }
       in
       Mutex.unlock t.mutex;
@@ -312,7 +323,7 @@ module SymbolStore = struct
 
   let get_best_bid_ask t =
     let c = Atomic.get t.tob in
-    if c.valid
+    if c.valid && now_s () -. c.data_at <= quote_max_age_s
     then Some (c.bid_px, c.bid_sz, c.ask_px, c.ask_sz)
     else (
       match Alpaca_balances.get_position_price t.symbol with
@@ -322,7 +333,7 @@ module SymbolStore = struct
 
   let get_best_bid_ask_into t (buf : float array) =
     let c = Atomic.get t.tob in
-    if c.valid
+    if c.valid && now_s () -. c.data_at <= quote_max_age_s
     then (
       buf.(0) <- c.bid_px;
       buf.(1) <- c.bid_sz;

@@ -211,6 +211,7 @@ let handle_order_acknowledged ~now asset_symbol order_id side price =
      Hashtbl.remove state.evicted_orders order_id;
      state.last_buy_order_id <- Some order_id;
      state.last_buy_order_price <- Some price;
+     state.buy_rung_owed <- false;
      state.inflight_buy <- false;
      state.inflight_amend_buy <- false;
      state.last_buy_attempted_insufficient <- false;
@@ -798,7 +799,9 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
           asset_symbol
       else (
         state.last_buy_order_id <- None;
-        state.last_buy_order_price <- None);
+        state.last_buy_order_price <- None;
+        (* Startup replay rebuilds history; only a live fill owes a new rung. *)
+        if not state.startup_replay then state.buy_rung_owed <- true);
       (* The fill created base that needs its own sell rung even when the order was
          superseded by an amendment: skipping this latch treats that base as excess
          inventory, so the sweep amends the top rung instead of laddering. Only the
@@ -926,6 +929,8 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
        if acc_qty > 0.0 && not state.startup_replay
        then ignore (Strategy_lifecycle.consume_buy_credits ~state ~qty:acc_qty);
        state.last_sell_fill_qty <- Some acc_qty;
+       (* A sell lets the ladder re-enter above the last buy fill. *)
+       state.buy_rung_owed <- false;
        (* Spec-aligned sell fill: profit is measured against the buy lots the fill
           consumes. Accumulation happens on the bought side (the profit-gated skim on the
           buy fill), so a 1:1 sell credits quote only. *)
@@ -1506,8 +1511,8 @@ let handle_order_amendment_failed ~now asset_symbol order_id side reason =
          | Some target_id when target_id = order_id ->
            Logging.info_f
              ~section
-             "Amendment failed for buy order %s: %s. Keeping tracking; the next book event \
-              retries if still warranted."
+             "Amendment failed for buy order %s: %s. Keeping tracking; the next book \
+              event retries if still warranted."
              order_id
              reason
          | _ -> ())

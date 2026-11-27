@@ -118,6 +118,24 @@ let test_grid_spread_cap_governs_the_mid () =
   check_book sym (Some (109.9, 10.0, 110.1, 10.0))
 ;;
 
+let test_stale_quote_is_not_served () =
+  (* A cached quote older than the max age is not a price: a thin name whose venue stopped
+     quoting must fall back rather than re-arm the same rung forever. *)
+  let sym = "T_TOO_OLD" in
+  let clock = ref 1_000.0 in
+  Alpaca.Orderbook.set_arrival_clock_for_test (fun () -> !clock);
+  handle (quote_msg sym 140.0 141.0 "2026-01-02T15:00:00Z");
+  check_book sym (Some (140.0, 10.0, 141.0, 10.0));
+  clock := 1_301.0;
+  let got = Alpaca.Orderbook.get_best_bid_ask sym in
+  Alcotest.check
+    Alcotest.bool
+    "a quote older than the max age is not used"
+    true
+    (got <> Some (140.0, 10.0, 141.0, 10.0));
+  Alpaca.Orderbook.set_arrival_clock_for_test Unix.gettimeofday
+;;
+
 let test_quiet_quote_stamp_still_wins () =
   (* A quiet symbol's quote carries an old venue timestamp but is the current NBBO and
      just arrived. It must not be replaced by a print or the position mark. *)
@@ -212,6 +230,10 @@ let () =
             "print promotes once the quote stream stops"
             `Quick
             test_print_promotes_after_the_quote_goes_stale
+        ; Alcotest.test_case
+            "a stale cached quote is not used"
+            `Quick
+            test_stale_quote_is_not_served
         ; Alcotest.test_case
             "a quiet quote stamp is not replaced by a print"
             `Quick
