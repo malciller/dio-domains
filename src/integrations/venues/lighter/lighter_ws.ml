@@ -33,6 +33,7 @@ type connection_state =
   ; pong_condition : unit Lwt_condition.t
   ; connected_at : float ref
   ; frames_since_connect : int ref
+  ; mutable conn_generation : int
   }
 
 let create_connection_state () =
@@ -44,6 +45,7 @@ let create_connection_state () =
   ; pong_condition = Lwt_condition.create ()
   ; connected_at = ref 0.0
   ; frames_since_connect = ref 0
+  ; conn_generation = 0
   }
 ;;
 
@@ -998,7 +1000,7 @@ let data_frame content =
      | None -> false)
 ;;
 
-let handle_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
+let dispatch_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
   match frame.Websocket.Frame.opcode with
   | Websocket.Frame.Opcode.Text ->
     Concurrency.Tick_event_bus.publish_tick ();
@@ -1106,6 +1108,14 @@ let handle_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
 [@@ocaml.doc " Dispatches one WS frame by opcode and message type. "]
 ;;
 
+(** Drops frames from a superseded connection: their Close/error side effects would
+    otherwise clear the replacement's state. *)
+let handle_frame ~generation ~state ~on_heartbeat frame =
+  if generation = state.conn_generation
+  then dispatch_frame ~state ~on_heartbeat frame
+  else Lwt.return_unit
+;;
+
 let close_state state label =
   Lwt_mutex.with_lock state.connection_mutex (fun () ->
     match !(state.active_connection) with
@@ -1119,6 +1129,18 @@ let close_state state label =
   | Some conn ->
     Logging.info_f ~section "Closing %s Lighter WebSocket connection" label;
     Lwt.catch (fun () -> Ws_lwt.close_transport conn) (fun _ -> Lwt.return_unit)
+;;
+
+(** Clears the leg only if [generation] is still the current incarnation. Returns [false]
+    for a superseded reader, which must not report a failure against the replacement. *)
+let release_if_current state generation =
+  Lwt_mutex.with_lock state.connection_mutex (fun () ->
+    if state.conn_generation = generation
+    then (
+      state.active_connection := None;
+      Atomic.set state.is_connected_ref false;
+      Lwt.return true)
+    else Lwt.return false)
 ;;
 
 let connect_one
@@ -1145,6 +1167,29 @@ let connect_one
     connect_host
     connect_port
     tls_host;
+  (* Steal and close the previous incarnation before dialing. The supervisor reconnects
+     only a leg it has declared dead, so a socket still held here is stale. *)
+  Lwt_mutex.with_lock state.connection_mutex (fun () ->
+    state.conn_generation <- state.conn_generation + 1;
+    let my_gen = state.conn_generation in
+    let old = !(state.active_connection) in
+    state.active_connection := None;
+    Atomic.set state.is_connected_ref false;
+    Lwt.return (my_gen, old))
+  >>= fun (my_gen, old) ->
+  (match old with
+   | None -> Lwt.return_unit
+   | Some old ->
+     Lwt.catch
+       (fun () -> Lwt_unix.with_timeout 2.0 (fun () -> Ws_lwt.close_transport old))
+       (fun exn ->
+         Logging.debug_f
+           ~section
+           "[%s] Closing previous socket failed: %s"
+           label
+           (Printexc.to_string exn);
+         Lwt.return_unit))
+  >>= fun () ->
   Lwt.catch
     (fun () ->
       let ctx = Ws_lwt.resolve_ctx () in
@@ -1158,15 +1203,32 @@ let connect_one
       >>= fun (conn, dialed_ip) ->
       Logging.info_f ~section "[%s] WebSocket established via %s" label dialed_ip;
       Lwt_mutex.with_lock state.connection_mutex (fun () ->
-        state.active_connection := Some conn;
-        Atomic.set state.is_connected_ref true;
-        state.connected_at := Unix.gettimeofday ();
-        state.frames_since_connect := 0;
-        if state == private_state then Atomic.set private_stream_confirmed false;
-        Lwt_condition.broadcast state.connected_wakeup ();
-        Lwt.return_unit)
+        let current = state.conn_generation = my_gen in
+        if current
+        then (
+          state.active_connection := Some conn;
+          Atomic.set state.is_connected_ref true;
+          state.connected_at := Unix.gettimeofday ();
+          state.frames_since_connect := 0;
+          if state == private_state then Atomic.set private_stream_confirmed false;
+          Lwt_condition.broadcast state.connected_wakeup ());
+        Lwt.return current)
+      >>= fun current ->
+      (if current
+       then (
+         on_connected ();
+         Lwt.return_unit)
+       else (
+         (* Superseded while the handshake was in flight: publish nothing. *)
+         Logging.debug_f
+           ~section
+           "[%s] Handshake superseded (gen %d); closing the new socket"
+           label
+           my_gen;
+         Lwt.catch
+           (fun () -> Lwt_unix.with_timeout 2.0 (fun () -> Ws_lwt.close_transport conn))
+           (fun _ -> Lwt.return_unit)))
       >>= fun () ->
-      on_connected ();
       (* A leg that never produced data is dropped here; the supervisor retries the
          connect and the replay. *)
       Lwt.async (fun () ->
@@ -1201,7 +1263,7 @@ let connect_one
         Concurrency.Lwt_util.consume_stream_s
           (fun frame ->
             Lwt.catch
-              (fun () -> handle_frame ~state ~on_heartbeat frame)
+              (fun () -> handle_frame ~generation:my_gen ~state ~on_heartbeat frame)
               (fun exn ->
                 Logging.error_f
                   ~section
@@ -1219,41 +1281,43 @@ let connect_one
               ~section
               "[%s] WebSocket connection closed (End_of_file)"
               label;
-            Lwt_mutex.with_lock state.connection_mutex (fun () ->
-              state.active_connection := None;
-              Atomic.set state.is_connected_ref false;
-              Lwt.return_unit)
-            >>= fun () ->
+            release_if_current state my_gen
+            >>= fun current ->
             Lwt.catch (fun () -> Ws_lwt.close_transport conn) (fun _ -> Lwt.return_unit)
             >>= fun () ->
-            Lwt.fail_with ("[" ^ label ^ "] Connection closed unexpectedly (End_of_file)")
+            if not current
+            then Lwt.return_unit
+            else
+              Lwt.fail_with
+                ("[" ^ label ^ "] Connection closed unexpectedly (End_of_file)")
           | exn ->
             Logging.debug_f
               ~section
               "[%s] WebSocket read error: %s"
               label
               (Printexc.to_string exn);
-            Lwt_mutex.with_lock state.connection_mutex (fun () ->
-              state.active_connection := None;
-              Atomic.set state.is_connected_ref false;
-              Lwt.return_unit)
-            >>= fun () ->
+            release_if_current state my_gen
+            >>= fun current ->
             Lwt.catch (fun () -> Ws_lwt.close_transport conn) (fun _ -> Lwt.return_unit)
-            >>= fun () -> Lwt.fail exn)
+            >>= fun () -> if not current then Lwt.return_unit else Lwt.fail exn)
       >>= fun () ->
-      Lwt_mutex.with_lock state.connection_mutex (fun () ->
-        state.active_connection := None;
-        Atomic.set state.is_connected_ref false;
-        Lwt.return_unit)
-      >>= fun () ->
+      release_if_current state my_gen
+      >>= fun current ->
       Lwt.catch (fun () -> Ws_lwt.close_transport conn) (fun _ -> Lwt.return_unit)
-      >>= fun () -> Lwt.fail_with ("[" ^ label ^ "] WebSocket closed by server"))
+      >>= fun () ->
+      if not current
+      then Lwt.return_unit
+      else Lwt.fail_with ("[" ^ label ^ "] WebSocket closed by server"))
     (fun exn ->
       let error_msg = Printexc.to_string exn in
       Logging.debug_f ~section "[%s] WebSocket connection error: %s" label error_msg;
-      Atomic.set state.is_connected_ref false;
-      on_failure error_msg;
-      Lwt.return_unit)
+      release_if_current state my_gen
+      >>= fun current ->
+      if not current
+      then Lwt.return_unit
+      else (
+        on_failure error_msg;
+        Lwt.return_unit))
 [@@ocaml.doc
   " Connects one leg and reads frames until the transport dies. Calls [on_failure] before\n\
   \    returning, so the supervisor owns the retry and backoff. "]

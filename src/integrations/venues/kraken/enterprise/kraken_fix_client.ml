@@ -859,6 +859,39 @@ let teardown ?(notify = true) st conn reason =
     | None -> ())
 ;;
 
+(** Drops whatever session is live before a supervisor-driven reconnect. The supervisor
+    re-invokes [connect_and_monitor] only after marking this connection failed, so a
+    session still held here is stale; parking on it left a mute FIX session (TCP open, no
+    data) failed forever. Time-boxed because a wedged channel can stall [Lwt_io.close]. *)
+let drop_stale_session () =
+  Lwt_mutex.with_lock state.mutex (fun () ->
+    match state.conn with
+    | None ->
+      state.connecting <- false;
+      Lwt.return_none
+    | Some conn ->
+      state.conn <- None;
+      state.logged_on <- false;
+      state.connecting <- false;
+      state.connection_generation <- state.connection_generation + 1;
+      state.resend_requested_for <- None;
+      state.replay_window <- None;
+      Hashtbl.reset state.out_of_order;
+      Atomic.set state.connected false;
+      Lwt_condition.broadcast state.logged_on_signal ();
+      Lwt_condition.broadcast state.session_closed ();
+      Lwt.return_some conn)
+  >>= function
+  | None -> Lwt.return_unit
+  | Some conn ->
+    fail_all_pending "FIX session superseded by reconnect";
+    Lwt.catch
+      (fun () ->
+        Lwt_unix.with_timeout 2.0 (fun () ->
+          Lwt.join [ Lwt_io.close conn.ic; Lwt_io.close conn.oc ]))
+      (fun _ -> Lwt.return_unit)
+;;
+
 (** Establishes one session and blocks until it dies. The supervisor re-invokes this after
     the returned promise resolves, exactly as it does for the WebSocket transport. *)
 let connect_and_monitor ~token:_ ~on_failure ~on_connected =
@@ -866,20 +899,20 @@ let connect_and_monitor ~token:_ ~on_failure ~on_connected =
   | None ->
     Lwt.fail_with "Kraken FIX credentials are missing; cannot start the FIX session"
   | Some cfg ->
+    drop_stale_session ()
+    >>= fun () ->
     Lwt_mutex.with_lock state.mutex (fun () ->
       state.on_failure <- Some on_failure;
-      if state.conn <> None
-      then Lwt.return `Already
-      else if state.connecting
+      if state.connecting
       then Lwt.return `Wait
       else (
         state.connecting <- true;
         Lwt.return `Connect))
     >>= (function
-     | `Already | `Wait ->
-       (* A redundant attempt: a session is already up or being established. Park until it
-          goes away rather than resolving the supervisor's connect function now, which it
-          would read as an unexpected completion and turn into another restart. *)
+     | `Wait ->
+       (* Another caller is already establishing a session. Park rather than resolving the
+          supervisor's connect function now, which it would read as an unexpected
+          completion and turn into another restart. *)
        let rec wait_for_close () =
          if state.conn = None && not state.connecting
          then Lwt.return_unit

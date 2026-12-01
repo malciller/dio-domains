@@ -41,6 +41,10 @@ let wait_for_connected () =
 let active_connection = ref None
 let connection_mutex = Lwt_mutex.create ()
 
+(** Incarnation counter. A supervisor reconnect steals and bumps it, so a reader left
+    parked on the previous socket cannot unpublish or broadcast into its replacement. *)
+let conn_generation = ref 0
+
 let signal_new_data () = Concurrency.Exchange_wakeup.signal_all ()
 [@@ocaml.doc
   " Broadcasts to [Concurrency.Exchange_wakeup] to unblock domain workers waiting on\n\
@@ -647,7 +651,7 @@ let note_dropped_book () =
 
 let get_dropped_book_frames () = Atomic.get dropped_book_frames
 
-let handle_frame ~on_heartbeat (frame : Websocket.Frame.t) =
+let dispatch_frame ~on_heartbeat (frame : Websocket.Frame.t) =
   match frame.Websocket.Frame.opcode with
   | Websocket.Frame.Opcode.Text ->
     Concurrency.Tick_event_bus.publish_tick ();
@@ -771,6 +775,27 @@ let handle_frame ~on_heartbeat (frame : Websocket.Frame.t) =
   \    Close frames trigger connection teardown and subscriber cleanup. "]
 ;;
 
+(** Drops frames from a superseded connection: their Close/error side effects would fail
+    the replacement's pending requests and close its subscribers. *)
+let handle_frame ~generation ~on_heartbeat frame =
+  if generation = !conn_generation
+  then dispatch_frame ~on_heartbeat frame
+  else Lwt.return_unit
+;;
+
+(** Clears connection state only if [generation] is still the current incarnation. Returns
+    [false] for a superseded reader, which must not fail the replacement's pending
+    requests or close its subscribers. *)
+let release_if_current generation =
+  Lwt_mutex.with_lock connection_mutex (fun () ->
+    if !conn_generation = generation
+    then (
+      active_connection := None;
+      Atomic.set is_connected_ref false;
+      Lwt.return true)
+    else Lwt.return false)
+;;
+
 let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
   let base_url =
     if testnet then "api.hyperliquid-testnet.xyz" else "api.hyperliquid.xyz"
@@ -780,6 +805,29 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
   let port = 443 in
   Logging.debug_f ~section "Connecting to Hyperliquid WebSocket: %s" url;
   let uri = Uri.of_string url in
+  (* Steal and close the previous incarnation before dialing. The supervisor reconnects
+     only a connection it has declared dead, so a socket still held here is stale; leaving
+     it open lets its reader keep dispatching into the replacement's state. *)
+  Lwt_mutex.with_lock connection_mutex (fun () ->
+    incr conn_generation;
+    let my_gen = !conn_generation in
+    let old = !active_connection in
+    active_connection := None;
+    Atomic.set is_connected_ref false;
+    Lwt.return (my_gen, old))
+  >>= fun (my_gen, old) ->
+  (match old with
+   | None -> Lwt.return_unit
+   | Some old ->
+     Lwt.catch
+       (fun () -> Lwt_unix.with_timeout 2.0 (fun () -> Ws_lwt.close_transport old))
+       (fun exn ->
+         Logging.debug_f
+           ~section
+           "Closing previous WebSocket failed: %s"
+           (Printexc.to_string exn);
+         Lwt.return_unit))
+  >>= fun () ->
   Lwt.catch
     (fun () ->
       let ctx = Ws_lwt.resolve_ctx () in
@@ -792,14 +840,31 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
       >>= fun (conn, dialed_ip) ->
       Logging.info_f ~section "WebSocket established via %s" dialed_ip;
       Lwt_mutex.with_lock connection_mutex (fun () ->
-        active_connection := Some conn;
-        Atomic.set is_connected_ref true;
-        if Lwt_mvar.is_empty connected_wakeup
-        then Lwt.async (fun () -> Lwt_mvar.put connected_wakeup ());
-        Lwt.return_unit)
+        let current = !conn_generation = my_gen in
+        if current
+        then (
+          active_connection := Some conn;
+          Atomic.set is_connected_ref true;
+          if Lwt_mvar.is_empty connected_wakeup
+          then Lwt.async (fun () -> Lwt_mvar.put connected_wakeup ()));
+        Lwt.return current)
+      >>= fun current ->
+      (if current
+       then (
+         on_connected ();
+         reset_ping_failures ();
+         Lwt.return_unit)
+       else (
+         (* Superseded while the handshake was in flight: publish nothing and close the
+            socket so it cannot keep a second session alive on the venue. *)
+         Logging.debug_f
+           ~section
+           "WebSocket handshake superseded (gen %d); closing the new socket"
+           my_gen;
+         Lwt.catch
+           (fun () -> Lwt_unix.with_timeout 2.0 (fun () -> Ws_lwt.close_transport conn))
+           (fun _ -> Lwt.return_unit)))
       >>= fun () ->
-      on_connected ();
-      reset_ping_failures ();
       let stream =
         Lwt_stream.from (fun () ->
           if not (Atomic.get is_connected_ref)
@@ -814,7 +879,7 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
       let process_frame frame =
         Lwt.async (fun () ->
           Lwt.catch
-            (fun () -> handle_frame ~on_heartbeat frame)
+            (fun () -> handle_frame ~generation:my_gen ~on_heartbeat frame)
             (fun exn ->
               Logging.error_f
                 ~section
@@ -834,41 +899,45 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
             Logging.debug_f
               ~section
               "WebSocket connection closed unexpectedly (End_of_file)";
-            Lwt_mutex.with_lock connection_mutex (fun () ->
-              active_connection := None;
-              Atomic.set is_connected_ref false;
-              Lwt.return_unit)
-            >>= fun () ->
-            fail_all_pending "Connection closed unexpectedly (End_of_file)";
-            close_all_subscribers ();
-            Lwt.fail_with "Connection closed unexpectedly (End_of_file)"
+            release_if_current my_gen
+            >>= fun current ->
+            if not current
+            then Lwt.return_unit
+            else (
+              fail_all_pending "Connection closed unexpectedly (End_of_file)";
+              close_all_subscribers ();
+              Lwt.fail_with "Connection closed unexpectedly (End_of_file)")
           | exn ->
             Logging.debug_f ~section "WebSocket read error: %s" (Printexc.to_string exn);
-            Lwt_mutex.with_lock connection_mutex (fun () ->
-              active_connection := None;
-              Atomic.set is_connected_ref false;
-              Lwt.return_unit)
-            >>= fun () ->
-            fail_all_pending (Printexc.to_string exn);
-            close_all_subscribers ();
-            Lwt.fail exn)
+            release_if_current my_gen
+            >>= fun current ->
+            if not current
+            then Lwt.return_unit
+            else (
+              fail_all_pending (Printexc.to_string exn);
+              close_all_subscribers ();
+              Lwt.fail exn))
       >>= fun () ->
-      Lwt_mutex.with_lock connection_mutex (fun () ->
-        active_connection := None;
-        Atomic.set is_connected_ref false;
-        Lwt.return_unit)
-      >>= fun () ->
-      fail_all_pending "WebSocket closed by server";
-      close_all_subscribers ();
-      Lwt.fail_with "WebSocket closed by server")
+      release_if_current my_gen
+      >>= fun current ->
+      if not current
+      then Lwt.return_unit
+      else (
+        fail_all_pending "WebSocket closed by server";
+        close_all_subscribers ();
+        Lwt.fail_with "WebSocket closed by server"))
     (fun exn ->
       let error_msg = Printexc.to_string exn in
       Logging.debug_f ~section "WebSocket connection error: %s" error_msg;
-      Atomic.set is_connected_ref false;
-      fail_all_pending error_msg;
-      close_all_subscribers ();
-      on_failure error_msg;
-      Lwt.return_unit)
+      release_if_current my_gen
+      >>= fun current ->
+      if not current
+      then Lwt.return_unit
+      else (
+        fail_all_pending error_msg;
+        close_all_subscribers ();
+        on_failure error_msg;
+        Lwt.return_unit))
 [@@ocaml.doc
   " Establishes a TLS WebSocket connection to the Hyperliquid API. Resolves the hostname,\n\
   \    connects via TLS, then enters a read loop that dispatches frames through\n\
@@ -879,6 +948,8 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
 
 let close () : unit Lwt.t =
   Lwt_mutex.with_lock connection_mutex (fun () ->
+    (* Invalidate the live reader before releasing the socket. *)
+    incr conn_generation;
     match !active_connection with
     | None -> Lwt.return None
     | Some conn ->

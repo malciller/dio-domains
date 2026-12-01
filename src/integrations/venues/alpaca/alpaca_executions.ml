@@ -393,6 +393,12 @@ let sse_active = Atomic.make false
 let last_activity = ref 0.0
 let last_event_id : string option Atomic.t = Atomic.make None
 
+(** Bumped per connect. A superseded stream stops consuming and must not clear
+    [sse_active] or report failure against its replacement. *)
+let stream_generation = Atomic.make 0
+
+exception Stream_superseded
+
 (** Startup backfill window (15 min): the first connect requests events since now - 15min
     so a short restart loses no fills; later reconnects resume from [last_event_id].
     Replayed fills are safe (per-order high-water guard). *)
@@ -956,7 +962,7 @@ let strip_trailing_cr s =
 (** Consumes the SSE body until EOF. A blank line dispatches the accumulated [data:]
     payload; every line (including [:] comment heartbeats) refreshes [last_activity] and
     the supervisor heartbeat. *)
-let consume_event_stream ~on_heartbeat body =
+let consume_event_stream ~on_heartbeat ~generation body =
   let stream = Cohttp_lwt.Body.to_stream body in
   let line_buf = Buffer.create 1024 in
   let data_buf = Buffer.create 512 in
@@ -1010,7 +1016,11 @@ let consume_event_stream ~on_heartbeat body =
   in
   (* Chained [Lwt_stream.get] retains one Lwt node per chunk; [consume_stream] spawns each
      iteration instead. *)
-  Concurrency.Lwt_util.consume_stream (fun chunk -> scan chunk 0 0) stream
+  Concurrency.Lwt_util.consume_stream
+    (fun chunk ->
+      if Atomic.get stream_generation <> generation then raise Stream_superseded;
+      scan chunk 0 0)
+    stream
   >>= fun () ->
   dispatch ();
   Lwt.return_unit
@@ -1020,6 +1030,7 @@ let consume_event_stream ~on_heartbeat body =
     [on_connected] once the response is 2xx, [on_failure] on end/error; reconnection is
     owned by the supervisor, which resumes from [last_event_id]. *)
 let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat =
+  let my_gen = Atomic.fetch_and_add stream_generation 1 + 1 in
   Lwt.catch
     (fun () ->
       let uri = events_uri () in
@@ -1040,6 +1051,8 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat =
              (Printf.sprintf
                 "Alpaca trade events stream HTTP %s"
                 (Cohttp.Code.string_of_status status)))
+      else if Atomic.get stream_generation <> my_gen
+      then Lwt.return_unit
       else (
         Atomic.set sse_active true;
         last_activity := Unix.gettimeofday ();
@@ -1050,18 +1063,24 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat =
           (Uri.to_string uri);
         bootstrap_open_orders ()
         >>= fun () ->
-        consume_event_stream ~on_heartbeat body
+        consume_event_stream ~on_heartbeat ~generation:my_gen body
         >>= fun () ->
-        Atomic.set sse_active false;
-        Logging.warn_f ~section "Alpaca trade events stream ended; reconnecting";
-        on_failure "trade events stream ended";
-        Lwt.return_unit))
+        if Atomic.get stream_generation <> my_gen
+        then Lwt.return_unit
+        else (
+          Atomic.set sse_active false;
+          Logging.warn_f ~section "Alpaca trade events stream ended; reconnecting";
+          on_failure "trade events stream ended";
+          Lwt.return_unit)))
     (fun exn ->
-      Atomic.set sse_active false;
-      let err = Printexc.to_string exn in
-      Logging.debug_f ~section "Alpaca trade events stream disconnected: %s" err;
-      on_failure err;
-      Lwt.return_unit)
+      if Atomic.get stream_generation <> my_gen
+      then Lwt.return_unit
+      else (
+        Atomic.set sse_active false;
+        let err = Printexc.to_string exn in
+        Logging.debug_f ~section "Alpaca trade events stream disconnected: %s" err;
+        on_failure err;
+        Lwt.return_unit))
 ;;
 
 (** Connectivity probe for the supervised monitor loop. SSE has no protocol ping, so there

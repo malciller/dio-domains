@@ -143,6 +143,7 @@ let test_sse_stream_parses_frames () =
   Lwt_main.run
     (Alpaca.Executions.consume_event_stream
        ~on_heartbeat:(fun () -> incr heartbeats)
+       ~generation:(Atomic.get Alpaca.Executions.stream_generation)
        body);
   (* Trade events are parsed on the venue's parse domain; wait for both to land. *)
   let rec wait n =

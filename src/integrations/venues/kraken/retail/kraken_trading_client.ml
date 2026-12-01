@@ -561,10 +561,22 @@ let ensure_connection ?on_failure ?on_connected token =
        (match on_connected with
         | Some f -> f ()
         | None -> ());
-       (* Block on reader_done to keep this promise alive for the supervisor.
-          Lwt_condition.wait creates a fresh promise each invocation, avoiding forwarding
-          chain accumulation. *)
-       Lwt_condition.wait reader_done
+       (* Wait on this generation's reader. A bare [reader_done] wait can be woken by a
+          superseded reader and would resolve this promise while the socket is live. *)
+       let rec await_reader_done () =
+         Lwt_mutex.with_lock state.mutex (fun () ->
+           Lwt.return (state.connection_generation <> generation))
+         >>= fun gone ->
+         if gone
+         then Lwt.return_unit
+         else
+           Lwt.pick
+             [ (Lwt_condition.wait reader_done >|= fun () -> ())
+             ; (Lwt_unix.sleep 1.0 >|= fun () -> ())
+             ]
+           >>= await_reader_done
+       in
+       await_reader_done ()
        >>= fun () ->
        Logging.warn_f
          ~section
@@ -863,16 +875,14 @@ let init token : unit Lwt.t =
   ensure_connection token
 ;;
 
-let connect_and_monitor token ~on_failure ~on_connected =
-  start_periodic_tasks ();
-  Lwt.async (fun () -> cleanup_stale_response_entries ~reason:"connect" ());
-  ensure_connection ~on_failure ~on_connected token
-;;
-
 let close () : unit Lwt.t =
   Lwt_mutex.with_lock state.mutex (fun () ->
     match state.conn with
-    | None -> Lwt.return None
+    | None ->
+      (* No attempt may survive a supervisor-driven teardown: a stale [connecting] flag
+         would park the next connect function on [connection_ready] forever. *)
+      state.connecting <- false;
+      Lwt.return None
     | Some conn_with_gen ->
       state.conn <- None;
       state.connecting <- false;
@@ -891,6 +901,18 @@ let close () : unit Lwt.t =
       pending;
     notify_connection (`Disconnected "client_closed");
     Lwt.catch (fun () -> Ws_lwt.close_transport conn) (fun _ -> Lwt.return_unit)
+;;
+
+(** Establishes one supervised session and blocks until it dies.
+
+    The supervisor re-invokes this only after marking the connection failed, so any socket
+    still held here is stale and must be closed: a mute session keeps its transport open,
+    and reusing it would make the reconnect a no-op. *)
+let connect_and_monitor token ~on_failure ~on_connected =
+  start_periodic_tasks ();
+  Lwt.async (fun () -> cleanup_stale_response_entries ~reason:"connect" ());
+  Lwt.catch close (fun _ -> Lwt.return_unit)
+  >>= fun () -> ensure_connection ~on_failure ~on_connected token
 ;;
 
 let heartbeat_stream = heartbeat_stream
