@@ -807,6 +807,7 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
          inventory, so the sweep amends the top rung instead of laddering. Only the
          resting-buy tracking must be preserved for a superseded order. *)
       if not state.startup_replay then state.just_filled_buy <- true);
+    if not state.startup_replay then state.just_filled_buy_at <- now;
     if state.startup_replay
     then (
       let dominated =

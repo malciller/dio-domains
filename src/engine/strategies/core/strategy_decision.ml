@@ -13,6 +13,12 @@ open Strategy_orders
 open Strategy_lifecycle
 module Sell_orders = Strategy_sell_orders
 
+(** How long a fill's owed sell rung survives a blocked placement. The venue balance and
+    the sell-commitment figures trail the execution by a tick or two, so a sell skipped in
+    the fill's own cycle must keep its rung; past this window the same block is a verified
+    dust resting state and the latch is consumed. *)
+let sell_owed_settle_s = 120.0
+
 (** True when an outstanding sell commitment already holds base at [price]. The commitment
     is armed at dispatch, before the venue ack or the open-order feed, so a rung
     dispatched in the current pass still reads as missing to the venue partition while its
@@ -933,6 +939,7 @@ type sell_pre =
   ; mutable sp_missing_after_reconcile : (float * float) list ref
   ; mutable sp_sell_pushed : bool ref
   ; mutable sp_nothing_placeable : bool ref
+  ; mutable sp_sell_transient : bool ref
   ; mutable sp_sell_owed : bool
   }
 
@@ -956,6 +963,7 @@ let fresh_sell_pre () =
   ; sp_missing_after_reconcile = ref []
   ; sp_sell_pushed = ref false
   ; sp_nothing_placeable = ref false
+  ; sp_sell_transient = ref false
   ; sp_sell_owed = false
   }
 ;;
@@ -981,6 +989,8 @@ let sell_leg_prepare_into
   sell_pushed := false;
   let nothing_placeable = pre.sp_nothing_placeable in
   nothing_placeable := false;
+  let sell_transient = pre.sp_sell_transient in
+  sell_transient := false;
   let is_alpaca = Exchange.Types.exchange_of_string asset.exchange = Alpaca in
   (* Placed-sell holds the balance feed may not yet be netting: until a balance message
      newer than a placement arrives, the venue's [total - hold] figure still counts that
@@ -1289,6 +1299,7 @@ let sell_leg_prepare_into
   pre.sp_missing_after_reconcile <- missing_after_reconcile;
   pre.sp_sell_pushed <- sell_pushed;
   pre.sp_nothing_placeable <- nothing_placeable;
+  pre.sp_sell_transient <- sell_transient;
   pre.sp_sell_owed <- sell_owed
 ;;
 
@@ -1396,6 +1407,7 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   let missing_after_reconcile = pre.sp_missing_after_reconcile in
   let sell_pushed = pre.sp_sell_pushed in
   let nothing_placeable = pre.sp_nothing_placeable in
+  let sell_transient = pre.sp_sell_transient in
   let asset_bal = ledger_balance in
   let staked = Float.max 0.0 state.staked_base in
   let reserved_tradeable = Float.max 0.0 (state.reserved_base -. staked) in
@@ -1582,6 +1594,10 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
             min_order_size;
           rounded_avail, true)
         else (
+          (* The venue still holds at least the owed qty: the shortfall is bookkeeping
+             (the reserved skim + resting-sell commitments consume the whole ledger), not
+             a dust balance. Keep the owed rung; it places once the figures settle. *)
+          if venue_balance >= target_q -. 1e-9 then sell_transient := true;
           log_sell_block
             ~state
             ~now
@@ -1606,6 +1622,7 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
                  min_order_size);
           0.0, false)
       else (
+        if venue_balance >= target_q -. 1e-9 then sell_transient := true;
         log_sell_block
           ~state
           ~now
@@ -1807,7 +1824,8 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
                 sell_price
                 effective_sell_qty));
       nothing_placeable := true))
-  else nothing_placeable := true
+  else if not !sell_transient
+  then nothing_placeable := true
 ;;
 
 (** Sell leg phase 2: place the owed or restored sell. Reference recombination. *)
@@ -1829,7 +1847,7 @@ let sell_leg_place
 (** Sell finalize phase 1: retry-latch bookkeeping. *)
 let sell_leg_finalize_latch
   ~state
-  ~now:_
+  ~now
   ~asset:(_ : trading_config)
   ~asset_balance:_
   ~buy_attempted
@@ -1838,12 +1856,31 @@ let sell_leg_finalize_latch
   =
   let sell_pushed = pre.sp_sell_pushed in
   let nothing_placeable = pre.sp_nothing_placeable in
-  if !sell_pushed || !nothing_placeable
+  (* An owed rung is retried until placed. The sell leg also reports no push when it was
+     merely skipped - a sell placement in flight, a cooldown, a self-cross against the
+     resting buy - and clearing the latch there stranded the filled base as excess
+     inventory. Retire it only for verified dust, or once the settle window (the venue
+     balance lags a fill by a tick or two) has passed. *)
+  let verified_dust =
+    (!nothing_placeable && not !(pre.sp_sell_transient))
+    || (state.asset_low && not pre.sp_asset_low_residual_ok)
+  in
+  let owed_settling =
+    state.just_filled_buy
+    && (not verified_dust)
+    && (state.just_filled_buy_at = 0.0
+        || now -. state.just_filled_buy_at <= sell_owed_settle_s)
+  in
+  if !sell_pushed
   then state.just_filled_buy <- false
-  else if buy_attempted && not state.just_filled_buy
+  else if owed_settling
+  then ()
+  else if buy_attempted && not verified_dust
   then (
     state.just_filled_buy <- true;
+    state.just_filled_buy_at <- now;
     state.last_sell_block_reason <- "")
+  else state.just_filled_buy <- false
 ;;
 
 (** Sell finalize phase 3: clear the one-cycle resume marker. *)

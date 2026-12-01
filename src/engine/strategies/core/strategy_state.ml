@@ -240,6 +240,9 @@ type strategy_state =
          (retry-until-placed) until it is placed or verified nothing-to-sell. Also armed
          on a buy placement whose sell could not be placed, so the non-accrued inventory
          is sold once the transient blocker clears. *)
+  ; mutable just_filled_buy_at : float
+      (* Wall clock when [just_filled_buy] was armed; bounds the retry window so a
+         permanently unplaceable rung (dust) is not retried forever. *)
   ; mutable buy_rung_owed : bool
       (* true until the rung of the last buy fill is replaced: the next buy must rest at
          least one grid interval below the fill. A frozen or wide book otherwise re-arms
@@ -735,6 +738,7 @@ let rec get_strategy_state asset_symbol =
       ; last_buy_attempted_insufficient = false
       ; resuming_after_balance_flag = false
       ; just_filled_buy = false
+      ; just_filled_buy_at = 0.0
       ; buy_rung_owed = false
       ; force_buy_reanchor = false
       ; reserved_quote = 0.0

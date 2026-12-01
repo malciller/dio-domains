@@ -5333,6 +5333,164 @@ let test_venue_retention_and_skim () =
   drain ()
 ;;
 
+let test_owed_sell_survives_transient_block () =
+  (* A fill's rung is owed until placed. While a previous sell placement is still in
+     flight the leg is skipped, not blocked; clearing the latch there stranded the filled
+     base as excess inventory and only the next fill's own rung ever sold it. *)
+  let symbol = "OWED_BLOCKED/BTC/USDC" in
+  Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:5;
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "hyperliquid";
+  state.grid_qty <- 0.0005;
+  state.maker_fee <- 0.0004;
+  state.cached_sell_mult <- 0.999;
+  state.cached_venue_min_qty <- 0.0005;
+  state.cached_venue_min_notional <- 10.0;
+  state.cached_qty_increment <- 0.00001;
+  state.reserved_base <- 0.0;
+  Sell_orders.clear state.open_sell_orders;
+  state.just_filled_buy <- true;
+  state.just_filled_buy_at <- 100.0;
+  state.last_buy_fill_price <- Some 62369.0;
+  state.last_buy_fill_qty <- Some 0.0005;
+  state.inflight_sell <- true;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "hyperliquid"
+    ; symbol
+    ; qty = "0.0005"
+    ; grid_interval = 0.75
+    ; sell_mult = "0.999"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0004
+    ; taker_fee = None
+    ; accumulation_buffer = 0.05
+    ; base_accumulation = true
+    ; sell_levels_persistence = true
+    }
+  in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "hyperliquid" in
+  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
+  let rec drain () =
+    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
+    | Some _ -> drain ()
+    | None -> ()
+  in
+  let evaluate ~now =
+    drain ();
+    Dio_strategies.Strategy_api.evaluate_sell_leg
+      ~persisted_reconcile:
+        (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+      ~state
+      ~now
+      ~asset
+      ~bid_price:62369.0
+      ~ask_price:62370.0
+      ~asset_balance:0.0005
+      ~buy_attempted:false
+      ~ecfg
+      ~locked_in_sells:0.0
+      ~base_balance_age:None
+      ~oracle_halted:false
+  in
+  evaluate ~now:101.0;
+  check
+    bool
+    "no sell while another placement is in flight"
+    true
+    (Dio_strategies.Strategy_api.get_pending_orders 101 = []);
+  check bool "the owed rung survives the skipped cycle" true state.just_filled_buy;
+  state.inflight_sell <- false;
+  evaluate ~now:102.0;
+  check
+    bool
+    "the rung places once the blocker clears"
+    true
+    (Dio_strategies.Strategy_api.get_pending_orders 102 <> []);
+  check bool "placing the rung clears the latch" false state.just_filled_buy
+;;
+
+let test_owed_sell_survives_bookkeeping_zero () =
+  (* Prod ANT: a fill's base is real and the venue holds it, but the reserved skim plus
+     resting commitments consume the whole ledger, so available reads 0 on the fill tick
+     (the "rounds below min_order_size 0.00000000" block). The rung must stay owed and
+     place once the figures settle, not be discarded. *)
+  let symbol = "OWED_ZERO/BTC/USDC" in
+  Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:5;
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "hyperliquid";
+  state.grid_qty <- 0.0005;
+  state.cached_sell_mult <- 0.999;
+  state.cached_venue_min_qty <- 0.0005;
+  state.cached_venue_min_notional <- 10.0;
+  state.cached_qty_increment <- 0.00001;
+  state.position_base <- 0.0005;
+  state.position_initialized <- true;
+  state.position_venue_ts <- 99.0;
+  state.attributed_balance_increase <- 0.0;
+  state.buy_credits_since_balance <- [];
+  state.reserved_base <- 0.0005;
+  Sell_orders.clear state.open_sell_orders;
+  state.inflight_sell <- false;
+  state.asset_low <- false;
+  state.just_filled_buy <- true;
+  state.just_filled_buy_at <- 100.0;
+  state.last_buy_fill_price <- Some 62369.0;
+  state.last_buy_fill_qty <- Some 0.0005;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "hyperliquid"
+    ; symbol
+    ; qty = "0.0005"
+    ; grid_interval = 0.75
+    ; sell_mult = "0.999"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0004
+    ; taker_fee = None
+    ; accumulation_buffer = 0.05
+    ; base_accumulation = true
+    ; sell_levels_persistence = true
+    }
+  in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "hyperliquid" in
+  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
+  let rec drain () =
+    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
+    | Some _ -> drain ()
+    | None -> ()
+  in
+  let evaluate ~now =
+    drain ();
+    Dio_strategies.Strategy_api.evaluate_sell_leg
+      ~persisted_reconcile:
+        (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+      ~state
+      ~now
+      ~asset
+      ~bid_price:62369.0
+      ~ask_price:62370.0
+      ~asset_balance:0.0005
+      ~buy_attempted:false
+      ~ecfg
+      ~locked_in_sells:0.0
+      ~base_balance_age:None
+      ~oracle_halted:false
+  in
+  evaluate ~now:101.0;
+  check
+    bool
+    "no sell while the ledger is fully reserved"
+    true
+    (Dio_strategies.Strategy_api.get_pending_orders 101 = []);
+  check bool "the owed rung survives the zero-available tick" true state.just_filled_buy;
+  state.reserved_base <- 0.0;
+  evaluate ~now:102.0;
+  check
+    bool
+    "the rung places once the figures settle"
+    true
+    (Dio_strategies.Strategy_api.get_pending_orders 102 <> []);
+  check bool "placing the rung clears the latch" false state.just_filled_buy
+;;
+
 let test_nothing_placeable_clears_latch () =
   (* Balance holds no sellable inventory above the venue floor: the leg verifies nothing
      can be sold and clears the latch (a later fill re-arms it). No phantom order is
@@ -9579,6 +9737,14 @@ let () =
             "nothing placeable clears the latch"
             `Quick
             test_nothing_placeable_clears_latch
+        ; test_case
+            "owed sell survives a transient skip"
+            `Quick
+            test_owed_sell_survives_transient_block
+        ; test_case
+            "owed sell survives a fully-reserved ledger"
+            `Quick
+            test_owed_sell_survives_bookkeeping_zero
         ; test_case
             "kraken partial inventory sells the clamp"
             `Quick
