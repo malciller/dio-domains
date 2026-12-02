@@ -493,6 +493,43 @@ let reconcile_lots_to_inventory ~(asset : trading_config) ~state =
         sellable))
 ;;
 
+(** [reserved_base] only grows; if it claims more base than the account holds (a sell that
+    offered a skimmed slice, a replay, a withdrawal) it blocks every sell. Clamp to the
+    gross base held. A fresh venue reading only, with no un-adopted buy credit: on a fill
+    tick the ledger legitimately reads below the reserve. *)
+let max_reserved_reconcile_age_s = 30.0
+
+let reconcile_reserved_base
+  ~(state : strategy_state)
+  ~symbol
+  ~held_gross
+  ~unreflected
+  ~base_balance_age
+  =
+  let fresh =
+    match base_balance_age with
+    | Some age -> age >= 0.0 && age <= max_reserved_reconcile_age_s
+    | None -> true
+  in
+  let staked = Float.max 0.0 state.staked_base in
+  let reserved = Float.max 0.0 (state.reserved_base -. staked) in
+  if fresh && Float.is_finite held_gross && held_gross >= 0.0 && unreflected <= 1e-12
+  then (
+    let tol = Float.max 1e-9 (held_gross *. 1e-6) in
+    if reserved > held_gross +. tol
+    then (
+      let before = state.reserved_base in
+      state.reserved_base <- held_gross +. staked;
+      state.persistence_dirty <- true;
+      Logging.warn_f
+        ~section
+        "Phantom reserve for %s: reserved_base %.8f exceeds the %.8f base held; clamped \
+         (the reserve was claiming base the account no longer holds)"
+        symbol
+        before
+        held_gross))
+;;
+
 (** Evaluates asset balance recovery and clears asset_low when available balance is
     restored. *)
 let evaluate_asset_low_recovery
@@ -502,7 +539,8 @@ let evaluate_asset_low_recovery
   ~ecfg
   ~(asset : trading_config)
   ~asset_balance
-  ~lot_qty
+  ~price
+  ~lot_qty:_
   ~unnetted_hold
   =
   if not (Float.is_nan asset_balance)
@@ -521,8 +559,6 @@ let evaluate_asset_low_recovery
     then reconcile_lots_to_inventory ~asset ~state;
     let unreflected = unreflected_buy_credit ~state ~base_balance_age ~now in
     let asset_bal = state.position_base +. unreflected in
-    let qty_f = lot_qty in
-    let asset_needed_fast = qty_f in
     let is_alpaca = Exchange.Types.exchange_of_string asset.exchange = Alpaca in
     let asset_available = venue_available_base ~asset in
     let committed_sell =
@@ -533,6 +569,23 @@ let evaluate_asset_low_recovery
         Float.max (committed_sell_base state) (Sell_orders.sum_qty state.open_sell_orders)
       else 0.0
     in
+    if (not first_adoption)
+       && state.reserved_base
+          > state.position_base +. committed_sell +. Float.max 0.0 state.staked_base
+    then (
+      let held_gross =
+        match asset_gross () with
+        | Some g -> g
+        | None ->
+          (* Hold-netted tradeable plus the base still held for resting sells. *)
+          asset_bal +. committed_sell
+      in
+      reconcile_reserved_base
+        ~state
+        ~symbol:asset.symbol
+        ~held_gross
+        ~unreflected
+        ~base_balance_age);
     let available_asset =
       if is_alpaca && not (Float.is_nan asset_available)
       then
@@ -545,6 +598,29 @@ let evaluate_asset_low_recovery
           (asset_available +. unreflected -. state.reserved_base -. unnetted_hold)
       else asset_bal -. state.reserved_base -. committed_sell
     in
+    (* Clear on the venue minimum, not the full grid qty: the sell body clamps to free
+       base, but a skim can leave less than one full order and would pin the latch. *)
+    let min_order_size =
+      if state.cached_qty_increment > 0.0 then state.cached_qty_increment else 1e-8
+    in
+    let min_notional =
+      if state.cached_venue_min_notional > 0.0
+      then state.cached_venue_min_notional
+      else if is_alpaca
+      then 1.0
+      else 0.0
+    in
+    let base_floor =
+      if ecfg.enforce_venue_min_qty
+      then Float.max min_order_size state.cached_venue_min_qty
+      else min_order_size
+    in
+    let min_placeable_base =
+      if min_notional > 0.0 && price > 0.0
+      then Float.max base_floor (min_notional /. price)
+      else base_floor
+    in
+    let asset_needed_fast = min_placeable_base in
     (* Compare the fill-aware ledger, not the raw venue snapshot. A just-filled buy raises
        [asset_bal] through the un-reflected credit before the balance feed nets it, and
        that fill is exactly the balance recovery this flag is waiting for. Testing the raw

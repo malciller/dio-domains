@@ -2729,6 +2729,7 @@ let test_position_asset_low_recovery_sees_pending_credit () =
     ~ecfg
     ~asset
     ~asset_balance:0.1936
+    ~price:100.0
     ~lot_qty:0.2
     ~unnetted_hold:0.0;
   check
@@ -2922,6 +2923,7 @@ let test_position_kraken_asset_low_recovery_sees_pending_credit () =
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
   state.exchange_id <- "kraken";
   state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "kraken";
+  state.cached_venue_min_qty <- 0.001;
   state.reserved_base <- 0.0096;
   state.position_base <- 0.046;
   state.position_initialized <- true;
@@ -2954,6 +2956,7 @@ let test_position_kraken_asset_low_recovery_sees_pending_credit () =
     ~ecfg
     ~asset
     ~asset_balance:0.046
+    ~price:1.0
     ~lot_qty:0.04
     ~unnetted_hold:0.0;
   check
@@ -5227,6 +5230,8 @@ let test_venue_retention_and_skim () =
     state.cached_venue_min_notional <- 0.0;
     state.reserved_base <- reserved;
     state.accumulated_profit <- profit;
+    (* The skim gate reads profit earned since the last skim; fabricate both. *)
+    state.profit_since_skim <- profit;
     state.accumulation_buffer <- 0.1;
     state.position_base <- reserved +. grid_qty +. 0.001;
     state.position_initialized <- true;
@@ -5557,6 +5562,130 @@ let test_nothing_placeable_clears_latch () =
     "just_filled_buy cleared (verified nothing placeable)"
     false
     state.just_filled_buy
+;;
+
+let test_skimmed_fill_sell_uses_sellable_qty () =
+  (* The owed 1:1 sell offers the fill minus the skimmed slice. Sizing it from the whole
+     fill sells base the skim just moved into reserved_base, leaving the reserve unbacked;
+     repeated often enough it consumes the float and the ledger blocks every sell. Alpaca
+     has no surplus sweep, so the owed qty is what the order offers. *)
+  let symbol = "SKIM_SELLABLE_ANT" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "alpaca";
+  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "alpaca";
+  state.grid_qty <- 0.1;
+  state.cached_sell_mult <- 0.99;
+  state.cached_venue_min_qty <- 0.000000001;
+  state.cached_venue_min_notional <- 1.0;
+  state.cached_qty_increment <- 0.000000001;
+  state.position_base <- 1.0;
+  state.position_initialized <- true;
+  state.position_venue_ts <- 99.0;
+  state.reserved_base <- 0.2;
+  state.attributed_balance_increase <- 0.0;
+  state.buy_credits_since_balance <- [];
+  state.asset_low <- false;
+  state.inflight_sell <- false;
+  Sell_orders.clear state.open_sell_orders;
+  state.just_filled_buy <- true;
+  state.just_filled_buy_at <- 100.0;
+  state.last_buy_fill_price <- Some 100.0;
+  state.last_buy_fill_qty <- Some 0.1;
+  state.last_buy_sellable_qty <- 0.09;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "alpaca"
+    ; symbol
+    ; qty = "0.1"
+    ; grid_interval = 0.75
+    ; sell_mult = "0.99"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0
+    ; taker_fee = None
+    ; accumulation_buffer = 0.05
+    ; base_accumulation = true
+    ; sell_levels_persistence = true
+    }
+  in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
+  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
+  let rec drain () =
+    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
+    | Some _ -> drain ()
+    | None -> ()
+  in
+  drain ();
+  Dio_strategies.Strategy_api.evaluate_sell_leg
+    ~persisted_reconcile:
+      (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+    ~state
+    ~now:101.0
+    ~asset
+    ~bid_price:100.0
+    ~ask_price:100.01
+    ~asset_balance:1.0
+    ~buy_attempted:false
+    ~ecfg
+    ~locked_in_sells:0.0
+    ~base_balance_age:None
+    ~oracle_halted:false;
+  check
+    bool
+    "the owed sell offers the fill minus the skim, not the whole fill"
+    true
+    (List.exists
+       (fun (o : Dio_strategies.Strategy_common.strategy_order) ->
+         o.operation = Dio_strategies.Strategy_common.Place
+         && o.side = Dio_strategies.Strategy_common.Sell
+         && o.symbol = symbol
+         && abs_float (o.qty -. 0.09) < 1e-9)
+       (Dio_strategies.Strategy_api.get_pending_orders 101))
+;;
+
+let test_phantom_reserve_is_clamped () =
+  (* reserved_base only ever grows. When it claims more base than the account holds the
+     sellable float is gone and every sell is blocked below the venue floor. Clamp it, but
+     never on a fill tick where a pending buy credit legitimately makes the ledger read
+     low. *)
+  let symbol = "PHANTOM_RESERVE/BTC/USDC" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.position_base <- 0.5;
+  state.position_initialized <- true;
+  state.staked_base <- 0.0;
+  state.reserved_base <- 0.6;
+  Dio_strategies.Strategy_api.reconcile_reserved_base
+    ~state
+    ~symbol
+    ~held_gross:0.5
+    ~unreflected:0.0
+    ~base_balance_age:(Some 1.0);
+  check
+    (float 1e-12)
+    "reserve clamped to the base the venue holds"
+    0.5
+    state.reserved_base;
+  state.reserved_base <- 0.6;
+  Dio_strategies.Strategy_api.reconcile_reserved_base
+    ~state
+    ~symbol
+    ~held_gross:0.5
+    ~unreflected:0.2
+    ~base_balance_age:(Some 1.0);
+  check (float 1e-12) "a pending buy credit defers the clamp" 0.6 state.reserved_base;
+  Dio_strategies.Strategy_api.reconcile_reserved_base
+    ~state
+    ~symbol
+    ~held_gross:0.5
+    ~unreflected:0.0
+    ~base_balance_age:(Some 120.0);
+  check (float 1e-12) "a stale balance reading defers the clamp" 0.6 state.reserved_base;
+  state.reserved_base <- 0.4;
+  Dio_strategies.Strategy_api.reconcile_reserved_base
+    ~state
+    ~symbol
+    ~held_gross:0.5
+    ~unreflected:0.0
+    ~base_balance_age:(Some 1.0);
+  check (float 1e-12) "a backed reserve is untouched" 0.4 state.reserved_base
 ;;
 
 let test_kraken_partial_sell_clamp () =
@@ -6463,6 +6592,7 @@ let test_alpaca_buy_fill_skims_reserve () =
   state.accumulation_buffer <- 0.5;
   state.reserved_base <- 0.0;
   state.accumulated_profit <- 10.0;
+  state.profit_since_skim <- 10.0;
   state.position_base <- 0.0;
   state.attributed_balance_increase <- 0.0;
   state.buy_credits_since_balance <- [];
@@ -6540,6 +6670,7 @@ let test_hl_buy_fill_skims_net_qty_and_gross_cost () =
   state.accumulation_buffer <- 0.5;
   state.reserved_base <- 0.0;
   state.accumulated_profit <- 10.0;
+  state.profit_since_skim <- 10.0;
   state.position_base <- 0.0;
   state.attributed_balance_increase <- 0.0;
   state.buy_credits_since_balance <- [];
@@ -9745,6 +9876,14 @@ let () =
             "owed sell survives a fully-reserved ledger"
             `Quick
             test_owed_sell_survives_bookkeeping_zero
+        ; test_case
+            "a skimmed fill's sell offers the sellable remainder"
+            `Quick
+            test_skimmed_fill_sell_uses_sellable_qty
+        ; test_case
+            "phantom reserve is clamped to the held base"
+            `Quick
+            test_phantom_reserve_is_clamped
         ; test_case
             "kraken partial inventory sells the clamp"
             `Quick

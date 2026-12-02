@@ -114,6 +114,7 @@ let snapshot_entries (st : Dio_strategies.Strategy_state.strategy_state)
   ; "s_reserved_base", Expr.V_float st.reserved_base
   ; "s_reserved_quote", Expr.V_float st.reserved_quote
   ; "s_accumulated_profit", Expr.V_float st.accumulated_profit
+  ; "s_profit_since_skim", Expr.V_float st.profit_since_skim
   ; "s_position_base", Expr.V_float st.position_base
   ; "s_credit_anchor", Expr.V_float st.credit_anchor
   ; "s_attributed_balance_increase", Expr.V_float st.attributed_balance_increase
@@ -179,6 +180,7 @@ let seed
   st.reserved_base <- getf "s_reserved_base" st.reserved_base;
   st.reserved_quote <- getf "s_reserved_quote" st.reserved_quote;
   st.accumulated_profit <- getf "s_accumulated_profit" st.accumulated_profit;
+  st.profit_since_skim <- getf "s_profit_since_skim" st.profit_since_skim;
   st.position_base <- getf "s_position_base" st.position_base;
   st.credit_anchor <- getf "s_credit_anchor" st.position_base;
   st.attributed_balance_increase

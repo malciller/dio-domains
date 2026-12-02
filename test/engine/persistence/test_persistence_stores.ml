@@ -93,6 +93,52 @@ let test_apply_sell_fill_fees_reduce_profit () =
 
 let ladder_sell t price oid = A.apply_sell_fill t ~price ~qty:0.5 ~oid ~fees:0.0 ()
 
+let test_sell_fill_credits_cycle_profit () =
+  (* The skim gate reads [profit_since_skim], which must follow the same signed net as
+     [accumulated_profit] (fees included). *)
+  let t = A.apply_buy_fill A.default ~price:100.0 ~qty:0.5 ~oid:"b1" in
+  let t = A.apply_sell_fill t ~price:110.0 ~qty:0.5 ~oid:"s1" ~fees:0.5 () in
+  Alcotest.(check (float 1e-12)) "cycle profit net of fees" 4.5 t.A.profit_since_skim;
+  let t = A.apply_buy_fill t ~price:100.0 ~qty:0.5 ~oid:"b2" in
+  let t = A.apply_sell_fill t ~price:90.0 ~qty:0.5 ~oid:"s2" ~fees:0.0 () in
+  Alcotest.(check (float 1e-12))
+    "losing cycle debits the counter"
+    (-0.5)
+    t.A.profit_since_skim
+;;
+
+let test_skim_requires_buffer_each_round () =
+  (* cost 5.0, buffer 0.5. First cycle earns 5.6: affordable. The skim debits the ledger
+     only the cost, so 0.6 stays there - which used to be enough to re-arm the gate after
+     a cycle earning just the cost again. The skim budget must instead be charged cost
+     plus buffer, forcing the buffer to be re-earned. *)
+  let t = A.apply_buy_fill A.default ~price:100.0 ~qty:0.5 ~oid:"b1" in
+  let t = A.apply_sell_fill t ~price:111.2 ~qty:0.5 ~oid:"s1" ~fees:0.0 () in
+  Alcotest.(check bool)
+    "first skim affordable"
+    true
+    (A.skim_affordable t ~cost:5.0 ~buffer:0.5);
+  let t = A.apply_skim t ~cost:5.0 ~buffer:0.5 in
+  Alcotest.(check (float 1e-12)) "cost debited, buffer kept" 0.6 t.A.accumulated_profit;
+  Alcotest.(check (float 1e-12))
+    "budget charged cost plus buffer"
+    0.1
+    t.A.profit_since_skim;
+  let t = A.apply_buy_fill t ~price:100.0 ~qty:0.5 ~oid:"b2" in
+  let t = A.apply_sell_fill t ~price:110.0 ~qty:0.5 ~oid:"s2" ~fees:0.0 () in
+  Alcotest.(check (float 1e-12)) "ledger is over the threshold" 5.6 t.A.accumulated_profit;
+  Alcotest.(check bool)
+    "one cost is not enough"
+    false
+    (A.skim_affordable t ~cost:5.0 ~buffer:0.5);
+  let t = A.apply_buy_fill t ~price:100.0 ~qty:0.5 ~oid:"b3" in
+  let t = A.apply_sell_fill t ~price:111.2 ~qty:0.5 ~oid:"s3" ~fees:0.0 () in
+  Alcotest.(check bool)
+    "buffer re-earned"
+    true
+    (A.skim_affordable t ~cost:5.0 ~buffer:0.5)
+;;
+
 let test_ladder_queue_one_cycle_per_buy () =
   (* A ladder can fill several buys before a sell does. Each sell consumes its own lot:
      pairing every sell in the run against the deepest fill would credit the ladder step
@@ -215,6 +261,10 @@ let test_credit_profit_persists_and_adds () =
     ignore (A.credit_profit ~key ~seq:3 ~qty:(-0.03));
     let t = A.load ~key in
     Alcotest.(check (float 1e-12)) "profit and loss applied" 0.4 t.A.accumulated_profit;
+    Alcotest.(check (float 1e-12))
+      "credit also funds the skim budget"
+      0.3
+      t.A.profit_since_skim;
     Alcotest.(check int) "highest seq recorded" 3 t.A.carry_credit_seq;
     ignore (A.credit_profit ~key ~seq:2 ~qty:1.0);
     Alcotest.(check (float 1e-12))
@@ -235,10 +285,12 @@ let test_accumulation_round_trip () =
     let t =
       { A.reserved_base = 1.25
       ; accumulated_profit = 3.75
+      ; profit_since_skim = 0.5
       ; carry_credit_seq = 7
       ; last_fill_oid = Some "abc"
       ; last_buy_fill_price = Some 100.0
       ; last_buy_fill_qty = Some 0.5
+      ; last_buy_sellable_qty = 0.45
       ; last_sell_fill_price = None
       ; last_sell_fill_qty = None
       ; buy_lots = [ 100.0, 0.5; 99.0, 0.25 ]
@@ -252,6 +304,10 @@ let test_accumulation_round_trip () =
       "round-trip accumulated_profit"
       3.75
       loaded.A.accumulated_profit;
+    Alcotest.(check (float 1e-12))
+      "round-trip profit_since_skim"
+      0.5
+      loaded.A.profit_since_skim;
     Alcotest.(check int) "round-trip carry seq" 7 loaded.A.carry_credit_seq;
     Alcotest.(check (option Alcotest.string))
       "round-trip oid"
@@ -261,6 +317,10 @@ let test_accumulation_round_trip () =
       "round-trip buy price"
       (Some 100.0)
       loaded.A.last_buy_fill_price;
+    Alcotest.(check (float 1e-12))
+      "round-trip sellable qty"
+      0.45
+      loaded.A.last_buy_sellable_qty;
     Alcotest.(check (option (float 1e-12)))
       "round-trip sell price"
       None
@@ -475,6 +535,8 @@ let () =
         ; ( "apply_sell_fill fees reduce profit"
           , `Quick
           , test_apply_sell_fill_fees_reduce_profit )
+        ; "sell fill credits cycle profit", `Quick, test_sell_fill_credits_cycle_profit
+        ; "skim requires buffer each round", `Quick, test_skim_requires_buffer_each_round
         ; "ladder lots one cycle per buy", `Quick, test_ladder_queue_one_cycle_per_buy
         ; "partial sell keeps the lot", `Quick, test_partial_sell_keeps_lot
         ; "applied fill ids round trip", `Quick, test_applied_fill_ids_round_trip

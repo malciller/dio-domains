@@ -276,6 +276,9 @@ type strategy_state =
          halt once the kill events stop. *)
   ; mutable accumulated_profit : float
       (* realized PnL from buy/sell cycles; gates accumulation sell placement *)
+  ; mutable profit_since_skim : float
+      (* sell-fill and carry-credit profit since the last skim; the skim budget. Charged
+         cost plus buffer per skim, so the buffer is re-earned each cycle. *)
   ; mutable carry_credit_seq : int
       (* highest carry recycle sequence already applied to [accumulated_profit]; the
          persistence guard against re-crediting a close after a restart *)
@@ -288,7 +291,10 @@ type strategy_state =
   ; mutable last_sell_fill_price : float option
       (* fill price of most recent sell; cost basis for consecutive sells *)
   ; mutable last_buy_fill_qty : float option
-      (* filled qty of most recent buy; sizes follow-up sells *)
+      (* full received qty of the most recent buy; not reduced by a skim (cost basis) *)
+  ; mutable last_buy_sellable_qty : float
+      (* most recent buy minus its skimmed slice: what the owed 1:1 sell may offer. 0 =
+         unknown (restart); callers fall back to [last_buy_fill_qty]. *)
   ; mutable last_sell_fill_qty : float option
       (* filled qty of most recent sell; sizes consecutive sells *)
   ; mutable buy_lots : (float * float) list
@@ -641,6 +647,11 @@ let rec get_strategy_state asset_symbol =
       | Some a -> a.Dio_persistence.Base_accumulation_store.accumulated_profit
       | None -> 0.0
     in
+    let persisted_profit_since_skim =
+      match persisted_accumulation with
+      | Some a -> a.Dio_persistence.Base_accumulation_store.profit_since_skim
+      | None -> 0.0
+    in
     let persisted_carry_credit_seq =
       match persisted_accumulation with
       | Some a -> a.Dio_persistence.Base_accumulation_store.carry_credit_seq
@@ -665,6 +676,11 @@ let rec get_strategy_state asset_symbol =
     in
     let persisted_last_sell_fill_qty =
       opt (fun a -> a.Dio_persistence.Base_accumulation_store.last_sell_fill_qty)
+    in
+    let persisted_last_buy_sellable_qty =
+      match persisted_accumulation with
+      | Some a -> a.Dio_persistence.Base_accumulation_store.last_buy_sellable_qty
+      | None -> 0.0
     in
     let persisted_buy_lots =
       match persisted_accumulation with
@@ -746,12 +762,14 @@ let rec get_strategy_state asset_symbol =
       ; tif_recovery_since = 0.0
       ; sell_holds_since_balance = []
       ; accumulated_profit = persisted_accumulated_profit
+      ; profit_since_skim = persisted_profit_since_skim
       ; carry_credit_seq = persisted_carry_credit_seq
       ; reserved_base = persisted_reserved_base
       ; staked_base = 0.0
       ; last_buy_fill_price = persisted_last_buy_fill_price
       ; last_sell_fill_price = persisted_last_sell_fill_price
       ; last_buy_fill_qty = persisted_last_buy_fill_qty
+      ; last_buy_sellable_qty = persisted_last_buy_sellable_qty
       ; last_sell_fill_qty = persisted_last_sell_fill_qty
       ; buy_lots = persisted_buy_lots
       ; grid_qty = 0.0

@@ -172,6 +172,7 @@ let json_of_grid_strategy exchange symbol =
              sell_orders) )
     ; "sell_count", `Int (List.length sell_orders)
     ; "accumulated_profit", `Float state.accumulated_profit
+    ; "profit_since_skim", `Float state.profit_since_skim
     ; "reserved_base", `Float state.reserved_base
     ; "reserved_quote", `Float state.reserved_quote
     ; "capital_low", `Bool state.capital_low

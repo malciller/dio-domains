@@ -1413,9 +1413,12 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   let reserved_tradeable = Float.max 0.0 (state.reserved_base -. staked) in
   let venue_balance = pre.sp_venue_balance in
   let qty =
-    match state.last_buy_fill_qty with
-    | Some q when q > 0.0 -> q
-    | _ -> venue_lot_qty state.grid_qty asset.exchange state
+    if state.last_buy_sellable_qty > 0.0
+    then state.last_buy_sellable_qty
+    else (
+      match state.last_buy_fill_qty with
+      | Some q when q > 0.0 -> q
+      | _ -> venue_lot_qty state.grid_qty asset.exchange state)
   in
   (* Sell sizing ownership. An owed sell (a buy fill's 1:1 sell, a buy placement
      companion, inventory recovery after a balance/oracle event, the uncommitted-inventory
@@ -2053,6 +2056,7 @@ let execute_strategy
     ~ecfg
     ~asset
     ~asset_balance
+    ~price:current_price
     ~lot_qty
     ~unnetted_hold;
   evaluate_capital_low_recovery ~state ~now ~asset ~quote_balance ~current_price ~lot_qty;

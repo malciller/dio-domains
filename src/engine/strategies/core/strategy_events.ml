@@ -99,11 +99,13 @@ let flush_persistence asset_symbol =
         Some
           ( state.reserved_base
           , state.accumulated_profit
+          , state.profit_since_skim
           , state.carry_credit_seq
           , state.last_fill_oid
           , state.last_buy_fill_price
           , state.last_sell_fill_price
           , state.last_buy_fill_qty
+          , state.last_buy_sellable_qty
           , state.last_sell_fill_qty
           , state.buy_lots
           , state.applied_fill_ids
@@ -114,11 +116,13 @@ let flush_persistence asset_symbol =
     | Some
         ( reserved_base
         , accumulated_profit
+        , profit_since_skim
         , carry_credit_seq
         , last_fill_oid
         , last_buy_fill_price
         , last_sell_fill_price
         , last_buy_fill_qty
+        , last_buy_sellable_qty
         , last_sell_fill_qty
         , buy_lots
         , applied_fill_ids
@@ -141,10 +145,12 @@ let flush_persistence asset_symbol =
           ~key
           { Dio_persistence.Base_accumulation_store.reserved_base
           ; accumulated_profit
+          ; profit_since_skim
           ; carry_credit_seq
           ; last_fill_oid
           ; last_buy_fill_price
           ; last_buy_fill_qty
+          ; last_buy_sellable_qty
           ; last_sell_fill_price
           ; last_sell_fill_qty
           ; buy_lots
@@ -669,10 +675,12 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
         Dio_persistence.Base_accumulation_store.apply_buy_fill
           { Dio_persistence.Base_accumulation_store.reserved_base = state.reserved_base
           ; accumulated_profit = state.accumulated_profit
+          ; profit_since_skim = state.profit_since_skim
           ; carry_credit_seq = state.carry_credit_seq
           ; last_fill_oid = state.last_fill_oid
           ; last_buy_fill_price = state.last_buy_fill_price
           ; last_buy_fill_qty = state.last_buy_fill_qty
+          ; last_buy_sellable_qty = state.last_buy_sellable_qty
           ; last_sell_fill_price = state.last_sell_fill_price
           ; last_sell_fill_qty = state.last_sell_fill_qty
           ; buy_lots = state.buy_lots
@@ -686,6 +694,7 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
       <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_price;
       state.last_buy_fill_qty
       <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_qty;
+      state.last_buy_sellable_qty <- net_qty;
       state.buy_lots <- updated.Dio_persistence.Base_accumulation_store.buy_lots;
       state.applied_fill_ids
       <- updated.Dio_persistence.Base_accumulation_store.applied_fill_ids;
@@ -726,12 +735,24 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
         in
         if skim > 0.0
            && net_qty -. skim >= lot -. 1e-9
-           && state.accumulated_profit >= cost +. state.accumulation_buffer
+           && Dio_persistence.Base_accumulation_store.skim_affordable
+                updated
+                ~cost
+                ~buffer:state.accumulation_buffer
         then (
           let reserved_before = state.reserved_base in
           let profit_before = state.accumulated_profit in
+          let after_skim =
+            Dio_persistence.Base_accumulation_store.apply_skim
+              updated
+              ~cost
+              ~buffer:state.accumulation_buffer
+          in
           state.reserved_base <- state.reserved_base +. skim;
-          state.accumulated_profit <- state.accumulated_profit -. cost;
+          state.accumulated_profit
+          <- after_skim.Dio_persistence.Base_accumulation_store.accumulated_profit;
+          state.profit_since_skim
+          <- after_skim.Dio_persistence.Base_accumulation_store.profit_since_skim;
           (* The fill stays whole: the skim debits profit above; only [buy_lots] loses the
              slice. *)
           (* The skimmed base was never sellable, so the newest lot cannot fund a sell. *)
@@ -739,6 +760,7 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
           <- (match state.buy_lots with
               | (lot_price, _) :: rest -> (lot_price, net_qty -. skim) :: rest
               | [] -> []);
+          state.last_buy_sellable_qty <- Float.max 0.0 (net_qty -. skim);
           state.persistence_dirty <- true;
           Logging.info_f
             ~section
@@ -938,10 +960,12 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
        let store_t =
          { Dio_persistence.Base_accumulation_store.reserved_base = state.reserved_base
          ; accumulated_profit = state.accumulated_profit
+         ; profit_since_skim = state.profit_since_skim
          ; carry_credit_seq = state.carry_credit_seq
          ; last_fill_oid = state.last_fill_oid
          ; last_buy_fill_price = state.last_buy_fill_price
          ; last_buy_fill_qty = state.last_buy_fill_qty
+         ; last_buy_sellable_qty = state.last_buy_sellable_qty
          ; last_sell_fill_price = state.last_sell_fill_price
          ; last_sell_fill_qty = state.last_sell_fill_qty
          ; buy_lots = state.buy_lots
@@ -979,6 +1003,8 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
        <- updated.Dio_persistence.Base_accumulation_store.reserved_base;
        state.accumulated_profit
        <- updated.Dio_persistence.Base_accumulation_store.accumulated_profit;
+       state.profit_since_skim
+       <- updated.Dio_persistence.Base_accumulation_store.profit_since_skim;
        state.last_fill_oid
        <- updated.Dio_persistence.Base_accumulation_store.last_fill_oid;
        state.last_sell_fill_price

@@ -415,6 +415,7 @@ let prepare_recovery c =
       ~ecfg
       ~asset
       ~asset_balance:c.cg_abal
+      ~price:c.cg_price
       ~lot_qty
       ~unnetted_hold;
     Jac.evaluate_capital_low_recovery
@@ -602,6 +603,7 @@ let rec apply_credits (s : Types.strategy_state) applied = function
     if seq <= 0 || seq > s.carry_credit_seq
     then (
       s.accumulated_profit <- s.accumulated_profit +. qty;
+      s.profit_since_skim <- s.profit_since_skim +. qty;
       if seq > s.carry_credit_seq then s.carry_credit_seq <- seq;
       apply_credits s true rest)
     else apply_credits s applied rest
@@ -2109,6 +2111,7 @@ let credit_profit c ~qty ~seq =
             if seq <= 0 || seq > s.carry_credit_seq
             then (
               s.accumulated_profit <- s.accumulated_profit +. qty;
+              s.profit_since_skim <- s.profit_since_skim +. qty;
               if seq > s.carry_credit_seq then s.carry_credit_seq <- seq;
               s.persistence_dirty <- true)
           | _ ->

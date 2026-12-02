@@ -7,6 +7,8 @@
    Persisted fields (data/accumulation_state.json, keyed by strategy key):
    - reserved_base: base accumulated by the buy-fill skim; excluded from sellable balance
    - accumulated_profit: realized local PnL in quote
+   - profit_since_skim: skim budget; profit credited since the last skim, debited cost
+     plus buffer by each skim so the buffer must be re-earned
    - carry_credit_seq: newest carry recycle already credited (restart dedup)
    - buy_lots: unspent buy fills, newest first, consumed one per credited sell
    - applied_fill_ids: fills already booked, newest first (restart replay dedup)
@@ -23,6 +25,10 @@ let section = "base_accumulation_store"
 type t =
   { reserved_base : float
   ; accumulated_profit : float
+  ; profit_since_skim : float
+  (** Sell-fill and carry-credit profit since the last skim. Each skim debits
+      [cost + buffer] here but only [cost] from [accumulated_profit], so the buffer is a
+      per-cycle requirement while realized PnL stays true. *)
   ; carry_credit_seq : int
   (** Highest carry recycle sequence already credited to [accumulated_profit]. Rides in
       the same entry as the money so a restart cannot re-credit a close. *)
@@ -30,6 +36,10 @@ type t =
   ; last_buy_fill_price : float option
   ; last_buy_fill_qty : float option
   (** Full received fill; the skim is a profit debit, not a smaller buy. *)
+  ; last_buy_sellable_qty : float
+  (** Fill minus its skimmed slice: what the owed 1:1 sell may offer. Persisted so a
+      restart between a fill and its sell does not offer the reserved slice. 0 restores
+      the fallback to [last_buy_fill_qty] for pre-field entries. *)
   ; last_sell_fill_price : float option
   ; last_sell_fill_qty : float option
   ; buy_lots : (float * float) list
@@ -49,10 +59,12 @@ let key_of ~strategy ~symbol ~venue = Printf.sprintf "%s:%s:%s" strategy symbol 
 let default =
   { reserved_base = 0.0
   ; accumulated_profit = 0.0
+  ; profit_since_skim = 0.0
   ; carry_credit_seq = 0
   ; last_fill_oid = None
   ; last_buy_fill_price = None
   ; last_buy_fill_qty = None
+  ; last_buy_sellable_qty = 0.0
   ; last_sell_fill_price = None
   ; last_sell_fill_qty = None
   ; buy_lots = []
@@ -142,10 +154,12 @@ let of_json json =
   in
   { reserved_base = f "reserved_base" 0.0
   ; accumulated_profit = f "accumulated_profit" 0.0
+  ; profit_since_skim = f "profit_since_skim" 0.0
   ; carry_credit_seq = Option.value (get_int_opt json "carry_credit_seq") ~default:0
   ; last_fill_oid = get_string_opt json "last_fill_oid"
   ; last_buy_fill_price = get_float_opt json "last_buy_fill_price"
   ; last_buy_fill_qty = get_float_opt json "last_buy_fill_qty"
+  ; last_buy_sellable_qty = f "last_buy_sellable_qty" 0.0
   ; last_sell_fill_price = get_float_opt json "last_sell_fill_price"
   ; last_sell_fill_qty = get_float_opt json "last_sell_fill_qty"
   ; buy_lots =
@@ -168,6 +182,7 @@ let to_json t =
   `Assoc
     ([ "reserved_base", `Float t.reserved_base
      ; "accumulated_profit", `Float t.accumulated_profit
+     ; "profit_since_skim", `Float t.profit_since_skim
      ; "carry_credit_seq", `Int t.carry_credit_seq
      ; "buy_lots", lots_json t.buy_lots
      ; "applied_fill_ids", `List (List.map (fun id -> `String id) t.applied_fill_ids)
@@ -177,6 +192,7 @@ let to_json t =
         | None -> [])
      @ opt_field "last_buy_fill_price" t.last_buy_fill_price
      @ opt_field "last_buy_fill_qty" t.last_buy_fill_qty
+     @ [ "last_buy_sellable_qty", `Float t.last_buy_sellable_qty ]
      @ opt_field "last_sell_fill_price" t.last_sell_fill_price
      @ opt_field "last_sell_fill_qty" t.last_sell_fill_qty)
 ;;
@@ -280,9 +296,29 @@ let apply_sell_fill t ~price ~qty ~oid ~fees () =
   let net_profit = matched_profit -. fees in
   { t with
     accumulated_profit = t.accumulated_profit +. net_profit
+  ; profit_since_skim = t.profit_since_skim +. net_profit
   ; buy_lots = lots_after_sell
   }
   |> fun t -> record_fill_id t oid
+;;
+
+(** Skim gate: the buffer must be re-earned each cycle, and the ledger must still cover
+    the slice (a carry debit or losing run can leave [profit_since_skim] high). *)
+let skim_affordable t ~cost ~buffer =
+  cost > 0.0
+  && Float.is_finite cost
+  && t.profit_since_skim >= cost +. buffer
+  && t.accumulated_profit >= cost +. buffer
+;;
+
+(** Book a skim. [cost] is the gross quote the reserved slice spent; debiting only that
+    from PnL and [cost + buffer] from the skim budget keeps the buffer per-cycle without
+    understating profit. *)
+let apply_skim t ~cost ~buffer =
+  { t with
+    accumulated_profit = t.accumulated_profit -. cost
+  ; profit_since_skim = t.profit_since_skim -. cost -. buffer
+  }
 ;;
 
 (** Reconciles recorded lots with the base the venue holds. A replay (or a lost update)
@@ -383,11 +419,10 @@ let resolve_key_for_symbol ~symbol =
 let save ~key t = Persistence_orchestrator.put orchestrator ~key t
 let save_async ~key t = Persistence_orchestrator.put_async orchestrator ~key t
 
-(** Adds signed carry PnL to a strategy's persisted [accumulated_profit]. [seq] is the
-    recycle sequence: a credit at or below [carry_credit_seq] is a restart replay and is
-    dropped. Returns whether it was applied, so the caller can gate its live state on the
-    same decision. The strategy's own flush writes the same total, so this cannot
-    double-count. *)
+(** Adds signed carry PnL to a strategy's [accumulated_profit] and skim budget. [seq] is
+    the recycle sequence: a credit at or below [carry_credit_seq] is a restart replay and
+    is dropped. Returns whether it was applied so the caller can gate its live state. The
+    strategy's own flush writes the same total, so this cannot double-count. *)
 let credit_profit ~key ~seq ~qty =
   if Float.is_finite qty && qty <> 0.0
   then
@@ -398,6 +433,7 @@ let credit_profit ~key ~seq ~qty =
       else
         ( { t with
             accumulated_profit = t.accumulated_profit +. qty
+          ; profit_since_skim = t.profit_since_skim +. qty
           ; carry_credit_seq =
               (if seq > t.carry_credit_seq then seq else t.carry_credit_seq)
           }
