@@ -941,6 +941,7 @@ type sell_pre =
   ; mutable sp_nothing_placeable : bool ref
   ; mutable sp_sell_transient : bool ref
   ; mutable sp_sell_owed : bool
+  ; mutable sp_inventory_owed : bool
   }
 
 (** Sell leg phase 1: derived sizing/gate facts and the persisted-level reconcile. *)
@@ -965,6 +966,7 @@ let fresh_sell_pre () =
   ; sp_nothing_placeable = ref false
   ; sp_sell_transient = ref false
   ; sp_sell_owed = false
+  ; sp_inventory_owed = false
   }
 ;;
 
@@ -1210,6 +1212,15 @@ let sell_leg_prepare_into
       Sell_orders.is_empty state.open_sell_orders
       && Option.is_some state.last_buy_fill_price
   in
+  (* A resting sell suppresses the fill and placement triggers, so free base that never
+     got its own rung (a partial fill below the venue floor, or a ledger lag) sits
+     forever. Sell that uncommitted float, sized to the whole float in the body. *)
+  let inventory_owed =
+    (not (state.just_filled_buy || buy_attempted || restore_trigger))
+    && inventory_ok
+    && (min_notional <= 0.0 || inventory_basis *. base_ref_price >= min_notional -. 1e-9)
+    && not (Sell_orders.is_empty state.open_sell_orders)
+  in
   (* Oracle-inactive: buys are halted but the sell leg always runs (sells need inventory,
      not quote). When the asset is first placed inactive, check whether placeable
      inventory exists and attempt it - this is what lets a startup with held base, or a
@@ -1240,6 +1251,7 @@ let sell_leg_prepare_into
     state.just_filled_buy
     || state.resuming_after_balance_flag
     || halt_inventory_check
+    || inventory_owed
     || ((not restore_pending)
         && (buy_attempted
             || (Sell_orders.is_empty state.open_sell_orders
@@ -1250,7 +1262,11 @@ let sell_leg_prepare_into
      still owed its rung: the sell leg retries it once the cooldown clears. *)
   let is_sell_on_cooldown = Hashtbl.mem state.amend_cooldowns "place_Sell" in
   let should_trigger_sell =
-    state.just_filled_buy || buy_attempted || halt_inventory_check || restore_trigger
+    state.just_filled_buy
+    || buy_attempted
+    || halt_inventory_check
+    || restore_trigger
+    || inventory_owed
   in
   (* Surface every path that ends a triggered sell leg without placing, so sell placement
      cannot stay silently wedged (dust persisted levels, wiped position snapshots) while
@@ -1300,7 +1316,8 @@ let sell_leg_prepare_into
   pre.sp_sell_pushed <- sell_pushed;
   pre.sp_nothing_placeable <- nothing_placeable;
   pre.sp_sell_transient <- sell_transient;
-  pre.sp_sell_owed <- sell_owed
+  pre.sp_sell_owed <- sell_owed;
+  pre.sp_inventory_owed <- inventory_owed
 ;;
 
 let sell_leg_prepare
@@ -1412,8 +1429,18 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   let staked = Float.max 0.0 state.staked_base in
   let reserved_tradeable = Float.max 0.0 (state.reserved_base -. staked) in
   let venue_balance = pre.sp_venue_balance in
+  (* Same venue bound the gate uses: a reservation is only backed once the venue's free
+     base covers it, whatever the local ledger says. *)
+  let reservation_headroom = pre.sp_reservation_headroom in
+  let available =
+    Float.min
+      (Float.max 0.0 (asset_bal -. reserved_tradeable -. committed_sell))
+      reservation_headroom
+  in
   let qty =
-    if state.last_buy_sellable_qty > 0.0
+    if pre.sp_inventory_owed
+    then available
+    else if state.last_buy_sellable_qty > 0.0
     then state.last_buy_sellable_qty
     else (
       match state.last_buy_fill_qty with
@@ -1503,14 +1530,6 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
      sell is subtracted on EVERY venue via [locked_in_sells] (the in-flight sell ledger),
      so it can never be offered again - not even when the venue reports a gross figure or
      its open-order feed momentarily drops a live order. *)
-  (* Same venue bound the gate uses: a reservation is only backed once the venue's free
-     base covers it, whatever the local ledger says. *)
-  let reservation_headroom = pre.sp_reservation_headroom in
-  let available =
-    Float.min
-      (Float.max 0.0 (asset_bal -. reserved_tradeable -. committed_sell))
-      reservation_headroom
-  in
   let target_q = round_qty sell_qty asset.symbol asset.exchange in
   let effective_sell_qty, balance_ok =
     if ecfg.use_reserved_base_guard

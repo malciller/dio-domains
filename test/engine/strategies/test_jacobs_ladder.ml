@@ -5641,6 +5641,84 @@ let test_skimmed_fill_sell_uses_sellable_qty () =
        (Dio_strategies.Strategy_api.get_pending_orders 101))
 ;;
 
+let test_uncommitted_inventory_triggers_a_sell () =
+  (* A fill whose rung was skipped (partial fill under the venue floor, or a lagging
+     ledger) is stranded: with a sell already resting, nothing re-triggers the sell leg.
+     Free non-reserved inventory above the venue floor must place its own rung, sized to
+     the whole float so leftovers and dust clear together. *)
+  let symbol = "INVENTORY_OWED_ANT" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "alpaca";
+  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "alpaca";
+  state.grid_qty <- 0.037;
+  state.cached_sell_mult <- 0.99;
+  state.cached_venue_min_qty <- 0.000000001;
+  state.cached_venue_min_notional <- 1.0;
+  state.cached_qty_increment <- 0.000000001;
+  state.position_base <- 0.18;
+  state.position_initialized <- true;
+  state.position_venue_ts <- 99.0;
+  state.reserved_base <- 0.043;
+  state.attributed_balance_increase <- 0.0;
+  state.buy_credits_since_balance <- [];
+  state.asset_low <- false;
+  state.inflight_sell <- false;
+  state.just_filled_buy <- false;
+  state.last_buy_fill_price <- Some 110.0;
+  state.last_buy_fill_qty <- Some 0.037;
+  state.last_buy_sellable_qty <- 0.037;
+  state.persisted_sell_levels <- [ 115.0, 0.1 ];
+  Sell_orders.clear state.open_sell_orders;
+  Sell_orders.push state.open_sell_orders "resting-1" 115.0 0.1;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "alpaca"
+    ; symbol
+    ; qty = "0.037"
+    ; grid_interval = 1.0
+    ; sell_mult = "0.99"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0
+    ; taker_fee = None
+    ; accumulation_buffer = 0.1
+    ; base_accumulation = true
+    ; sell_levels_persistence = true
+    }
+  in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
+  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
+  let rec drain () =
+    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
+    | Some _ -> drain ()
+    | None -> ()
+  in
+  drain ();
+  Dio_strategies.Strategy_api.evaluate_sell_leg
+    ~persisted_reconcile:
+      (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+    ~state
+    ~now:101.0
+    ~asset
+    ~bid_price:110.0
+    ~ask_price:110.01
+    ~asset_balance:0.18
+    ~buy_attempted:false
+    ~ecfg
+    ~locked_in_sells:0.0
+    ~base_balance_age:None
+    ~oracle_halted:false;
+  check
+    bool
+    "the stranded float places its own sell without a fill event"
+    true
+    (List.exists
+       (fun (o : Dio_strategies.Strategy_common.strategy_order) ->
+         o.operation = Dio_strategies.Strategy_common.Place
+         && o.side = Dio_strategies.Strategy_common.Sell
+         && o.symbol = symbol
+         && abs_float (o.qty -. 0.037) < 1e-6)
+       (Dio_strategies.Strategy_api.get_pending_orders 101))
+;;
+
 let test_phantom_reserve_is_clamped () =
   (* reserved_base only ever grows. When it claims more base than the account holds the
      sellable float is gone and every sell is blocked below the venue floor. Clamp it, but
@@ -9884,6 +9962,10 @@ let () =
             "phantom reserve is clamped to the held base"
             `Quick
             test_phantom_reserve_is_clamped
+        ; test_case
+            "uncommitted inventory places its own sell"
+            `Quick
+            test_uncommitted_inventory_triggers_a_sell
         ; test_case
             "kraken partial inventory sells the clamp"
             `Quick
