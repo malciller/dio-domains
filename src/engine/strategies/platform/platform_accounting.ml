@@ -190,18 +190,30 @@ let effective_committed_sell_base
   else ledger_total
 ;;
 
-(** Base the reserve leaves sellable, bounded by the venue's own free figure.
+(** Sellable base, used by every venue's sell path.
 
-    The reserve is only backed once the venue's free base covers it. A local ledger can
-    over-track after a fill/hold race, and on hold-netted venues the committed-sell
-    deduction collapses to the short un-netted overlay, so nothing else bounds it: a
-    ledger surplus would offer base the venue does not have and dip into the reserve. A
-    NaN venue figure means no comparable reading; the caller's NaN gate already blocks
-    placement. *)
-let reserved_headroom ~(venue_free : float) ~(reserved : float) : float =
-  if Float.is_nan venue_free
-  then Float.infinity
-  else Float.max 0.0 (venue_free -. reserved)
+    [venue_available] is the venue's immediately-sellable base and already nets
+    resting-order holds (Alpaca [qty_available], Hyperliquid/Kraken/IBKR/Lighter
+    tradeable). [unreflected_credit] adds buy fills the venue has not netted yet.
+    [staked_base] backs the reserve first, so only the reserve above it reduces the
+    tradeable figure. [unnetted_hold] removes a sell placed but not yet reflected in
+    [venue_available]. A NaN venue figure means unknown, which is not sellable. *)
+let sellable_available
+  ~venue_available
+  ~unreflected_credit
+  ~reserved_base
+  ~staked_base
+  ~unnetted_hold
+  =
+  if Float.is_nan venue_available
+  then 0.0
+  else
+    Float.max
+      0.0
+      (venue_available
+       +. Float.max 0.0 unreflected_credit
+       -. Float.max 0.0 (reserved_base -. Float.max 0.0 staked_base)
+       -. Float.max 0.0 unnetted_hold)
 ;;
 
 (** Persisted-sell-level matching. Pure helpers shared by the grid's [sync_open_orders]

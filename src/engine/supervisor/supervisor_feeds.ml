@@ -205,23 +205,7 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
     let hl_ws_connect_fn () =
       Lwt.catch
         (fun () ->
-          let on_failure reason =
-            set_state hl_ws_conn (Failed reason);
-            Lwt.async (fun () ->
-              Lwt.catch
-                (fun () ->
-                  Lwt.pause ()
-                  >>= fun () ->
-                  start_async hl_ws_conn;
-                  Lwt.return_unit)
-                (fun exn ->
-                  Logging.warn_f
-                    ~section
-                    "[%s] Exception during emergency reconnection: %s"
-                    hl_ws_conn.name
-                    (Printexc.to_string exn);
-                  Lwt.return_unit))
-          in
+          let on_failure reason = set_state hl_ws_conn (Failed reason) in
           let on_heartbeat () = update_data_heartbeat hl_ws_conn in
           let on_connected () =
             set_state hl_ws_conn Connected;
@@ -747,22 +731,7 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
                                           Lwt.catch
                                             (fun () ->
                                               let on_failure reason =
-                                                set_state auth_ws_conn (Failed reason);
-                                                Lwt.async (fun () ->
-                                                  Lwt.catch
-                                                    (fun () ->
-                                                      Lwt.pause ()
-                                                      >>= fun () ->
-                                                      start_async auth_ws_conn;
-                                                      Lwt.return_unit)
-                                                    (fun exn ->
-                                                      Logging.warn_f
-                                                        ~section
-                                                        "[%s] Exception during emergency \
-                                                         reconnection: %s"
-                                                        auth_ws_conn.name
-                                                        (Printexc.to_string exn);
-                                                      Lwt.return_unit))
+                                                set_state auth_ws_conn (Failed reason)
                                               in
                                               let on_heartbeat () =
                                                 update_data_heartbeat auth_ws_conn
@@ -992,9 +961,6 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
                                                             set_state
                                                               ibkr_conn_sup
                                                               (Failed reason);
-                                                            update_circuit_breaker
-                                                              ibkr_conn_sup
-                                                              false;
                                                             if Ibkr.Market_hours
                                                                .is_market_open
                                                                  ()
@@ -1163,9 +1129,6 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
                                                                       set_state
                                                                         ibkr_conn_sup
                                                                         Connected;
-                                                                      update_circuit_breaker
-                                                                        ibkr_conn_sup
-                                                                        true;
                                                                       Logging.info
                                                                         ~section
                                                                         "\226\156\147 \
@@ -1244,9 +1207,6 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
                                                                    Contract resolution \
                                                                    failed: %s"
                                                                   error_msg;
-                                                                update_circuit_breaker
-                                                                  ibkr_conn_sup
-                                                                  false;
                                                                 set_state
                                                                   ibkr_conn_sup
                                                                   (Failed error_msg);
@@ -1257,7 +1217,6 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
                                                 ~section
                                                 "[ibkr_gateway] Connection failed: %s"
                                                 error_msg;
-                                              update_circuit_breaker ibkr_conn_sup false;
                                               Lwt.fail exn)
                                         in
                                         set_connect_fn

@@ -65,9 +65,16 @@ let close_quietly fd = Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.ret
 let tcp_connect ip port =
   let fd = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   let addr = Unix.ADDR_INET (Unix.inet_addr_of_string (Ipaddr.to_string ip), port) in
-  Lwt.catch
-    (fun () -> Lwt_unix.connect fd addr >|= fun () -> fd)
-    (fun exn -> close_quietly fd >>= fun () -> Lwt.fail exn)
+  let p =
+    Lwt.catch
+      (fun () -> Lwt_unix.connect fd addr >|= fun () -> fd)
+      (fun exn -> close_quietly fd >>= fun () -> Lwt.fail exn)
+  in
+  (* The dial is cancelled when its [Lwt_unix.with_timeout] slice expires, and [Lwt.catch]
+     does not run for cancellation: without this hook every timed-out address strands one
+     fd. *)
+  Lwt.on_cancel p (fun () -> Lwt.async (fun () -> close_quietly fd));
+  p
 ;;
 
 let tls_connect ctx fd hostname =
@@ -89,14 +96,18 @@ let connect ~ctx client =
     TCP { fd; ip; port }, ic, oc
   | `Unix_domain_socket (`File path) ->
     let fd = Lwt_unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-    Lwt.catch
-      (fun () ->
-        Lwt_unix.connect fd (Unix.ADDR_UNIX path)
-        >|= fun () ->
-        let ic = Lwt_io.of_fd ~mode:Lwt_io.Input fd in
-        let oc = Lwt_io.of_fd ~mode:Lwt_io.Output fd in
-        Domain_socket { fd; path }, ic, oc)
-      (fun exn -> close_quietly fd >>= fun () -> Lwt.fail exn)
+    let p =
+      Lwt.catch
+        (fun () ->
+          Lwt_unix.connect fd (Unix.ADDR_UNIX path)
+          >|= fun () ->
+          let ic = Lwt_io.of_fd ~mode:Lwt_io.Input fd in
+          let oc = Lwt_io.of_fd ~mode:Lwt_io.Output fd in
+          Domain_socket { fd; path }, ic, oc)
+        (fun exn -> close_quietly fd >>= fun () -> Lwt.fail exn)
+    in
+    Lwt.on_cancel p (fun () -> Lwt.async (fun () -> close_quietly fd));
+    p
   | `TLS (`Hostname host, `IP ip, `Port port)
   | `TLS_native (`Hostname host, `IP ip, `Port port)
   | `OpenSSL (`Hostname host, `IP ip, `Port port) ->

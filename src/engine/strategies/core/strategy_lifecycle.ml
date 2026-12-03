@@ -287,7 +287,23 @@ let reconcile_position
       | Some _ -> venue_ts > state.position_venue_ts +. 0.001
       | None -> asset_balance <> state.last_seen_asset_balance
     in
-    if (not state.position_initialized) || is_new_message
+    let predates_last_fill =
+      (* Alpaca only: its balance timestamp is the positions request start, so it is
+         comparable to the local fill clock. Other venues expose a venue-clock change time
+         that can trail the local handler and would stall adoption if gated the same way. *)
+      state.exchange_id = "alpaca"
+      && state.position_initialized
+      && state.last_base_fill_ts > 0.0
+      && venue_ts <= state.last_base_fill_ts +. 0.001
+    in
+    if predates_last_fill
+    then
+      (* A sample requested before the last base fill can still report the pre-fill book,
+         even though it was delivered after the fill. Adopting it resurrects base the fill
+         already moved (a sell fill re-raises the ledger, and the next sell sizes into
+         reserved_base). Keep the fill-aware ledger; the first post-fill sample adopts. *)
+      ()
+    else if (not state.position_initialized) || is_new_message
     then (
       (* The venue gross read (module lookup + two balance atomics) is paid only when a
          message is actually adopted, not every cycle. *)
@@ -586,17 +602,29 @@ let evaluate_asset_low_recovery
         ~held_gross
         ~unreflected
         ~base_balance_age);
+    (* Same sellable basis as the sell leg: the venue's available figure, buy credits it
+       has not netted, the reserve (staked backs it first), and an un-netted sell hold.
+       Alpaca's tradeable accessor is gross, so it uses [qty_available]; every other venue
+       already reports the tradeable figure. *)
+    let venue_free = if is_alpaca then asset_available else asset_balance in
+    let reserved_tradeable =
+      Float.max 0.0 (state.reserved_base -. Float.max 0.0 state.staked_base)
+    in
+    let ledger_basis =
+      Float.max 0.0 (asset_bal -. reserved_tradeable -. committed_sell)
+    in
     let available_asset =
-      if is_alpaca && not (Float.is_nan asset_available)
-      then
-        (* Alpaca: the venue's own [qty_available] is authoritative for what is free of
-           resting holds. The stale poll is bridged with the un-polled buy credit overlay;
-           the ledger is NOT subtracted here (it is the eventually-consistent
-           reconstruction this path exists to avoid). *)
-        Float.max
-          0.0
-          (asset_available +. unreflected -. state.reserved_base -. unnetted_hold)
-      else asset_bal -. state.reserved_base -. committed_sell
+      if Float.is_nan venue_free
+      then ledger_basis
+      else
+        Float.min
+          ledger_basis
+          (Platform_accounting.sellable_available
+             ~venue_available:venue_free
+             ~unreflected_credit:unreflected
+             ~reserved_base:state.reserved_base
+             ~staked_base:state.staked_base
+             ~unnetted_hold)
     in
     (* Clear on the venue minimum, not the full grid qty: the sell body clamps to free
        base, but a skim can leave less than one full order and would pin the latch. *)
@@ -951,8 +979,8 @@ let apply_open_order_delta ~state ~now_time ~ecfg ~changes =
       else (
         match Hashtbl.find_opt state.sell_commitments oid with
         | Some c when c.sc_seen || c.sc_acked ->
-          (* A delta removal is not authoritative where the feed can omit a live sell for a
-             cycle (Alpaca cancel+replace); keep it so the 2*gi clamp never vanishes. *)
+          (* A delta removal is not authoritative where the feed can omit a live sell for
+             a cycle (Alpaca cancel+replace); keep it so the 2*gi clamp never vanishes. *)
           if ecfg.evict_unlisted_sells
           then (
             Hashtbl.remove state.sell_commitments oid;
@@ -1281,7 +1309,7 @@ let sync_open_orders
         else (
           any_unlisted := true;
           if c.sc_seen || c.sc_acked
-          then (
+          then
             if ecfg.evict_unlisted_sells
             then to_remove := id :: !to_remove
             else (
@@ -1289,7 +1317,7 @@ let sync_open_orders
               if c.sc_unlisted_scans > unlisted_sell_scan_limit
               then to_remove := id :: !to_remove
               else if not (Sell_orders.exists_id state.open_sell_orders id)
-              then Sell_orders.push state.open_sell_orders id c.sc_price c.sc_qty))
+              then Sell_orders.push state.open_sell_orders id c.sc_price c.sc_qty)
           else if now_time -. c.sc_armed <= sell_commitment_in_flight_timeout_s
           then (
             if not (Sell_orders.exists_id state.open_sell_orders id)

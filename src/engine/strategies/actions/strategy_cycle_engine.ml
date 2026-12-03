@@ -2226,37 +2226,43 @@ let buy_gate_live c (p : Jac.buy_plan) =
 let buy_place_send c =
   match c.cg_state, c.cg_asset with
   | Some state, Some asset ->
-    let p = buy_plan_exn c in
-    if not (buy_gate_live c p)
-    then
-      Logging.info_f
-        ~section
-        "buy send suppressed for %s: the compiled guard passed on a stale fact \
-         (funded=%b capital_low=%b inflight=%b tracked=%s cooldown=%b crossing=%b)"
-        asset.symbol
-        p.bp_balance_ok
-        state.capital_low
-        state.inflight_buy
-        (match state.last_buy_order_id with
-         | Some id -> id
-         | None -> "none")
-        (Hashtbl.mem state.amend_cooldowns "place_Buy")
-        p.bp_crossing
+    (* The reference action is a silent no-op at max exposure. Logging the send here made
+       a paused asset emit an INFO every cycle (SOL/ETH ran at ~4/s), burying everything
+       else. *)
+    if state.exposure_high
+    then ()
     else (
-      Logging.info_f
-        ~section
-        "buy send %s: cycle=%d price=%.4f open_scan=%d"
-        asset.symbol
-        c.cg_cycle
-        p.bp_price
-        c.cg_open_buy_count;
-      c.cg_buy_attempted
-      <- Jac.buy_place_send
-           ~state
-           ~now:c.cg_now
-           ~asset
-           ~qty:p.bp_qty
-           ~buy_price:p.bp_price)
+      let p = buy_plan_exn c in
+      if not (buy_gate_live c p)
+      then
+        Logging.info_f
+          ~section
+          "buy send suppressed for %s: the compiled guard passed on a stale fact \
+           (funded=%b capital_low=%b inflight=%b tracked=%s cooldown=%b crossing=%b)"
+          asset.symbol
+          p.bp_balance_ok
+          state.capital_low
+          state.inflight_buy
+          (match state.last_buy_order_id with
+           | Some id -> id
+           | None -> "none")
+          (Hashtbl.mem state.amend_cooldowns "place_Buy")
+          p.bp_crossing
+      else (
+        Logging.info_f
+          ~section
+          "buy send %s: cycle=%d price=%.4f open_scan=%d"
+          asset.symbol
+          c.cg_cycle
+          p.bp_price
+          c.cg_open_buy_count;
+        c.cg_buy_attempted
+        <- Jac.buy_place_send
+             ~state
+             ~now:c.cg_now
+             ~asset
+             ~qty:p.bp_qty
+             ~buy_price:p.bp_price))
   | _ -> ()
 ;;
 

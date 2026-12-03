@@ -50,19 +50,22 @@ let test_circuit_breaker_initial () =
   Alcotest.(check int) "zero failures" 0 conn.circuit_breaker_failures
 ;;
 
-let test_circuit_breaker_failure_counting () =
-  let conn = Supervisor.register_for_monitoring ~name:"cb_fail_test" in
-  Supervisor.update_circuit_breaker conn false;
-  Supervisor.update_circuit_breaker conn false;
-  Supervisor.update_circuit_breaker conn false;
-  Supervisor.update_circuit_breaker conn false;
-  (* Fifth failure opens breaker. *)
-  Supervisor.update_circuit_breaker conn false;
+let test_circuit_breaker_wired_to_state () =
+  let conn = Supervisor.register_for_monitoring ~name:"cb_state_test" in
+  for _ = 1 to 5 do
+    Supervisor.set_state conn (Supervisor_types.Failed "dial failed")
+  done;
   Alcotest.(check int) "five failures" 5 conn.circuit_breaker_failures;
   Alcotest.(check bool)
-    "circuit breaker open"
+    "fifth failed state opens breaker"
     true
-    (conn.circuit_breaker = Supervisor_types.Open)
+    (conn.circuit_breaker = Supervisor_types.Open);
+  Supervisor.set_state conn Supervisor_types.Connected;
+  Alcotest.(check bool)
+    "connected state closes breaker"
+    true
+    (conn.circuit_breaker = Supervisor_types.Closed);
+  Alcotest.(check int) "success clears failure count" 0 conn.circuit_breaker_failures
 ;;
 
 let test_circuit_breaker_recovery () =
@@ -75,7 +78,7 @@ let test_circuit_breaker_recovery () =
     "allows connection after timeout"
     true
     (Supervisor.circuit_breaker_allows_connection conn);
-  Supervisor.update_circuit_breaker conn true;
+  Supervisor.set_state conn Supervisor_types.Connected;
   Alcotest.(check bool)
     "circuit breaker closed after success"
     true
@@ -511,9 +514,9 @@ let () =
     ; ( "circuit_breaker"
       , [ Alcotest.test_case "initial state" `Quick test_circuit_breaker_initial
         ; Alcotest.test_case
-            "failure counting"
+            "state failures feed the breaker"
             `Quick
-            test_circuit_breaker_failure_counting
+            test_circuit_breaker_wired_to_state
         ; Alcotest.test_case "recovery" `Quick test_circuit_breaker_recovery
         ] )
     ; "token_store", [ Alcotest.test_case "token operations" `Quick test_token_store ]

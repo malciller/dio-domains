@@ -141,11 +141,9 @@ let has_active_sell state =
 (* Sell-commitment ledger *)
 (* *)
 (* Single source of truth for base committed to a sell on any venue. *)
-(* Sellable base = spot_holding - reserved_base - committed_sell_base. *)
-(* Only [spot_holding] is venue-specific (on Alpaca, the venue's own *)
-(* free figure). A resting or in-flight sell's base is never offered *)
-(* again regardless of the open-order feed, so a dropped live order *)
-(* (reconnect/snapshot truncation) cannot make its base look free. *)
+(* A resting or in-flight sell's base is never offered again regardless *)
+(* of the open-order feed, so a dropped live order (reconnect/snapshot *)
+(* truncation) cannot make its base look free. *)
 (* ------------------------------------------------------------------ *)
 
 (** Seconds a dispatched sell with no venue confirmation is kept as committed base.
@@ -183,7 +181,8 @@ let upsert_sell_commitment ~state ~id ~price ~qty ~seen ~acked =
         c.sc_qty <- qty;
         c.sc_seen <- c.sc_seen || seen;
         c.sc_acked <- c.sc_acked || acked);
-      if seen then (
+      if seen
+      then (
         c.sc_listed <- true;
         c.sc_unlisted_scans <- 0);
       changed

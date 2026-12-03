@@ -397,9 +397,9 @@ module Alpaca_impl = struct
     in
     match find_existing () with
     | None ->
-      (* Still routing: the venue has not listed it yet. Cancelling now parks the cancel in
-         [pending_cancel] and the replacement stalls to the settle timeout, leaving the book
-         empty. The executions store listing the order is the retry event. *)
+      (* Still routing: the venue has not listed it yet. Cancelling now parks the cancel
+         in [pending_cancel] and the replacement stalls to the settle timeout, leaving the
+         book empty. The executions store listing the order is the retry event. *)
       Lwt.return (Error "order not yet confirmed by the venue")
     | Some { status = Types.Pending; _ } ->
       Lwt.return (Error "order not yet confirmed by the venue")
@@ -486,8 +486,8 @@ module Alpaca_impl = struct
      sizing uses this. Gross [get_balance] is retained for the ledger and oracle. *)
   let get_available_balance_fast ~asset () = Alpaca_balances.get_available_balance asset
   let get_balance_age_fast ~asset:_ () = Alpaca_balances.get_balance_age ()
-  let get_balance_updated_at ~asset:_ = Alpaca_balances.get_balance_updated_at ()
-  let get_balance_updated_at_fast ~asset:_ () = Alpaca_balances.get_balance_updated_at ()
+  let get_balance_updated_at ~asset = Alpaca_balances.get_balance_updated_at asset
+  let get_balance_updated_at_fast ~asset () = Alpaca_balances.get_balance_updated_at asset
   let resync_market_state ~symbol:_ () = ()
   let get_total_balance ~asset = Alpaca_balances.get_total_balance asset
   let get_staked_balance ~asset:_ = 0.0

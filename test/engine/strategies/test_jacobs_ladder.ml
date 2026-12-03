@@ -1676,6 +1676,42 @@ let test_position_ledger_bridges_unreflected_fill () =
   drain ()
 ;;
 
+let test_position_reconcile_rejects_pre_fill_sample () =
+  (* Regression: a positions sample requested before a sell fill can be delivered after it
+     and still carry the pre-fill book. Adopting that rise resurrects the sold base and
+     lets the next sell size into reserved_base. A sample whose request time predates the
+     last fill must not move the ledger. *)
+  let symbol = "LEDGER_PREFILL/ALPACA/ANT" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "alpaca";
+  state.position_base <- 0.12430422;
+  state.position_initialized <- true;
+  state.position_venue_ts <- 998.0;
+  state.last_base_fill_ts <- 1000.0;
+  state.buy_credits_since_balance <- [];
+  state.sell_holds_since_balance <- [];
+  (* Requested at 999, before the fill at 1000, delivered late with the pre-fill total. *)
+  Dio_strategies.Strategy_api.reconcile_position
+    ~asset_gross:(fun () -> None)
+    ~state
+    ~now:1000.5
+    ~base_balance_age:(Some 1.5)
+    ~asset_balance:0.15149158;
+  check
+    (float 1e-12)
+    "a pre-fill sample cannot raise the ledger"
+    0.12430422
+    state.position_base;
+  (* The first post-fill sample (requested at 1002) reports the sold position. *)
+  Dio_strategies.Strategy_api.reconcile_position
+    ~asset_gross:(fun () -> None)
+    ~state
+    ~now:1002.5
+    ~base_balance_age:(Some 0.5)
+    ~asset_balance:0.12430422;
+  check (float 1e-12) "a post-fill sample still adopts" 0.12430422 state.position_base
+;;
+
 let test_position_reconcile_fee_drop_still_retires_credit () =
   (* Regression: on Hyperliquid the buy fee is subtracted from the received base, so the
      tradeable figure falls by the fee (0.00006 on 0.15) while gross rose by the whole
@@ -6264,14 +6300,15 @@ let pushed_sell_for symbol =
 
 let test_alpaca_owed_sell_survives_lagging_venue_free () =
   (* A buy fill is owed its 1:1 sell on the fill tick. Alpaca's free-base figure
-     (qty_available) lags the fill; sizing off it read 0 while the account held the new
-     base, which dropped the rung and left the next sell ~10% away. The ledger basis puts
-     Alpaca on the same footing as every other venue. *)
+     (qty_available) lags the fill; the un-reflected buy credit bridges it so the owed
+     sell still places on the fill tick. *)
   let symbol = "ALPACA_LAG_FREE/USD" in
   let state = reset_alpaca_excess_state symbol in
   state.just_filled_buy <- true;
   state.last_buy_fill_price <- Some 100.0;
   state.last_buy_fill_qty <- Some 1.0;
+  state.buy_credits_since_balance <- [ 100.0, 1.0 ];
+  state.credit_anchor <- 0.0;
   Alpaca.Balances.set_available_balance_for_test symbol 0.0;
   let asset = alpaca_excess_asset ~symbol in
   let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
@@ -6292,8 +6329,7 @@ let test_alpaca_owed_sell_survives_lagging_venue_free () =
       ~base_balance_age:None
       ~oracle_halted:false
   in
-  (* Tick 1: the venue free figure lags at 0, but the ledger holds the filled lot, so the
-     owed sell places on the fill tick like every other venue. *)
+  (* Tick 1: the venue free figure lags at 0, but the buy credit covers the filled lot. *)
   evaluate ~now:100.0 ~balance:1.0;
   (match pushed_sell_for symbol with
    | Some o ->
@@ -6303,6 +6339,7 @@ let test_alpaca_owed_sell_survives_lagging_venue_free () =
    | None ->
      failwith "expected the owed sell on the fill tick despite a lagging venue figure");
   (* Tick 2: the venue figure catches up - no second rung at the same price. *)
+  state.buy_credits_since_balance <- [];
   Alpaca.Balances.set_available_balance_for_test symbol 1.0;
   evaluate ~now:101.0 ~balance:1.0;
   check
@@ -6422,9 +6459,9 @@ let test_alpaca_inflight_amend_rung_not_restored () =
 ;;
 
 let test_alpaca_reserve_is_excluded_from_ledger_basis () =
-  (* Alpaca is sized off the ledger like every other venue: gross 3.0, reserved 0.00234,
-     nothing committed, so the free 2.9977 is sellable and the reserve is never offered.
-     With the whole balance reserved the same account places nothing. *)
+  (* Every venue sizes off its available figure: 3.0 free, reserved 0.00234, so 2.99766 is
+     sellable and the reserve is never offered. With the whole balance reserved the same
+     account places nothing. *)
   let symbol = "ALPACA_RESERVE_LEDGER/USD" in
   let state = reset_alpaca_excess_state symbol in
   state.reserved_base <- 0.00234;
@@ -6433,7 +6470,7 @@ let test_alpaca_reserve_is_excluded_from_ledger_basis () =
   state.just_filled_buy <- true;
   state.last_buy_fill_price <- Some 100.0;
   state.last_buy_fill_qty <- Some 1.0;
-  Alpaca.Balances.set_available_balance_for_test symbol 0.00234;
+  Alpaca.Balances.set_available_balance_for_test symbol 3.0;
   let asset = alpaca_excess_asset ~symbol in
   let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
   let evaluate () =
@@ -6509,6 +6546,39 @@ let test_alpaca_restore_prunes_unfundable_rung () =
        (List.exists
           (fun (p, _) -> abs_float (p -. 101.0) < 1e-6)
           state.persisted_sell_levels))
+;;
+
+let test_alpaca_restore_keeps_rung_while_venue_free_lags () =
+  (* A manual cancel frees the base on the ledger at once, but Alpaca's [qty_available]
+     keeps counting it as held until the next poll. The restore budget must not prune a
+     rung the ledger can fund. *)
+  let symbol = "ALPACA_RESTORE_CANCEL_LAG/USD" in
+  let state = reset_alpaca_excess_state symbol in
+  state.persisted_sell_levels <- [ 101.0, 1.0 ];
+  Alpaca.Balances.set_available_balance_for_test symbol 0.0;
+  let asset = alpaca_excess_asset ~symbol in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
+  Dio_strategies.Strategy_api.evaluate_sell_leg
+    ~persisted_reconcile:
+      (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+    ~state
+    ~now:100.0
+    ~asset
+    ~bid_price:100.0
+    ~ask_price:100.1
+    ~asset_balance:1.0
+    ~buy_attempted:false
+    ~ecfg
+    ~locked_in_sells:0.0
+    ~base_balance_age:None
+    ~oracle_halted:false;
+  check
+    bool
+    "a lagging venue figure does not prune a ledger-funded rung"
+    true
+    (List.exists
+       (fun (p, _) -> abs_float (p -. 101.0) < 1e-6)
+       state.persisted_sell_levels)
 ;;
 
 let test_alpaca_restore_replaces_top_down_and_prunes_the_bottom () =
@@ -10047,6 +10117,10 @@ let () =
             `Quick
             test_position_reconcile_freshness_gate
         ; test_case
+            "a pre-fill balance sample cannot raise the ledger"
+            `Quick
+            test_position_reconcile_rejects_pre_fill_sample
+        ; test_case
             "a buy fill under a fee-sized tradeable drop retires its credit"
             `Quick
             test_position_reconcile_fee_drop_still_retires_credit
@@ -10202,6 +10276,10 @@ let () =
             "alpaca restore drops an un-fundable rung"
             `Quick
             test_alpaca_restore_prunes_unfundable_rung
+        ; test_case
+            "alpaca restore keeps a rung while the venue figure lags"
+            `Quick
+            test_alpaca_restore_keeps_rung_while_venue_free_lags
         ; test_case
             "alpaca restore replaces top-down and prunes the bottom"
             `Quick

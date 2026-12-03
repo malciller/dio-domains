@@ -931,7 +931,6 @@ type sell_pre =
   ; mutable sp_committed_total : float
   ; mutable sp_unnetted_hold : float
   ; mutable sp_unreflected_credit : float
-  ; mutable sp_reservation_headroom : float
   ; mutable sp_capital_exhausted : bool
   ; mutable sp_asset_low_residual_ok : bool
   ; mutable sp_should_trigger_sell : bool
@@ -956,7 +955,6 @@ let fresh_sell_pre () =
   ; sp_committed_total = 0.0
   ; sp_unnetted_hold = 0.0
   ; sp_unreflected_credit = 0.0
-  ; sp_reservation_headroom = 0.0
   ; sp_capital_exhausted = false
   ; sp_asset_low_residual_ok = false
   ; sp_should_trigger_sell = false
@@ -1038,25 +1036,34 @@ let sell_leg_prepare_into
   (* Staked/earn base cannot be sold, so it backs the reservation first: only the reserved
      amount above the staked balance reduces the tradeable float. *)
   let staked = Float.max 0.0 state.staked_base in
+  (* One sizing basis on every venue: the venue's own available figure, overlaid with buy
+     fills it has not netted, minus the reserve and a sell placed but not yet netted.
+     Alpaca is the only venue whose tradeable accessor is gross, so it uses
+     [qty_available]; everywhere else [asset_balance] already is the tradeable figure.
+     Staked base backs the reserve first. Bounded by the commitment ledger so base a
+     resting/in-flight sell already holds is never offered again even if the venue's
+     open-order feed drops the order. When the venue exposes no available figure (NaN),
+     the ledger basis is the fallback. *)
+  let venue_free = if is_alpaca then venue_available_base ~asset else asset_balance in
   let reserved_tradeable = Float.max 0.0 (state.reserved_base -. staked) in
-  (* Hard bound on anything the reserve leaves sellable: the venue's own free base. A
-     local ledger can outrun it after a fill/hold race, and a reservation is only real
-     once the venue's free base covers it. *)
-  let reservation_headroom =
-    Platform_accounting.reserved_headroom
-      ~venue_free:(asset_balance +. unreflected_credit)
-      ~reserved:reserved_tradeable
-  in
-  (* One sizing basis on every venue: the ledger minus the reserve and every committed
-     sell. Alpaca's venue free figure is not a sizing input - it lags a fill. *)
-  let available_base =
+  let ledger_basis =
     if Float.is_nan asset_balance
     then 0.0
-    else ledger_balance -. reserved_tradeable -. committed_sell
+    else Float.max 0.0 (ledger_balance -. reserved_tradeable -. committed_sell)
   in
-  (* Reserve-bounded headroom from the local ledger. Always uses the full commitment, even
-     when the venue-reported sizing basis collapses it, so a stale [qty_available] cannot
-     authorize committing [reserved_base]. *)
+  let available_base =
+    if Float.is_nan venue_free
+    then ledger_basis
+    else
+      Float.min
+        ledger_basis
+        (Platform_accounting.sellable_available
+           ~venue_available:venue_free
+           ~unreflected_credit
+           ~reserved_base:state.reserved_base
+           ~staked_base:staked
+           ~unnetted_hold)
+  in
   Strategy_state.sub_stop state Strategy_state.Splan_overlays _sp_ov;
   (* The persisted-sell grid is reconciled once per execution and the result is reused by
      the three persisted-sell branches below. After the pruning below rebuilds
@@ -1083,7 +1090,7 @@ let sell_leg_prepare_into
          order. After a manual cancel the order leaves the committed set but its base
          stays in [position_total], so the headroom still funds the rung - by exactly
          [target_q - reserved_base]. *)
-      let available_for_missing_sells = Float.max 0.0 available_base in
+      let available_for_missing_sells = ledger_basis in
       let missing_desc =
         List.sort (fun (p1, _) (p2, _) -> Float.compare p2 p1) missing_levels
       in
@@ -1136,19 +1143,9 @@ let sell_leg_prepare_into
           q)
       !pruned_missing);
   Strategy_state.sub_stop state Strategy_state.Splan_reconcile _sp_rec;
-  (* Balance basis per venue: [locked_in_sells] (the in-flight sell ledger total) is
-     subtracted on EVERY venue so base committed to a resting or in-flight sell is never
-     considered free, regardless of whether the venue's reported figure nets open-order
-     holds. It MUST be the same basis the sizing branch below uses ([available]), or the
-     inventory gate and the sizing disagree. *)
-  let inventory_basis =
-    if Float.is_nan asset_balance
-    then 0.0
-    else
-      Float.min
-        (ledger_balance -. reserved_tradeable -. committed_sell)
-        reservation_headroom
-  in
+  (* The inventory gate reads the same venue-authoritative sellable figure the body clamps
+     to, so the two can never disagree. *)
+  let inventory_basis = available_base in
   (* Inventory gate for sell placement: available non-accrued inventory must cover the
      VENUE MINIMUM accepted order size. The venue minimum is the exchange's floor -
      entirely separate from the grid's configured order [qty]. Venues express it two ways:
@@ -1307,7 +1304,6 @@ let sell_leg_prepare_into
   pre.sp_committed_total <- committed_total;
   pre.sp_unnetted_hold <- unnetted_hold;
   pre.sp_unreflected_credit <- unreflected_credit;
-  pre.sp_reservation_headroom <- reservation_headroom;
   pre.sp_capital_exhausted <- capital_exhausted;
   pre.sp_asset_low_residual_ok <- asset_low_residual_ok;
   pre.sp_should_trigger_sell <- should_trigger_sell;
@@ -1426,17 +1422,10 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   let nothing_placeable = pre.sp_nothing_placeable in
   let sell_transient = pre.sp_sell_transient in
   let asset_bal = ledger_balance in
-  let staked = Float.max 0.0 state.staked_base in
-  let reserved_tradeable = Float.max 0.0 (state.reserved_base -. staked) in
   let venue_balance = pre.sp_venue_balance in
-  (* Same venue bound the gate uses: a reservation is only backed once the venue's free
-     base covers it, whatever the local ledger says. *)
-  let reservation_headroom = pre.sp_reservation_headroom in
-  let available =
-    Float.min
-      (Float.max 0.0 (asset_bal -. reserved_tradeable -. committed_sell))
-      reservation_headroom
-  in
+  (* One sizing basis on every venue: computed once in prepare from the venue's available
+     figure (see [sellable_available]). *)
+  let available = pre.sp_available_base in
   let qty =
     if pre.sp_inventory_owed
     then available

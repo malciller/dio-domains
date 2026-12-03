@@ -506,13 +506,14 @@ let () =
           let free_kb = (s.heap_words - s.live_words) * (Sys.word_size / 8) / 1024 in
           Logging.info_f
             ~section:"memory"
-            "heap=%dMB live=%dKB free=%dKB runtime=%.0fs gc_major=%d chunks=%d"
+            "heap=%dMB live=%dKB free=%dKB runtime=%.0fs gc_major=%d chunks=%d fds=%d"
             heap_mb
             live_kb
             free_kb
             runtime
             s.major_collections
-            s.heap_chunks;
+            s.heap_chunks
+            (Leak_probe.open_fds ());
           Leak_probe.report ();
           (* Spawn next cycle independently to break the Lwt.bind chain. *)
           Lwt.async loop;

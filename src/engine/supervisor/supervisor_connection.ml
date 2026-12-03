@@ -124,6 +124,29 @@ let register_for_monitoring ~name =
   conn
 ;;
 
+(** Records a successful or failed connection attempt for the circuit breaker. Callers
+    must hold [conn.mutex]. Five consecutive failures open the breaker for 300s, which is
+    the only thing that stops a dial loop from hammering a venue or a dead network path
+    indefinitely. *)
+let note_connect_result_unlocked conn success =
+  if success
+  then (
+    conn.circuit_breaker <- Closed;
+    conn.circuit_breaker_failures <- 0;
+    conn.circuit_breaker_last_failure <- None)
+  else (
+    conn.circuit_breaker_failures <- conn.circuit_breaker_failures + 1;
+    conn.circuit_breaker_last_failure <- Some (Unix.time ());
+    if conn.circuit_breaker_failures >= 5
+    then (
+      conn.circuit_breaker <- Open;
+      Logging.warn_f
+        ~section
+        "[%s] Circuit breaker OPEN after %d consecutive failures"
+        conn.name
+        conn.circuit_breaker_failures))
+;;
+
 (** Transitions to [new_state], updating timestamps and counters under the per-connection
     mutex. Propagates changes to the supervisor cache at most once per second. *)
 let set_state conn new_state =
@@ -140,6 +163,7 @@ let set_state conn new_state =
      conn.last_ping_warn <- 0.0;
      Atomic.set conn.ping_failures 0;
      conn.total_connections <- conn.total_connections + 1;
+     note_connect_result_unlocked conn true;
      Logging.info_f
        ~section
        "[%s] Connection established (total: %d)"
@@ -160,6 +184,7 @@ let set_state conn new_state =
      conn.last_disconnected <- Some (Unix.time ());
      conn.last_connecting <- None;
      conn.reconnect_attempts <- conn.reconnect_attempts + 1;
+     note_connect_result_unlocked conn false;
      let attempts = conn.reconnect_attempts in
      (* WARN while the supervisor can still repair. ERROR only when repair is impossible
         (no connect function or an open breaker) or the retry loop keeps failing. *)
@@ -265,29 +290,6 @@ let circuit_breaker_allows_connection conn =
   let allowed = circuit_breaker_allows_connection_unlocked conn in
   Mutex.unlock conn.mutex;
   allowed
-;;
-
-(** Updates circuit breaker state: on success resets to [Closed]; on failure increments
-    the counter and opens the circuit after 5 consecutive failures. *)
-let update_circuit_breaker conn success =
-  Mutex.lock conn.mutex;
-  if success
-  then (
-    conn.circuit_breaker <- Closed;
-    conn.circuit_breaker_failures <- 0;
-    conn.circuit_breaker_last_failure <- None)
-  else (
-    conn.circuit_breaker_failures <- conn.circuit_breaker_failures + 1;
-    conn.circuit_breaker_last_failure <- Some (Unix.time ());
-    if conn.circuit_breaker_failures >= 5
-    then (
-      conn.circuit_breaker <- Open;
-      Logging.warn_f
-        ~section
-        "[%s] Circuit breaker OPEN after %d consecutive failures"
-        conn.name
-        conn.circuit_breaker_failures));
-  Mutex.unlock conn.mutex
 ;;
 
 (** Schedules [connect_fn] on the Lwt event loop if the circuit breaker permits and the

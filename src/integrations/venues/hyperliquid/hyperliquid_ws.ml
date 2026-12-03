@@ -819,8 +819,10 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
   (match old with
    | None -> Lwt.return_unit
    | Some old ->
+     (* Abort, not close: [Lwt_io.close] flushes first and a dead peer never drains, so a
+        timed-out close would strand the socket's fds for the process lifetime. *)
      Lwt.catch
-       (fun () -> Lwt_unix.with_timeout 2.0 (fun () -> Ws_lwt.close_transport old))
+       (fun () -> Ws_lwt.abort_transport old)
        (fun exn ->
          Logging.debug_f
            ~section
@@ -861,9 +863,7 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
            ~section
            "WebSocket handshake superseded (gen %d); closing the new socket"
            my_gen;
-         Lwt.catch
-           (fun () -> Lwt_unix.with_timeout 2.0 (fun () -> Ws_lwt.close_transport conn))
-           (fun _ -> Lwt.return_unit)))
+         Lwt.catch (fun () -> Ws_lwt.abort_transport conn) (fun _ -> Lwt.return_unit)))
       >>= fun () ->
       let stream =
         Lwt_stream.from (fun () ->

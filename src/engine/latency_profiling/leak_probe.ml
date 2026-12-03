@@ -107,6 +107,15 @@ let start () =
     Logging.info_f ~section "live survivor profiler started (rate %g)" rate)
 ;;
 
+(** Counts this process's open file descriptors. Both Linux [/proc/self/fd] and the macOS
+    [/dev/fd] view list the descriptor used to read the directory itself, hence the [-1].
+    A socket leak shows up here before it becomes an EMFILE or a poller stall. *)
+let open_fds () =
+  let dir = if Sys.file_exists "/proc/self/fd" then "/proc/self/fd" else "/dev/fd" in
+  try max 0 (Array.length (Sys.readdir dir) - 1) with
+  | _ -> -1
+;;
+
 (** Log the sites with the most live samples and their growth since the last call. The
     leaked site shows both a large absolute count and steady positive growth. *)
 let report () =

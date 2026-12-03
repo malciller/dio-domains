@@ -37,11 +37,21 @@ let get_balance_age () =
   if lu > 0.0 then Some (Unix.gettimeofday () -. lu) else None
 ;;
 
-(** Venue time of the last successful poll, or [None] before the first. One poll publishes
-    balances, available quantities, and positions together, so this single timestamp
-    covers every input to the tradeable figure. *)
-let get_balance_updated_at () =
-  let lu = Atomic.get last_update in
+(** Start of the positions request that produced the published figures. Positions can be
+    captured before a fill lands but delivered after it, so receipt time cannot prove the
+    sample includes the fill. Request time is the conservative content timestamp: a sample
+    requested before a fill may predate it, and the strategy refuses to raise the ledger
+    from one. *)
+let positions_request_started_at = Atomic.make 0.0
+
+(** Venue time of the last successful poll, or [None] before the first. A poll publishes
+    balances, available quantities, and positions together. Cash is republished on every
+    successful account read, so its clock is the poll receipt; position figures keep the
+    positions request start, since a stale in-flight response must not masquerade as
+    post-fill. One clock per published value keeps this usable as a seqlock version. *)
+let get_balance_updated_at asset =
+  let is_cash = String.equal asset "USD" || String.equal asset "USDC" in
+  let lu = Atomic.get (if is_cash then last_update else positions_request_started_at) in
   if lu > 0.0 then Some lu else None
 ;;
 
@@ -108,6 +118,9 @@ let update_balances () =
   Alpaca_rest.get_account ()
   >>= function
   | Ok acc ->
+    (* Content clock starts here: a positions response requested before a fill may still
+       report the pre-fill book, even though it is delivered after the fill. *)
+    let positions_requested_at = Unix.gettimeofday () in
     Alpaca_rest.get_positions ()
     >>= fun pos_res ->
     (* Build new snapshots entirely before publishing; readers never observe a
@@ -182,6 +195,11 @@ let update_balances () =
      | Ok _ -> Hashtbl.iter (fun symbol price -> !mark_observer symbol price) new_marks
      | Error _ -> ());
     Atomic.set initial_data_received true;
+    (* Only a successful positions read advances the content clock; a retained previous
+       snapshot keeps its older request time. *)
+    (match pos_res with
+     | Ok _ -> Atomic.set positions_request_started_at positions_requested_at
+     | Error _ -> ());
     Atomic.set last_update (Unix.time ());
     (* Alpaca has no balance push, so this poll is the acquisition edge. Notify only when
        the published figure actually moved; the oracle re-reads the live table. *)
