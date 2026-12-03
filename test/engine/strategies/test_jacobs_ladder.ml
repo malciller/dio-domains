@@ -707,8 +707,8 @@ let test_unnetted_sell_hold_expires_after_grace () =
   state.last_buy_fill_qty <- Some 0.18;
   (* Armed hold with no confirmation (placement rejected or no balance message): past the
      grace window it must decay so sells are not blocked indefinitely. Age is None, so the
-     15s grace governs. No new placement is triggered this tick; the prune alone is
-     exercised. *)
+     15s grace governs. The empty book re-triggers a placement, so only a hold armed by
+     this tick may remain. *)
   state.sell_holds_since_balance <- [ 0.0, 0.38 ];
   let asset =
     { Dio_strategies.Strategy_api.exchange = "hyperliquid"
@@ -750,14 +750,14 @@ let test_unnetted_sell_hold_expires_after_grace () =
     bool
     "stale unnetted hold decays after the grace window"
     true
-    (state.sell_holds_since_balance = []);
+    (List.for_all (fun (ts, _) -> ts > 5.0) state.sell_holds_since_balance);
   drain ()
 ;;
 
 let test_unnetted_sell_hold_capped_even_with_age () =
   (* Hold decay when the feed reports freshness but the message is ancient (age 100s >
      grace): the cutoff caps at now - 15s so a dead feed cannot keep a hold alive forever.
-     No new placement is triggered. *)
+     The empty book re-triggers a placement, so only a hold armed by this tick may remain. *)
   let symbol = "UNNET3/HYPE/USDC" in
   Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:2;
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
@@ -818,7 +818,10 @@ let test_unnetted_sell_hold_capped_even_with_age () =
     bool
     "hold older than the grace decays even when the feed reports an ancient age"
     true
-    (state.sell_holds_since_balance = []);
+    (List.for_all
+       (fun (ts, _) ->
+         ts > now -. Dio_strategies.Platform_accounting.sell_hold_netting_grace_s)
+       state.sell_holds_since_balance);
   drain ()
 ;;
 
@@ -5755,6 +5758,90 @@ let test_uncommitted_inventory_triggers_a_sell () =
        (Dio_strategies.Strategy_api.get_pending_orders 101))
 ;;
 
+let test_hl_empty_book_rearms_the_sell_leg () =
+  (* Alpaca re-triggers itself through the persisted-level restore once its book empties;
+     every other venue only woke on a fill, placement or a resting sell. An empty book
+     with a last buy fill now re-triggers the leg everywhere and the surplus sweep offers
+     the float above reserved_base. *)
+  let symbol = "HL_EMPTY_BOOK/USDC" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "hyperliquid";
+  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "hyperliquid";
+  state.grid_qty <- 1.0;
+  state.cached_sell_mult <- 1.0;
+  state.cached_qty_increment <- 0.000000001;
+  state.cached_venue_min_qty <- 0.0;
+  state.cached_venue_min_notional <- 0.0;
+  state.cached_round_price <- (fun p -> Float.round (p *. 100.0) /. 100.0);
+  state.cached_price_increment <- 0.01;
+  state.position_base <- 3.0;
+  state.position_initialized <- true;
+  state.position_venue_ts <- 99.0;
+  state.position_gross <- 3.0;
+  state.reserved_base <- 0.0;
+  state.attributed_balance_increase <- 0.0;
+  state.buy_credits_since_balance <- [];
+  state.sell_holds_since_balance <- [];
+  state.last_balance_delta <- 0.0;
+  state.asset_low <- false;
+  state.inflight_sell <- false;
+  state.just_filled_buy <- false;
+  state.resuming_after_balance_flag <- false;
+  state.last_buy_fill_price <- Some 100.0;
+  state.last_buy_fill_qty <- Some 1.0;
+  state.last_buy_sellable_qty <- 1.0;
+  state.last_buy_order_price <- None;
+  state.persisted_sell_levels <- [];
+  Sell_orders.clear state.open_sell_orders;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "hyperliquid"
+    ; symbol
+    ; qty = "1.0"
+    ; grid_interval = 1.0
+    ; sell_mult = "1.0"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0
+    ; taker_fee = None
+    ; accumulation_buffer = 0.05
+    ; base_accumulation = true
+    ; sell_levels_persistence = false
+    }
+  in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "hyperliquid" in
+  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
+  let rec drain () =
+    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
+    | Some _ -> drain ()
+    | None -> ()
+  in
+  drain ();
+  Dio_strategies.Strategy_api.evaluate_sell_leg
+    ~persisted_reconcile:
+      (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+    ~state
+    ~now:101.0
+    ~asset
+    ~bid_price:100.0
+    ~ask_price:100.01
+    ~asset_balance:3.0
+    ~buy_attempted:false
+    ~ecfg
+    ~locked_in_sells:0.0
+    ~base_balance_age:None
+    ~oracle_halted:false;
+  check
+    bool
+    "an empty book re-triggers the leg and sweeps the whole float"
+    true
+    (List.exists
+       (fun (o : Dio_strategies.Strategy_common.strategy_order) ->
+         o.operation = Dio_strategies.Strategy_common.Place
+         && o.side = Dio_strategies.Strategy_common.Sell
+         && o.symbol = symbol
+         && abs_float (o.qty -. 3.0) < 1e-6)
+       (Dio_strategies.Strategy_api.get_pending_orders 101))
+;;
+
 let test_phantom_reserve_is_clamped () =
   (* reserved_base only ever grows. When it claims more base than the account holds the
      sellable float is gone and every sell is blocked below the venue floor. Clamp it, but
@@ -10036,6 +10123,10 @@ let () =
             "uncommitted inventory places its own sell"
             `Quick
             test_uncommitted_inventory_triggers_a_sell
+        ; test_case
+            "an empty book re-triggers the sell leg"
+            `Quick
+            test_hl_empty_book_rearms_the_sell_leg
         ; test_case
             "kraken partial inventory sells the clamp"
             `Quick

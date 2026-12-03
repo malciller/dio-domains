@@ -1244,15 +1244,20 @@ let sell_leg_prepare_into
      boundary). It outranks the buy-companion and uncommitted-inventory fallbacks, which
      size from the last fill and fire on the same cycle when every rung expired together. *)
   let restore_pending = !missing_after_reconcile <> [] in
+  (* An empty book with a known last buy fill still owes a rung. Alpaca rebuilds it from
+     the persisted levels; every other venue places the owed sell and sweeps. Without it
+     the sell leg goes dormant once the book empties and no buy fires, so excess inventory
+     above reserved_base is never offered. *)
+  let empty_book_owed =
+    Sell_orders.is_empty state.open_sell_orders
+    && Option.is_some state.last_buy_fill_price
+  in
   let sell_owed =
     state.just_filled_buy
     || state.resuming_after_balance_flag
     || halt_inventory_check
     || inventory_owed
-    || ((not restore_pending)
-        && (buy_attempted
-            || (Sell_orders.is_empty state.open_sell_orders
-                && Option.is_some state.last_buy_fill_price)))
+    || ((not restore_pending) && (buy_attempted || empty_book_owed))
   in
   (* A rejected sell placement leaves its base free at the venue for the cooldown window
      (and latches [asset_low] when the venue says the base is not available). That base is
@@ -1264,6 +1269,7 @@ let sell_leg_prepare_into
     || halt_inventory_check
     || restore_trigger
     || inventory_owed
+    || ((not restore_pending) && empty_book_owed)
   in
   (* Surface every path that ends a triggered sell leg without placing, so sell placement
      cannot stay silently wedged (dust persisted levels, wiped position snapshots) while
