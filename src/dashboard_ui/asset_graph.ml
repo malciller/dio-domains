@@ -710,18 +710,13 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
           w
           (I.hcat
              [ I.string a_border " │"
-             ; I.string a_label " Chart: "
-             ; I.string a_green "── spot mid"
-             ; I.string a_dim "  "
-             ; I.string a_cyan "── spot buys"
-             ; I.string a_dim "  "
-             ; I.string a_magenta "── spot sells"
-             ; I.string a_dim "  "
-             ; I.string a_bright "── short mark"
-             ; I.string a_dim "  "
-             ; I.string a_yellow "── short orders"
-             ; I.string a_dim "  "
-             ; I.string a_long "── long mark/close"
+             ; I.string a_label " Traces: "
+             ; I.string a_green "● mid "
+             ; I.string a_cyan "▲ buys "
+             ; I.string a_magenta "▼ sells "
+             ; I.string a_bright "■ short "
+             ; I.string a_yellow "◇ perp "
+             ; I.string a_long "◆ long ◈ close"
              ])
       in
       let summary =
@@ -1175,57 +1170,42 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
     let mid_sub_y = Array.make sub_w (-1) in
     let perp_sub_y = Array.make sub_w (-1) in
     let long_sub_y = Array.make sub_w (-1) in
-    (* Connect pin traces across columns using one-to-one greedy matching within a small
-       vertical threshold. *)
-    let connect_pin_traces grid sub_y_list =
-      let max_delta = 5 in
+    (* Resting levels hold a fixed price, so draw them as sparse dotted rails. That keeps
+       the moving mid curve the only continuous trace and stops a ladder of orders from
+       painting solid bands over it. *)
+    let draw_dotted_row grid sy period =
+      for sx = 0 to sub_w - 1 do
+        if sx mod period = 0 then draw_line grid sx sy sx sy
+      done
+    in
+    let connect_dotted_traces grid sub_y_list period =
+      for sx = 0 to sub_w - 1 do
+        if sx mod period = 0
+        then List.iter (fun sy -> draw_line grid sx sy sx sy) sub_y_list.(sx)
+      done
+    in
+    (* Single-value curves (one price per column) drawn as dots. *)
+    let connect_dotted_curve grid sub_y period =
+      for sx = 0 to sub_w - 1 do
+        if sx mod period = 0 && sub_y.(sx) >= 0
+        then draw_line grid sx sub_y.(sx) sx sub_y.(sx)
+      done
+    in
+    (* Dashed moving curve (perp mark): short runs so it reads as a sibling of the mid
+       line instead of a second unbroken line. *)
+    let connect_dashed_traces grid sub_y_list period on =
       for sx = 0 to sub_w - 2 do
-        let sys0 = sub_y_list.(sx) in
-        let sys1 = sub_y_list.(sx + 1) in
-        match sys0, sys1 with
-        | [], [] -> ()
-        | l0, [] -> List.iter (fun sy -> draw_line grid sx sy sx sy) l0
-        | [], l1 -> List.iter (fun sy -> draw_line grid (sx + 1) sy (sx + 1) sy) l1
-        | l0, l1 ->
-          let l0_idx = List.mapi (fun i sy -> i, sy) l0 in
-          let l1_idx = List.mapi (fun j sy -> j, sy) l1 in
-          let candidates =
-            List.concat_map
-              (fun (i, sy0) ->
-                List.filter_map
-                  (fun (j, sy1) ->
-                    let d = abs (sy0 - sy1) in
-                    if d <= max_delta then Some (i, sy0, j, sy1, d) else None)
-                  l1_idx)
-              l0_idx
-          in
-          let sorted =
-            List.sort (fun (_, _, _, _, d1) (_, _, _, _, d2) -> compare d1 d2) candidates
-          in
-          let used0 = Hashtbl.create 8 in
-          let used1 = Hashtbl.create 8 in
-          List.iter
-            (fun (i, sy0, j, sy1, _) ->
-              if not (Hashtbl.mem used0 i || Hashtbl.mem used1 j)
-              then (
-                Hashtbl.add used0 i true;
-                Hashtbl.add used1 j true;
-                draw_line grid sx sy0 (sx + 1) sy1))
-            sorted;
-          List.iter
-            (fun (i, sy0) ->
-              if not (Hashtbl.mem used0 i) then draw_line grid sx sy0 sx sy0)
-            l0_idx;
-          List.iter
-            (fun (j, sy1) ->
-              if not (Hashtbl.mem used1 j) then draw_line grid (sx + 1) sy1 (sx + 1) sy1)
-            l1_idx
-      done;
-      if sub_w > 0
-      then
-        List.iter
-          (fun sy -> draw_line grid (sub_w - 1) sy (sub_w - 1) sy)
-          sub_y_list.(sub_w - 1)
+        if sx mod period < on
+        then (
+          let sy0 = sub_y_list.(sx) in
+          let sy1 = sub_y_list.(sx + 1) in
+          if sy0 >= 0 && sy1 >= 0
+          then draw_line grid sx sy0 (sx + 1) sy1
+          else if sy0 >= 0
+          then draw_line grid sx sy0 sx sy0
+          else if sy1 >= 0
+          then draw_line grid (sx + 1) sy1 (sx + 1) sy1)
+      done
     in
     (match hist_points with
      | [] ->
@@ -1240,7 +1220,7 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
           for sx = 0 to sub_w - 1 do
             perp_sub_y.(sx) <- sy
           done;
-          draw_line perp_grid 0 sy (sub_w - 1) sy
+          connect_dashed_traces perp_grid perp_sub_y 4 2
         | None -> ());
        (match long_marks with
         | (_, m) :: _ when m > 0.0 ->
@@ -1248,29 +1228,24 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
           for sx = 0 to sub_w - 1 do
             long_sub_y.(sx) <- sy
           done;
-          draw_line long_mark_grid 0 sy (sub_w - 1) sy
+          connect_dotted_curve long_mark_grid long_sub_y 3
         | _ -> ());
        List.iter
          (fun (_, p, _) ->
-           let sy = price_to_sub_y p in
-           draw_line buy_grid 0 sy (sub_w - 1) sy)
+           if in_band p then draw_dotted_row buy_grid (price_to_sub_y p) 4)
          buy_orders;
        List.iter
          (fun (_, p, _) ->
-           let sy = price_to_sub_y p in
-           draw_line sell_grid 0 sy (sub_w - 1) sy)
+           if in_band p then draw_dotted_row sell_grid (price_to_sub_y p) 4)
          sell_orders;
        List.iter
          (fun (_, p, _) ->
-           let sy = price_to_sub_y p in
-           draw_line perp_order_grid 0 sy (sub_w - 1) sy)
+           if in_band p then draw_dotted_row perp_order_grid (price_to_sub_y p) 3)
          (perp_buy_orders @ perp_sell_orders);
        List.iter
          (fun (_, (o : Snapshot.order)) ->
            if o.price > 0.0 && in_band o.price
-           then (
-             let sy = price_to_sub_y o.price in
-             draw_line long_close_grid 0 sy (sub_w - 1) sy))
+           then draw_dotted_row long_close_grid (price_to_sub_y o.price) 5)
          long_close_orders
      | pts ->
        let t_earliest = (List.hd pts).timestamp in
@@ -1396,31 +1371,13 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
          let sy_last = mid_sub_y.(sub_w - 1) in
          draw_line mid_grid (sub_w - 1) sy_last (sub_w - 1) sy_last;
          (* Interpolate the buy, sell, and perp order level pin traces across columns. *)
-         connect_pin_traces buy_grid buy_sub_y_list;
-         connect_pin_traces sell_grid sell_sub_y_list;
-         connect_pin_traces perp_order_grid perp_buy_sub_y_list;
-         connect_pin_traces perp_order_grid perp_sell_sub_y_list;
-         connect_pin_traces long_close_grid long_close_sub_y_list);
-       for sx = 0 to sub_w - 2 do
-         let sy0 = perp_sub_y.(sx) in
-         let sy1 = perp_sub_y.(sx + 1) in
-         if sy0 >= 0 && sy1 >= 0
-         then draw_line perp_grid sx sy0 (sx + 1) sy1
-         else if sy0 >= 0
-         then draw_line perp_grid sx sy0 sx sy0
-         else if sy1 >= 0
-         then draw_line perp_grid (sx + 1) sy1 (sx + 1) sy1
-       done;
-       for sx = 0 to sub_w - 2 do
-         let sy0 = long_sub_y.(sx) in
-         let sy1 = long_sub_y.(sx + 1) in
-         if sy0 >= 0 && sy1 >= 0
-         then draw_line long_mark_grid sx sy0 (sx + 1) sy1
-         else if sy0 >= 0
-         then draw_line long_mark_grid sx sy0 sx sy0
-         else if sy1 >= 0
-         then draw_line long_mark_grid (sx + 1) sy1 (sx + 1) sy1
-       done);
+         connect_dotted_traces buy_grid buy_sub_y_list 4;
+         connect_dotted_traces sell_grid sell_sub_y_list 4;
+         connect_dotted_traces perp_order_grid perp_buy_sub_y_list 3;
+         connect_dotted_traces perp_order_grid perp_sell_sub_y_list 3;
+         connect_dotted_traces long_close_grid long_close_sub_y_list 5;
+         connect_dashed_traces perp_grid perp_sub_y 4 2;
+         connect_dotted_curve long_mark_grid long_sub_y 3));
     let perp_row_opt =
       match current_perp_mark with
       | Some p when p >= min_p && p <= max_p -> Some (price_to_row p)
@@ -1431,40 +1388,6 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
         (fun (_venue, mark) ->
           if mark >= min_p && mark <= max_p then Some (price_to_row mark) else None)
         long_marks
-    in
-    let long_close_rows =
-      List.filter_map
-        (fun (_, (o : Snapshot.order)) ->
-          if o.price >= min_p && o.price <= max_p
-          then Some (price_to_row o.price)
-          else None)
-        long_close_orders
-    in
-    let buy_row_opt =
-      if buy_orders <> []
-      then (
-        let r_best =
-          Hashtbl.fold
-            (fun r _ acc ->
-              match acc with
-              | None -> Some r
-              | Some r_prev -> Some (min r r_prev))
-            buy_by_row
-            None
-        in
-        r_best)
-      else if is_synthetic_buy
-      then (
-        match buy_orders_parsed with
-        | [] ->
-          let bp =
-            match strat_opt with
-            | Some s -> s.buy_price
-            | None -> 0.0
-          in
-          if bp > 0.0 && in_band bp then Some (price_to_row bp) else None
-        | _ -> None)
-      else None
     in
     (* Perp exit/entry orders grouped by canvas row. *)
     let perp_order_rows orders =
@@ -1499,8 +1422,9 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
         long_close_orders;
       by_row
     in
-    (* Y-axis tick rows: always the mid and order rows, plus every 4th row that is not
-       adjacent to a labeled row. *)
+    (* Y-axis ticks: an even price ladder plus the live mid. Order rows are no longer
+       labeled here; their prices live in the right-hand flags, so an order ladder cannot
+       flood the gutter with colored text. *)
     let show_y_label = Array.make canvas_h false in
     let label_prices = Array.make canvas_h 0.0 in
     for r = 0 to canvas_h - 1 do
@@ -1508,44 +1432,23 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
       <- max_p -. (float r /. float (max 1 (canvas_h - 1)) *. (max_p -. min_p))
     done;
     show_y_label.(mid_row) <- true;
-    (match buy_row_opt with
-     | Some br -> show_y_label.(br) <- true
-     | None -> ());
-    (match perp_row_opt with
-     | Some pr -> show_y_label.(pr) <- true
-     | None -> ());
-    Hashtbl.iter (fun r _ -> show_y_label.(r) <- true) buy_by_row;
-    Hashtbl.iter (fun r _ -> show_y_label.(r) <- true) sell_by_row;
-    Hashtbl.iter (fun r _ -> show_y_label.(r) <- true) perp_buy_by_row;
-    Hashtbl.iter (fun r _ -> show_y_label.(r) <- true) perp_sell_by_row;
-    List.iter (fun r -> show_y_label.(r) <- true) long_mark_rows;
-    List.iter (fun r -> show_y_label.(r) <- true) long_close_rows;
+    label_prices.(mid_row) <- mid;
+    let label_step = max 2 (canvas_h / 4) in
     for r = 0 to canvas_h - 1 do
-      if (not show_y_label.(r)) && (r = 0 || r = canvas_h - 1 || r mod 4 = 0)
+      if (r = 0 || r = canvas_h - 1 || r mod label_step = 0) && not show_y_label.(r)
       then (
         let has_adj =
           (r > 0 && show_y_label.(r - 1)) || (r < canvas_h - 1 && show_y_label.(r + 1))
         in
         if not has_adj then show_y_label.(r) <- true)
     done;
-    (* Right-column flags. Each flag is anchored to its price row; when two anchors
-       collide, the labels are stacked into free rows and a vertical tracer connects the
-       label back to its line. Labels are clipped to the pin column so they cannot spill
-       across the chart. *)
+    (* Right-column flags. One flag per side/series, not per order row: a ladder of twenty
+       orders must not produce twenty labels. Each flag anchors at its
+       nearest-to-reference level; when anchors collide the label stacks and a tracer
+       connects it back to the line. *)
     let clip_pin s =
       let max_len = max 0 (pin_col_w - 3) in
       if utf8_len s <= max_len then s else truncate_string max_len s
-    in
-    let perp_pin_lines =
-      match perp_opt with
-      | None -> []
-      | Some p ->
-        [ ( a_bright
-          , Printf.sprintf "◆ SHORT %s %s" (exch_tag_of p.exchange) (format_price p.mark)
-          )
-        ; ( (if p.unrealized_pnl >= 0.0 then a_green else a_red)
-          , Printf.sprintf "uPnL %s" (format_pnl p.unrealized_pnl) )
-        ]
     in
     (* Percentage distance from the live reference price to the order's execution price:
        the move still required for the target to fill. Spot targets measure from the spot
@@ -1562,38 +1465,67 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
       | Some mark -> mark
       | None -> mid
     in
-    (* One flag per visible order row, not one aggregate flag for the whole side. Each
-       flag carries the row's price and total quantity; same-row orders are merged. *)
-    let order_flag_specs color prefix rank by_row =
+    (* Pick the row whose price sits closest to [reference]. Flags and the right-edge
+       "now" markers share this row so a label always points at its own trace. *)
+    let nearest_row by_row reference =
       Hashtbl.fold
         (fun row orders acc ->
-          if orders = []
-          then acc
-          else (
-            let count = List.length orders in
-            let total_q = List.fold_left (fun acc (_, _, q) -> acc +. q) 0.0 orders in
-            let avg_p =
-              List.fold_left (fun acc (_, p, _) -> acc +. p) 0.0 orders /. float count
-            in
-            let count_str = if count > 1 then string_of_int count else "" in
-            let text =
-              Printf.sprintf
-                "◆%s%s %.6g %.4g%s"
-                prefix
-                count_str
-                avg_p
-                total_q
-                (distance_suffix mid avg_p)
-            in
-            (avg_p, rank, row, [ color, text ]) :: acc))
+          match orders, acc with
+          | [], _ -> acc
+          | (_, p, _) :: _, None -> Some (row, p)
+          | (_, p, _) :: _, Some (_, best_p) ->
+            if Float.abs (reference -. p) < Float.abs (reference -. best_p)
+            then Some (row, p)
+            else acc)
         by_row
-        []
+        None
+    in
+    (* Long-close tables key on (venue, order) pairs rather than triples. *)
+    let nearest_long_close_row reference =
+      Hashtbl.fold
+        (fun row orders acc ->
+          match orders, acc with
+          | [], _ -> acc
+          | (_, (o : Snapshot.order)) :: _, None -> Some (row, o.price)
+          | (_, (o : Snapshot.order)) :: _, Some (_, best_p) ->
+            if Float.abs (reference -. o.price) < Float.abs (reference -. best_p)
+            then Some (row, o.price)
+            else acc)
+        long_close_by_row
+        None
+    in
+    let table_totals by_row =
+      Hashtbl.fold
+        (fun _ orders (count, qty) ->
+          ( count + List.length orders
+          , qty +. List.fold_left (fun a (_, _, q) -> a +. q) 0.0 orders ))
+        by_row
+        (0, 0.0)
+    in
+    let order_flag_spec color glyph prefix rank by_row =
+      match nearest_row by_row mid with
+      | None -> []
+      | Some (row, near_p) ->
+        let count, total_q = table_totals by_row in
+        let prefix = if count > 1 then prefix ^ string_of_int count else prefix in
+        [ ( near_p
+          , rank
+          , row
+          , [ ( color
+              , Printf.sprintf
+                  "%s %s %.6g %.4g%s"
+                  glyph
+                  prefix
+                  near_p
+                  total_q
+                  (distance_suffix mid near_p) )
+            ] )
+        ]
     in
     (* Perp flags name the role of the order relative to the open position: the side that
        reduces it is the exit whose price closes the trade. Roles are one letter (C/A for
-       close/add, B/S when flat) because the flag column is narrow and price, quantity and
-       distance already fill most of it. *)
-    let perp_flag_specs rank by_row is_buy =
+       close/add, B/S when flat) because the flag column is narrow. *)
+    let perp_flag_spec rank by_row is_buy =
       let is_exit =
         match perp_opt with
         | Some p when p.has_position -> p.qty < 0.0 = is_buy
@@ -1604,41 +1536,41 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
         | Some p when p.has_position -> if is_exit then "C" else "A"
         | _ -> if is_buy then "B" else "S"
       in
-      Hashtbl.fold
-        (fun row orders acc ->
-          if orders = []
-          then acc
-          else (
-            let count = List.length orders in
-            let raw_q = List.fold_left (fun acc (_, _, q) -> acc +. q) 0.0 orders in
-            let avg_p =
-              List.fold_left (fun acc (_, p, _) -> acc +. p) 0.0 orders /. float count
-            in
-            (* A reduce-only exit cannot exceed the live position. If restart leftovers
-               have not been cancelled yet, show the position size instead of a doubled
-               close. *)
-            let total_q =
-              match perp_opt with
-              | Some p when is_exit -> Float.min raw_q p.abs_qty
-              | _ -> raw_q
-            in
-            let count_str =
-              if count > 1 && total_q >= raw_q -. 1e-9
-              then "x" ^ string_of_int count
-              else ""
-            in
-            let text =
-              Printf.sprintf
-                "◆P%s%s %.6g %.4g%s"
-                role
-                count_str
-                avg_p
-                total_q
-                (distance_suffix perp_reference avg_p)
-            in
-            (avg_p, rank, row, [ a_yellow, text ]) :: acc))
-        by_row
-        []
+      match nearest_row by_row perp_reference with
+      | None -> []
+      | Some (row, near_p) ->
+        let count, raw_q = table_totals by_row in
+        (* A reduce-only exit cannot exceed the live position. If restart leftovers have
+           not been cancelled yet, show the position size instead of a doubled close. *)
+        let total_q =
+          match perp_opt with
+          | Some p when is_exit -> Float.min raw_q p.abs_qty
+          | _ -> raw_q
+        in
+        let role = if count > 1 then role ^ string_of_int count else role in
+        [ ( near_p
+          , rank
+          , row
+          , [ ( a_yellow
+              , Printf.sprintf
+                  "◇ P%s %.6g %.4g%s"
+                  role
+                  near_p
+                  total_q
+                  (distance_suffix perp_reference near_p) )
+            ] )
+        ]
+    in
+    let perp_pin_lines =
+      match perp_opt with
+      | None -> []
+      | Some p ->
+        [ ( a_bright
+          , Printf.sprintf
+              "■ SHT %.6g%s"
+              p.mark
+              (if p.has_position then " " ^ format_pnl p.unrealized_pnl else "") )
+        ]
     in
     let long_pin_specs =
       List.filter_map
@@ -1661,77 +1593,83 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
               , 2
               , price_to_row mark
               , [ ( a_long
-                  , Printf.sprintf "◆ LONG %s %s" (exch_tag_of venue) (format_price mark)
-                  )
-                ; ( (if pnl >= 0.0 then a_green else a_red)
-                  , Printf.sprintf "uPnL %s" (format_pnl pnl) )
+                  , Printf.sprintf
+                      "◆ LNG %s %.6g%s"
+                      (exch_tag_of venue)
+                      mark
+                      (if pnl <> 0.0 then " " ^ format_pnl pnl else "") )
                 ] ))
           else None)
         long_marks
     in
     let long_close_specs =
-      Hashtbl.fold
-        (fun row orders acc ->
-          if orders = []
-          then acc
-          else (
-            let count = List.length orders in
-            let total_q =
-              List.fold_left
-                (fun acc (_, (o : Snapshot.order)) -> acc +. o.qty)
-                0.0
-                orders
-            in
-            let avg_p =
-              List.fold_left
-                (fun acc (_, (o : Snapshot.order)) -> acc +. o.price)
-                0.0
-                orders
-              /. float count
-            in
-            let venue =
-              match orders with
-              | (v, _) :: _ -> v
-              | [] -> ""
-            in
-            let total_q =
-              match
-                List.find_opt
-                  (fun (l : Snapshot.long_position) -> String.equal l.long_venue venue)
-                  longs
-              with
-              | Some l -> Float.min total_q (Float.abs l.long_qty)
-              | None -> total_q
-            in
-            let reference =
-              match List.assoc_opt venue long_marks with
-              | Some m when m > 0.0 -> m
-              | _ -> mid
-            in
-            let count_str = if count > 1 then "x" ^ string_of_int count else "" in
-            let text =
-              Printf.sprintf
-                "◆LC %s%s %.6g %.4g%s"
-                (exch_tag_of venue)
-                count_str
-                avg_p
-                total_q
-                (distance_suffix reference avg_p)
-            in
-            (avg_p, 6, row, [ a_long, text ]) :: acc))
-        long_close_by_row
-        []
+      match nearest_long_close_row mid with
+      | None -> []
+      | Some (row, near_p) ->
+        let orders_at =
+          try Hashtbl.find long_close_by_row row with
+          | Not_found -> []
+        in
+        let venue =
+          match orders_at with
+          | (v, _) :: _ -> v
+          | [] -> ""
+        in
+        let count, total_q =
+          Hashtbl.fold
+            (fun _ orders (cnt, qty) ->
+              ( cnt + List.length orders
+              , qty
+                +. List.fold_left
+                     (fun a (_, (o : Snapshot.order)) -> a +. o.qty)
+                     0.0
+                     orders ))
+            long_close_by_row
+            (0, 0.0)
+        in
+        let total_q =
+          match
+            List.find_opt
+              (fun (l : Snapshot.long_position) -> String.equal l.long_venue venue)
+              longs
+          with
+          | Some l -> Float.min total_q (Float.abs l.long_qty)
+          | None -> total_q
+        in
+        let reference =
+          match List.assoc_opt venue long_marks with
+          | Some m when m > 0.0 -> m
+          | _ -> mid
+        in
+        let prefix = if count > 1 then "LC" ^ string_of_int count else "LC" in
+        [ ( near_p
+          , 6
+          , row
+          , [ ( a_long
+              , Printf.sprintf
+                  "◈ %s %.6g %.4g%s"
+                  prefix
+                  near_p
+                  total_q
+                  (distance_suffix reference near_p) )
+            ] )
+        ]
     in
     let specs =
-      [ mid, 0, mid_row, [ a_green, Printf.sprintf "◆ LIVE %s" (format_price mid) ] ]
+      [ mid, 0, mid_row, [ a_green, Printf.sprintf "● LIVE %s" (format_price mid) ] ]
       @ (match perp_opt, perp_row_opt with
          | Some p, Some r when p.mark > 0.0 -> [ p.mark, 1, r, perp_pin_lines ]
          | _ -> [])
       @ long_pin_specs
-      @ order_flag_specs a_cyan "B" 3 buy_by_row
-      @ order_flag_specs a_magenta "S" 4 sell_by_row
-      @ perp_flag_specs 5 perp_buy_by_row true
-      @ perp_flag_specs 5 perp_sell_by_row false
+      @ order_flag_spec
+          (if is_synthetic_buy then a_yellow else a_cyan)
+          "▲"
+          "B"
+          3
+          buy_by_row
+      @ order_flag_spec a_magenta "▼" "S" 4 sell_by_row
+      @ perp_flag_spec 5 perp_buy_by_row true
+      @ perp_flag_spec 5 perp_sell_by_row false
       @ long_close_specs
       |> List.sort (fun (pa, ra, _, _) (pb, rb, _, _) ->
         let c = compare pb pa in
@@ -1777,32 +1715,38 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
             if not (Hashtbl.mem pin_labels i) then Hashtbl.replace pin_connectors i ()
           done))
       specs;
+    (* Same glyphs as the flags, stamped at the right edge (the "now" column) so each
+       trace ends in an identifiable marker instead of dissolving into the dots. Mid wins
+       a shared row, then the position marks, then the order rails. *)
+    let edge_markers = Array.make canvas_h None in
+    let place_edge row glyph color =
+      if row >= 0 && row < canvas_h && edge_markers.(row) = None
+      then edge_markers.(row) <- Some (glyph, color)
+    in
+    place_edge mid_row "●" c_green;
+    (match perp_row_opt with
+     | Some r -> place_edge r "■" c_bright
+     | None -> ());
+    List.iter (fun r -> place_edge r "◆" c_long) long_mark_rows;
+    (match nearest_row perp_buy_by_row perp_reference with
+     | Some (r, _) -> place_edge r "◇" c_yellow
+     | None -> ());
+    (match nearest_row perp_sell_by_row perp_reference with
+     | Some (r, _) -> place_edge r "◇" c_yellow
+     | None -> ());
+    (match nearest_row buy_by_row mid with
+     | Some (r, _) -> place_edge r "▲" (if is_synthetic_buy then c_yellow else c_cyan)
+     | None -> ());
+    (match nearest_row sell_by_row mid with
+     | Some (r, _) -> place_edge r "▼" c_magenta
+     | None -> ());
+    (match nearest_long_close_row mid with
+     | Some (r, _) -> place_edge r "◈" c_long
+     | None -> ());
     (* Render each row of the 2D Braille canvas. *)
     let canvas_rows =
       List.init canvas_h (fun r ->
-        let is_grid_line = r mod 3 = 0 || r = canvas_h - 1 in
         let is_mid_l = r = mid_row in
-        let s_orders_l =
-          try Hashtbl.find sell_by_row r with
-          | Not_found -> []
-        in
-        let b_orders_l =
-          try Hashtbl.find buy_by_row r with
-          | Not_found -> []
-        in
-        let is_sell_l = s_orders_l <> [] in
-        let is_buy_l = Some r = buy_row_opt || b_orders_l <> [] in
-        let is_perp_l = Some r = perp_row_opt in
-        let is_long_mark_l = List.mem r long_mark_rows in
-        let is_long_close_l = List.mem r long_close_rows in
-        let p_orders_l =
-          (try Hashtbl.find perp_buy_by_row r with
-           | Not_found -> [])
-          @
-          try Hashtbl.find perp_sell_by_row r with
-          | Not_found -> []
-        in
-        let is_perp_ord_l = p_orders_l <> [] in
         let y_label_str =
           if show_y_label.(r)
           then pad_left 11 (format_price label_prices.(r))
@@ -1811,160 +1755,142 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
         let y_attr =
           if is_mid_l
           then A.(fg c_green ++ bg c_bg ++ st bold)
-          else if is_buy_l
-          then
-            if is_synthetic_buy
-            then A.(fg c_yellow ++ bg c_bg ++ st bold)
-            else A.(fg c_cyan ++ bg c_bg ++ st bold)
-          else if is_sell_l
-          then A.(fg c_magenta ++ bg c_bg ++ st bold)
-          else if is_perp_ord_l
-          then A.(fg c_yellow ++ bg c_bg ++ st bold)
-          else if is_long_mark_l || is_long_close_l
-          then A.(fg c_long ++ bg c_bg)
-          else if is_perp_l
-          then A.(fg c_bright ++ bg c_bg ++ st bold)
-          else if is_grid_line
+          else if show_y_label.(r)
           then A.(fg c_title ++ bg c_bg)
           else A.(fg c_dim ++ bg c_bg)
         in
         (* Price time-series curve cells for this row. *)
         let cells =
           List.init canvas_w (fun c ->
-            let sx0 = c * 2 in
-            let sx1 = (c * 2) + 1 in
-            let mid_sy0 = mid_sub_y.(sx0) in
-            let mid_sy1 = mid_sub_y.(sx1) in
-            let cell_sy_start = r * 4 in
-            let mid_mask = ref 0 in
-            let buy_mask = ref 0 in
-            let sell_mask = ref 0 in
-            let perp_mask = ref 0 in
-            let perp_ord_mask = ref 0 in
-            let long_mark_mask = ref 0 in
-            let long_close_mask = ref 0 in
-            for sub_y = 0 to 3 do
-              let current_sy = cell_sy_start + sub_y in
-              if current_sy >= 0 && current_sy < sub_h
+            match if c = canvas_w - 1 then edge_markers.(r) else None with
+            | Some (glyph, color) -> I.string A.(fg color ++ bg c_bg ++ st bold) glyph
+            | None ->
+              let sx0 = c * 2 in
+              let sx1 = (c * 2) + 1 in
+              let mid_sy0 = mid_sub_y.(sx0) in
+              let mid_sy1 = mid_sub_y.(sx1) in
+              let cell_sy_start = r * 4 in
+              let mid_mask = ref 0 in
+              let buy_mask = ref 0 in
+              let sell_mask = ref 0 in
+              let perp_mask = ref 0 in
+              let perp_ord_mask = ref 0 in
+              let long_mark_mask = ref 0 in
+              let long_close_mask = ref 0 in
+              for sub_y = 0 to 3 do
+                let current_sy = cell_sy_start + sub_y in
+                if current_sy >= 0 && current_sy < sub_h
+                then (
+                  if mid_grid.(sx0).(current_sy)
+                  then mid_mask := !mid_mask lor braille_bit 0 sub_y;
+                  if mid_grid.(sx1).(current_sy)
+                  then mid_mask := !mid_mask lor braille_bit 1 sub_y;
+                  if buy_grid.(sx0).(current_sy)
+                  then buy_mask := !buy_mask lor braille_bit 0 sub_y;
+                  if buy_grid.(sx1).(current_sy)
+                  then buy_mask := !buy_mask lor braille_bit 1 sub_y;
+                  if sell_grid.(sx0).(current_sy)
+                  then sell_mask := !sell_mask lor braille_bit 0 sub_y;
+                  if sell_grid.(sx1).(current_sy)
+                  then sell_mask := !sell_mask lor braille_bit 1 sub_y;
+                  if perp_grid.(sx0).(current_sy)
+                  then perp_mask := !perp_mask lor braille_bit 0 sub_y;
+                  if perp_grid.(sx1).(current_sy)
+                  then perp_mask := !perp_mask lor braille_bit 1 sub_y;
+                  if perp_order_grid.(sx0).(current_sy)
+                  then perp_ord_mask := !perp_ord_mask lor braille_bit 0 sub_y;
+                  if perp_order_grid.(sx1).(current_sy)
+                  then perp_ord_mask := !perp_ord_mask lor braille_bit 1 sub_y;
+                  if long_mark_grid.(sx0).(current_sy)
+                  then long_mark_mask := !long_mark_mask lor braille_bit 0 sub_y;
+                  if long_mark_grid.(sx1).(current_sy)
+                  then long_mark_mask := !long_mark_mask lor braille_bit 1 sub_y;
+                  if long_close_grid.(sx0).(current_sy)
+                  then long_close_mask := !long_close_mask lor braille_bit 0 sub_y;
+                  if long_close_grid.(sx1).(current_sy)
+                  then long_close_mask := !long_close_mask lor braille_bit 1 sub_y)
+              done;
+              let valid_sy =
+                if mid_sy0 >= 0 && mid_sy1 >= 0
+                then min mid_sy0 mid_sy1
+                else if mid_sy0 >= 0
+                then mid_sy0
+                else mid_sy1
+              in
+              let is_in_liquid = valid_sy >= 0 && cell_sy_start + 2 > valid_sy in
+              let fill_dist =
+                if is_in_liquid
+                then float (cell_sy_start - valid_sy) /. float sub_h
+                else 0.0
+              in
+              let fill_rgb =
+                color_blend
+                  liquid_base
+                  t.bg_rgb
+                  (min 1.0 (fill_dist *. (1.5 +. live_pulse)))
+              in
+              let bg_attr = if is_in_liquid then A.bg fill_rgb else A.bg c_bg in
+              let combined_mask =
+                !mid_mask
+                lor !buy_mask
+                lor !sell_mask
+                lor !perp_mask
+                lor !perp_ord_mask
+                lor !long_mark_mask
+                lor !long_close_mask
+              in
+              if combined_mask <> 0
               then (
-                if mid_grid.(sx0).(current_sy)
-                then mid_mask := !mid_mask lor braille_bit 0 sub_y;
-                if mid_grid.(sx1).(current_sy)
-                then mid_mask := !mid_mask lor braille_bit 1 sub_y;
-                if buy_grid.(sx0).(current_sy)
-                then buy_mask := !buy_mask lor braille_bit 0 sub_y;
-                if buy_grid.(sx1).(current_sy)
-                then buy_mask := !buy_mask lor braille_bit 1 sub_y;
-                if sell_grid.(sx0).(current_sy)
-                then sell_mask := !sell_mask lor braille_bit 0 sub_y;
-                if sell_grid.(sx1).(current_sy)
-                then sell_mask := !sell_mask lor braille_bit 1 sub_y;
-                if perp_grid.(sx0).(current_sy)
-                then perp_mask := !perp_mask lor braille_bit 0 sub_y;
-                if perp_grid.(sx1).(current_sy)
-                then perp_mask := !perp_mask lor braille_bit 1 sub_y;
-                if perp_order_grid.(sx0).(current_sy)
-                then perp_ord_mask := !perp_ord_mask lor braille_bit 0 sub_y;
-                if perp_order_grid.(sx1).(current_sy)
-                then perp_ord_mask := !perp_ord_mask lor braille_bit 1 sub_y;
-                if long_mark_grid.(sx0).(current_sy)
-                then long_mark_mask := !long_mark_mask lor braille_bit 0 sub_y;
-                if long_mark_grid.(sx1).(current_sy)
-                then long_mark_mask := !long_mark_mask lor braille_bit 1 sub_y;
-                if long_close_grid.(sx0).(current_sy)
-                then long_close_mask := !long_close_mask lor braille_bit 0 sub_y;
-                if long_close_grid.(sx1).(current_sy)
-                then long_close_mask := !long_close_mask lor braille_bit 1 sub_y)
-            done;
-            let valid_sy =
-              if mid_sy0 >= 0 && mid_sy1 >= 0
-              then min mid_sy0 mid_sy1
-              else if mid_sy0 >= 0
-              then mid_sy0
-              else mid_sy1
-            in
-            let is_in_liquid = valid_sy >= 0 && cell_sy_start + 2 > valid_sy in
-            let fill_dist =
-              if is_in_liquid
-              then float (cell_sy_start - valid_sy) /. float sub_h
-              else 0.0
-            in
-            let fill_rgb =
-              color_blend
-                liquid_base
-                t.bg_rgb
-                (min 1.0 (fill_dist *. (1.5 +. live_pulse)))
-            in
-            let bg_attr = if is_in_liquid then A.bg fill_rgb else A.bg c_bg in
-            let combined_mask =
-              !mid_mask
-              lor !buy_mask
-              lor !sell_mask
-              lor !perp_mask
-              lor !perp_ord_mask
-              lor !long_mark_mask
-              lor !long_close_mask
-            in
-            if combined_mask <> 0
-            then (
-              let str = braille_to_utf8 combined_mask in
-              (* Overlapping traces collapse to the theme's dominant trace color (mid
-                 wins, then perp orders, then buy/sell); colors are theme-derived. *)
-              let fg_color =
-                if (!long_mark_mask <> 0 || !long_close_mask <> 0)
-                   && !mid_mask = 0
-                   && !buy_mask = 0
-                   && !sell_mask = 0
-                then c_long
-                else if !perp_mask <> 0
-                        && !mid_mask = 0
-                        && !buy_mask = 0
-                        && !sell_mask = 0
-                then c_bright
-                else if !mid_mask <> 0 && !buy_mask <> 0
-                then c_green
-                else if !mid_mask <> 0 && !sell_mask <> 0
-                then c_green
-                else if !mid_mask <> 0
-                then c_green
-                else if !perp_ord_mask <> 0
-                then c_yellow
-                else if !buy_mask <> 0 && !sell_mask <> 0
-                then c_cyan
-                else if !buy_mask <> 0
-                then if is_synthetic_buy then c_yellow else c_cyan
-                else if !sell_mask <> 0
-                then c_magenta
-                else c_bright
-              in
-              I.string A.(fg fg_color ++ bg_attr ++ st bold) str)
-            else if is_grid_line && c mod 8 = 0
-            then (
-              let g_attr =
-                if is_in_liquid
-                then A.(fg fill_rgb ++ bg c_bg)
-                else A.(fg c_border ++ bg c_bg)
-              in
-              I.string g_attr "┼")
-            else if is_grid_line
-            then (
-              let g_attr =
-                if is_in_liquid
-                then A.(fg fill_rgb ++ bg c_bg)
-                else A.(fg c_border ++ bg c_bg)
-              in
-              I.string g_attr "╌")
-            else if c mod 8 = 0
-            then (
-              let g_attr =
-                if is_in_liquid
-                then A.(fg fill_rgb ++ bg c_bg)
-                else A.(fg c_border ++ bg c_bg)
-              in
-              I.string g_attr "┊")
-            else if is_in_liquid
-            then I.string A.(fg fill_rgb ++ bg c_bg) "░"
-            else I.string A.(fg c_bg ++ bg c_bg) " ")
+                let str = braille_to_utf8 combined_mask in
+                (* Overlapping traces collapse to the theme's dominant trace color (mid
+                   wins, then perp orders, then buy/sell); colors are theme-derived. *)
+                let fg_color =
+                  if (!long_mark_mask <> 0 || !long_close_mask <> 0)
+                     && !mid_mask = 0
+                     && !buy_mask = 0
+                     && !sell_mask = 0
+                  then c_long
+                  else if !perp_mask <> 0
+                          && !mid_mask = 0
+                          && !buy_mask = 0
+                          && !sell_mask = 0
+                  then c_bright
+                  else if !mid_mask <> 0 && !buy_mask <> 0
+                  then c_green
+                  else if !mid_mask <> 0 && !sell_mask <> 0
+                  then c_green
+                  else if !mid_mask <> 0
+                  then c_green
+                  else if !perp_ord_mask <> 0
+                  then c_yellow
+                  else if !buy_mask <> 0 && !sell_mask <> 0
+                  then c_cyan
+                  else if !buy_mask <> 0
+                  then if is_synthetic_buy then c_yellow else c_cyan
+                  else if !sell_mask <> 0
+                  then c_magenta
+                  else c_bright
+                in
+                I.string
+                  A.(
+                    fg fg_color
+                    ++ bg_attr
+                    ++
+                    if !mid_mask <> 0 || !perp_mask <> 0 || !long_mark_mask <> 0
+                    then st bold
+                    else empty)
+                  str)
+              else if c mod max 8 (canvas_w / 4) = 0
+              then (
+                let g_attr =
+                  if is_in_liquid
+                  then A.(fg fill_rgb ++ bg c_bg)
+                  else A.(fg c_border ++ bg c_bg)
+                in
+                I.string g_attr "┊")
+              else if is_in_liquid
+              then I.string A.(bg fill_rgb) " "
+              else I.string A.(fg c_bg ++ bg c_bg) " ")
         in
         let chart_line_img = I.hcat cells in
         (* Right-docked order target pins with their badges. *)

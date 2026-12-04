@@ -1432,27 +1432,19 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   (* One sizing basis on every venue: computed once in prepare from the venue's available
      figure (see [sellable_available]). *)
   let available = pre.sp_available_base in
-  let qty =
-    if pre.sp_inventory_owed
-    then available
-    else if state.last_buy_sellable_qty > 0.0
-    then state.last_buy_sellable_qty
-    else (
-      match state.last_buy_fill_qty with
-      | Some q when q > 0.0 -> q
-      | _ -> venue_lot_qty state.grid_qty asset.exchange state)
-  in
   (* Sell sizing ownership. An owed sell (a buy fill's 1:1 sell, a buy placement
      companion, inventory recovery after a balance/oracle event, the uncommitted-inventory
      fallback) is strategy-sized on every venue: price anchored on the last buy fill +
-     grid interval, qty 1:1 with the fill, clamped to sellable inventory. The persisted
-     level file never dictates the price or sizing of a new sell. Its only role is
-     restoration: re-placing a rung the venue dropped (Alpaca fractional orders are [day]
-     during regular hours, and its fractional GTC is cancelled at 8 PM ET, so resting
-     rungs still die at a session boundary) at its recorded price/qty. Restoration is
-     selected only when no new sell is owed, so the two obligations cannot hijack each
-     other; a restoration level below the venue's real minimum is pruned at the
-     venue-minimum gate below instead of wedging the maintenance path. *)
+     grid interval, qty 1:1 with the fill plus the sub-lot floor residual carried from the
+     previous sell, clamped to sellable inventory. Without the carry, every rung leaves
+     its own floor residual behind and the account accumulates them. The persisted level
+     file never dictates the price or sizing of a new sell. Its only role is restoration:
+     re-placing a rung the venue dropped (Alpaca fractional orders are [day] during
+     regular hours, and its fractional GTC is cancelled at 8 PM ET, so resting rungs still
+     die at a session boundary) at its recorded price/qty. Restoration is selected only
+     when no new sell is owed, so the two obligations cannot hijack each other; a
+     restoration level below the venue's real minimum is pruned at the venue-minimum gate
+     below instead of wedging the maintenance path. *)
   let new_sell_owed = pre.sp_sell_owed in
   let target_sell_price_opt, target_sell_qty_override =
     if ecfg.remaintain_expired_sells
@@ -1487,6 +1479,25 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
         Some tp, Some tq
       | _ -> None, None)
     else None, None
+  in
+  (* Normal sells clear the newest fill plus the previous rung's sub-lot floor residual;
+     only a restore keeps its own recorded size. *)
+  let qty =
+    match target_sell_qty_override with
+    | Some tq -> tq
+    | None ->
+      if pre.sp_inventory_owed
+      then available
+      else (
+        let base =
+          if state.last_buy_sellable_qty > 0.0
+          then state.last_buy_sellable_qty
+          else (
+            match state.last_buy_fill_qty with
+            | Some q when q > 0.0 -> q
+            | _ -> venue_lot_qty state.grid_qty asset.exchange state)
+        in
+        base +. state.sell_floor_carry)
   in
   let sell_price =
     match target_sell_price_opt with
@@ -1526,6 +1537,10 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
      so it can never be offered again - not even when the venue reports a gross figure or
      its open-order feed momentarily drops a live order. *)
   let target_q = round_qty sell_qty asset.symbol asset.exchange in
+  (* Keep only the sub-lot floor remainder. It is added to the next owed sell, so the
+     account holds at most one lot of floor dust instead of one lot per cycle. *)
+  if target_sell_qty_override = None
+  then state.sell_floor_carry <- Float.max 0.0 (sell_qty -. target_q);
   let effective_sell_qty, balance_ok =
     if ecfg.use_reserved_base_guard
     then (

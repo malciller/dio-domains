@@ -5680,6 +5680,109 @@ let test_skimmed_fill_sell_uses_sellable_qty () =
        (Dio_strategies.Strategy_api.get_pending_orders 101))
 ;;
 
+let test_floor_residual_carries_to_next_sell () =
+  (* A base-fee-sized fill can land just under a lot boundary. The sell floors down and
+     would leave one lot behind every cycle; the next sell must include that remainder so
+     only the final sub-lot is ever held. *)
+  let symbol = "FLOOR_CARRY_HL/BTC/USDC" in
+  Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:5;
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "hyperliquid";
+  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "hyperliquid";
+  state.grid_qty <- 0.00022;
+  state.cached_sell_mult <- 1.0;
+  state.cached_qty_increment <- 0.00001;
+  state.cached_venue_min_qty <- 0.0;
+  state.cached_venue_min_notional <- 0.0;
+  state.position_base <- 0.001;
+  state.position_initialized <- true;
+  state.position_venue_ts <- 99.0;
+  state.reserved_base <- 0.0;
+  state.attributed_balance_increase <- 0.0;
+  (* Keep the sizing basis un-netted so the surplus sweep does not replace the owed qty
+     with the whole venue float; this exercises the normal sell path. *)
+  state.buy_credits_since_balance <- [ 100.0, 0.0000001 ];
+  state.asset_low <- false;
+  state.inflight_sell <- false;
+  Sell_orders.clear state.open_sell_orders;
+  state.pending_orders <- [];
+  state.sell_floor_carry <- 0.0;
+  state.just_filled_buy <- true;
+  state.just_filled_buy_at <- 100.0;
+  state.last_buy_fill_price <- Some 50000.0;
+  state.last_buy_fill_qty <- Some 0.000219912;
+  state.last_buy_sellable_qty <- 0.000209912;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "hyperliquid"
+    ; symbol
+    ; qty = "0.00022"
+    ; grid_interval = 1.0
+    ; sell_mult = "1.0"
+    ; strategy = "Ladder"
+    ; maker_fee = Some 0.0
+    ; taker_fee = None
+    ; accumulation_buffer = 0.05
+    ; base_accumulation = true
+    ; sell_levels_persistence = false
+    }
+  in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "hyperliquid" in
+  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
+  let rec drain () =
+    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
+    | Some _ -> drain ()
+    | None -> ()
+  in
+  let placed_sell_qty () =
+    List.fold_left
+      (fun acc (o : Dio_strategies.Strategy_common.strategy_order) ->
+        match o.operation, o.side with
+        | Place, Sell when o.symbol = symbol -> acc +. o.qty
+        | _ -> acc)
+      0.0
+      (Dio_strategies.Strategy_api.get_pending_orders 100)
+  in
+  let evaluate () =
+    Dio_strategies.Strategy_api.evaluate_sell_leg
+      ~persisted_reconcile:
+        (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+      ~state
+      ~now:100.0
+      ~asset
+      ~bid_price:50000.0
+      ~ask_price:50001.0
+      ~asset_balance:0.001
+      ~buy_attempted:false
+      ~ecfg
+      ~locked_in_sells:0.0
+      ~base_balance_age:None
+      ~oracle_halted:false
+  in
+  drain ();
+  evaluate ();
+  check (float 1e-12) "first sell floors to the lot" 0.0002 (placed_sell_qty ());
+  check (float 1e-12) "floor remainder is carried" 0.000009912 state.sell_floor_carry;
+  (* A second fill starts a new cycle. Clear the just-dispatched order bookkeeping. *)
+  drain ();
+  state.pending_orders <- [];
+  Sell_orders.clear state.open_sell_orders;
+  Hashtbl.clear state.sell_commitments;
+  state.sell_commitments_gen <- state.sell_commitments_gen + 1;
+  state.sell_commitments_clean <- true;
+  state.inflight_sell <- false;
+  ignore
+    (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
+       state.duplicate_key_sell);
+  state.sell_holds_since_balance <- [];
+  state.just_filled_buy <- true;
+  evaluate ();
+  check
+    (float 1e-12)
+    "next sell clears the carried remainder"
+    0.00021
+    (placed_sell_qty ())
+;;
+
 let test_uncommitted_inventory_triggers_a_sell () =
   (* A fill whose rung was skipped (partial fill under the venue floor, or a lagging
      ledger) is stranded: with a sell already resting, nothing re-triggers the sell leg.
@@ -10115,6 +10218,10 @@ let () =
             "a skimmed fill's sell offers the sellable remainder"
             `Quick
             test_skimmed_fill_sell_uses_sellable_qty
+        ; test_case
+            "floor residual carries to the next sell"
+            `Quick
+            test_floor_residual_carries_to_next_sell
         ; test_case
             "phantom reserve is clamped to the held base"
             `Quick
