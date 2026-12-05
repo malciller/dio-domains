@@ -306,7 +306,10 @@ let pool_of ~margin_used ~free diags =
   let sells = fold (fun d -> d.dg_sells) 0.0 in
   let required = fold (fun d -> d.dg_required) 0.0 in
   let own_net = fold (fun d -> Float.max 0.0 (d.dg_required -. d.dg_margin)) 0.0 in
-  let shared = Float.max 0.0 (gross -. sells -. margin_used) in
+  (* Sum the per-book requirement, which is already net of that book's own sell credit and
+     clamped at zero. Summing gross and sells separately let one book with more sells than
+     gross subtract from every other book's share. *)
+  let shared = Float.max 0.0 (required -. margin_used) in
   let reserve = if Float.is_finite free then Float.min free shared else shared in
   { pl_count = List.length diags
   ; pl_gross = gross
