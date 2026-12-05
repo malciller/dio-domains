@@ -586,8 +586,16 @@ let () =
     (* Start Discord fill notifier as a background fiber. *)
     init_discord_notifier ();
     Logging.info ~section:"main" "Trading engine ready, waiting for shutdown signal...";
-    (* Enter main Lwt loop: run dashboard UDS server and block on shutdown condition. *)
-    (try Lwt_main.run (Lwt_condition.wait shutdown_condition) with
+    (* Enter main Lwt loop: run dashboard UDS server and block on shutdown condition.
+       The flag is rechecked before waiting: a SIGINT/SIGTERM that landed after the
+       handlers were installed but before this wait would have broadcast to no waiter and
+       be lost, leaving the engine running after an acknowledged shutdown. *)
+    let wait_for_shutdown () =
+      if Atomic.get shutdown_requested
+      then Lwt.return_unit
+      else Lwt_condition.wait shutdown_condition
+    in
+    (try Lwt_main.run (wait_for_shutdown ()) with
      | e ->
        let backtrace = Printexc.get_backtrace () in
        Logging.critical_f
