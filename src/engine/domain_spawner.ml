@@ -5996,11 +5996,7 @@ let stop_domain state =
   let key = domain_key state.asset in
   Mutex.lock state.mutex;
   Atomic.set state.is_running false;
-  (* Release strategy state for this symbol *)
   let symbol = state.asset.symbol in
-  (* Data-driven dispatch: clean up grid state for a strategy-file asset. *)
-  if is_strategy_file_asset state.asset
-  then Dio_strategies.Strategy_api.Strategy.cleanup_strategy_state symbol;
   (* Unblock workers in Exchange_wakeup.wait_since so they observe is_running=false and
      exit the main loop. *)
   Concurrency.Exchange_wakeup.signal_all ();
@@ -6017,6 +6013,11 @@ let stop_domain state =
           (Printexc.to_string exn));
      Atomic.set state.domain_handle None
    | None -> ());
+  (* Release strategy state only after the domain has exited. Cleaning first yanked the
+     state out from under the still-running loop and its final persistence flush, which
+     both read it and had nothing left to write. *)
+  if is_strategy_file_asset state.asset
+  then Dio_strategies.Strategy_api.Strategy.cleanup_strategy_state symbol;
   Mutex.unlock state.mutex
 ;;
 
