@@ -351,6 +351,10 @@ let run ?(config_file = "config.json") ?(theme_override = "") () =
         (try
            let fd = connect_and_watch p in
            fd_ref := Some fd;
+           (* A restarted engine restarts its log sequence at 1; a cursor left over from
+              the previous session would drop every new line. *)
+           feed_last_seq := 0;
+           alerts_last_seq := 0;
            Some fd
          with
          | Unix.Unix_error ((Unix.ECONNREFUSED | Unix.ENOENT), _, _) ->
