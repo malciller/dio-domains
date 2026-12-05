@@ -279,25 +279,8 @@ let ring_ref : ring option ref = ref None
 let frames = Atomic.make 0
 let book = create_book ()
 
-let e2e_prof =
-  Latency_profiler.create
-    ~shared:true
-    ~bucket_us:1_000
-    ~max_latency_us:60_000_000
-    "hotpath:e2e"
-;;
-
-let decode_prof =
-  Latency_profiler.create
-    ~shared:true
-    ~bucket_us:1
-    ~max_latency_us:10_000
-    "hotpath:decode"
-;;
-
-let book_prof =
-  Latency_profiler.create ~shared:true ~bucket_us:1 ~max_latency_us:10_000 "hotpath:book"
-;;
+(* Created by [start] only when the shadow runs. Building three shared profilers at
+   module init registered histogram tables in every process, shadow or not. *)
 
 (** Called from the venue WebSocket read thread for every raw text frame. No-op unless the
     shadow is enabled and the frame is the target coin's l2Book. The payload string is the
@@ -312,7 +295,7 @@ let submit ~recv_ns payload =
       then ignore (push ring ~payload ~recv_ns : bool))
 ;;
 
-let consume ring =
+let consume ring ~e2e_prof ~decode_prof ~book_prof =
   let p = create_parser () in
   let t = create_tob () in
   let rec loop idle =
@@ -360,7 +343,7 @@ let show_p99 name = function
       (Latency_profiler.format_us s.max_us)
 ;;
 
-let metrics_loop ring =
+let metrics_loop ring ~e2e_prof ~decode_prof ~book_prof =
   while true do
     Unix.sleepf 5.0;
     Latency_profiler.rotate e2e_prof;
@@ -393,15 +376,36 @@ let start () =
         | _ -> "BTC");
     let ring = create_ring 8192 in
     ring_ref := Some ring;
+    let e2e_prof =
+      Latency_profiler.create
+        ~shared:true
+        ~bucket_us:1_000
+        ~max_latency_us:60_000_000
+        "hotpath:e2e"
+    in
+    let decode_prof =
+      Latency_profiler.create
+        ~shared:true
+        ~bucket_us:1
+        ~max_latency_us:10_000
+        "hotpath:decode"
+    in
+    let book_prof =
+      Latency_profiler.create
+        ~shared:true
+        ~bucket_us:1
+        ~max_latency_us:10_000
+        "hotpath:book"
+    in
     Atomic.set enabled true;
     ignore
       (Domain.spawn (fun () ->
          Thread_affinity.pin_self_background ();
-         consume ring));
+         consume ring ~e2e_prof ~decode_prof ~book_prof));
     ignore
       (Domain.spawn (fun () ->
          Thread_affinity.pin_self_background ();
-         metrics_loop ring));
+         metrics_loop ring ~e2e_prof ~decode_prof ~book_prof));
     Logging.info_f
       ~section
       "shadow enabled: coin=%s ring=%d slots (legacy engine keeps trading)"
