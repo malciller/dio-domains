@@ -294,12 +294,22 @@ let compile_action ?locals layout ~kind_of ~state_kinds (a : Strategy_file.actio
     in
     Set_state (kind, index, e)
   | "order_replace" | "order.replace" ->
-    let market = json_string (find_arg a.a_args "market") in
+    (* Only side, qty and dedup_key are required by the action schema. The rest have
+       defaults there, so a minimal valid file must compile too; [find_arg] on an optional
+       argument rejected it. A zero compiled price means "market" to the executor. *)
+    let opt name = List.assoc_opt name a.a_args in
+    let market = match opt "market" with Some j -> json_string j | None -> "spot" in
     let side = json_string (find_arg a.a_args "side") in
     let qty = compile_num ?locals layout ~kind_of (find_arg a.a_args "qty") in
-    let price = compile_num ?locals layout ~kind_of (find_arg a.a_args "price") in
-    let tif = json_string (find_arg a.a_args "tif") in
-    let reduce_only = json_bool (find_arg a.a_args "reduce_only") in
+    let price =
+      match opt "price" with
+      | Some j -> compile_num ?locals layout ~kind_of j
+      | None -> Strategy_ir.Float (fun _ -> 0.0)
+    in
+    let tif = match opt "tif" with Some j -> json_string j | None -> "GTC" in
+    let reduce_only =
+      match opt "reduce_only" with Some j -> json_bool j | None -> false
+    in
     let dedup_key = json_string (find_arg a.a_args "dedup_key") in
     Order_replace { market; side; qty; price; tif; reduce_only; dedup_key }
   | "quote_reserve" | "quote.reserve" ->
