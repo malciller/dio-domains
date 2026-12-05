@@ -321,3 +321,10 @@ let submit_frame venue payload =
   let name = venue_handler_name venue in
   if StringMap.mem name (Atomic.get handlers) then submit name payload else false
 ;;
+
+(** Whether [venue]'s decoder is registered, i.e. whether [submit_frame] can ever queue a
+    frame. A caller uses this to tell "queue full" (retry) from "no decoder" (safe to
+    decode inline: no parse domain is running for the venue). *)
+let frame_decoder_registered venue =
+  StringMap.mem (venue_handler_name venue) (Atomic.get handlers)
+;;

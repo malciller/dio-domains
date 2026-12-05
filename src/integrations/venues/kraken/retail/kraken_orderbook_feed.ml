@@ -1652,15 +1652,28 @@ let handle_message message on_heartbeat =
       message
 ;;
 
+(** Queue a book frame for the parse domain, waiting for capacity instead of parsing it
+    inline. Inline parsing mutates the per-symbol book from the Lwt domain while the parse
+    domain applies the next delta, a data race on the same maps. The caller awaits, which
+    back-pressures the socket read loop; frames are never dropped because a lost delta
+    desyncs the book until the next snapshot. *)
+let rec submit_book_frame message =
+  if Concurrency.Parse_worker.submit_frame "kraken" message
+  then Lwt.return_unit
+  else Lwt_unix.sleep 0.001 >>= fun () -> submit_book_frame message
+;;
+
 (** Async path for the WS read loop: tick accounting and heartbeat stay on the Lwt fiber;
-    JSON parse and dispatch run on the Parse_worker domain. Falls back to the synchronous
-    path when the worker queue is full. Book updates are deltas, so frames must never be
-    dropped (a lost delta desyncs the book until the next snapshot). *)
+    JSON parse and dispatch run on the Parse_worker domain. When the decoder is not
+    registered no parse domain exists, so the inline path is the only writer. *)
 let handle_message_async message on_heartbeat =
   Concurrency.Tick_event_bus.publish_tick ();
   Atomic.set current_on_heartbeat (Some on_heartbeat);
-  if not (Concurrency.Parse_worker.submit_frame "kraken" message)
-  then handle_message message on_heartbeat
+  if Concurrency.Parse_worker.frame_decoder_registered "kraken"
+  then submit_book_frame message
+  else (
+    handle_message message on_heartbeat;
+    Lwt.return_unit)
 ;;
 
 let wait_for_orderbook_data_lwt symbols timeout_seconds =
@@ -1742,11 +1755,10 @@ let start_message_handler ~my_gen conn symbols on_failure on_heartbeat =
          older sequence space and would race the new connection's snapshot. *)
       if my_gen <> !conn_generation
       then Lwt.return_unit
-      else (
-        (* parse+dispatch run on the Parse_worker domain; this returns immediately (no
-           awaiting), keeping the WS read loop tight. *)
-        let () = handle_message_async frame.Websocket.Frame.content on_heartbeat in
-        Lwt.return_unit)
+      else
+        (* parse+dispatch run on the Parse_worker domain; awaiting only the queue slot
+           keeps the WS read loop tight without ever parsing a book frame here. *)
+        handle_message_async frame.Websocket.Frame.content on_heartbeat
   in
   Lwt_mutex.with_lock state.mutex (fun () ->
     state.active_conn <- Some conn;
