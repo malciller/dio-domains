@@ -1566,9 +1566,15 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
      its open-order feed momentarily drops a live order. *)
   let target_q = round_qty sell_qty asset.symbol asset.exchange in
   (* Keep only the sub-lot floor remainder. It is added to the next owed sell, so the
-     account holds at most one lot of floor dust instead of one lot per cycle. *)
-  if target_sell_qty_override = None
-  then state.sell_floor_carry <- Float.max 0.0 (sell_qty -. target_q);
+     account holds at most one lot of floor dust instead of one lot per cycle. The carry
+     is committed only once the sell is actually pushed: writing it before the placement
+     gates let a blocked rung compound its carry on every retry, so the next attempt was
+     sized larger than the inventory it was owed. *)
+  let sell_floor_carry_next =
+    if target_sell_qty_override = None
+    then Float.max 0.0 (sell_qty -. target_q)
+    else state.sell_floor_carry
+  in
   let effective_sell_qty, balance_ok =
     if ecfg.use_reserved_base_guard
     then (
@@ -1784,6 +1790,7 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
       if push_order ~now ~state sell_order
       then (
         sell_pushed := true;
+        state.sell_floor_carry <- sell_floor_carry_next;
         state.asset_low <- false;
         state.last_sell_block_reason <- "";
         (* Arm the unnetted-hold guard for venues that opt in: until a value-changing
