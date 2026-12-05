@@ -44,9 +44,10 @@ type program =
   (** Platform facts this program actually reads. A cutover can refresh only these instead
       of the whole platform cache. *)
   ; platform_keys : string array
-  (** State slots, for syncing compiled state back to the interpreter runtime after a
-      pass. Same prebuilt-array rule as [fills]. *)
-  ; state_slots : (string * Strategy_ir.kind * int) array
+  (** State slots as (interned key, kind, env index): syncing compiled state back to the
+      interpreter runtime after a pass. The key is resolved once here, so a phase boundary
+      does not re-hash every state key. *)
+  ; state_slots : (int * Strategy_ir.kind * int) array
   (** State slots the file itself assigns, with their key and kind. A shadow can compare
       only these: everything else in a grid's state is written by engine phases, which a
       shadow does not execute (it must not place a second order set). *)
@@ -513,7 +514,9 @@ let compile (f : Strategy_file.t) : (program, string) result =
       Array.of_list
         (List.filter_map
            (fun (scope, key, kind, index) ->
-             if scope = Strategy_expr.State then Some (key, kind, index) else None)
+             if scope = Strategy_expr.State
+             then Some (Strategy_runtime.slot_of_key key, kind, index)
+             else None)
            (Array.to_list fills))
     in
     let max_slot =

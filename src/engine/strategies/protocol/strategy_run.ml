@@ -11,8 +11,7 @@
    boundary did. *)
 let sync_state program env rt =
   Array.iter
-    (fun (key, kind, index) ->
-      let slot = Strategy_runtime.slot_of_key key in
+    (fun (slot, kind, index) ->
       match kind with
       | Strategy_ir.K_float ->
         Strategy_runtime.set_state_float_slot rt slot env.Strategy_ir.floats.(index)
