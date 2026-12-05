@@ -52,8 +52,9 @@ type trade =
 
 (** In-progress session bar, built from whatever this feed publishes (quotes and/or
     prints). A fresh listing can have an empty bar endpoint on a thin feed while its live
-    book ticks, and a symbol with no history gets no oracle decision. Prices are observed,
-    never synthesized. *)
+    book ticks, and a symbol with no history gets no oracle decision. When the cached
+    touch is invalid or older than the stale limit, both sides fall back to the position
+    mark. *)
 type session =
   { day : string
   ; open_px : float

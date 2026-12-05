@@ -4,7 +4,7 @@
     The previous representation was a fresh [(string * float * float) list] rebuilt every
     strategy cycle. That allocated per order not only the cons cell and the tuple block
     but also a boxed [float] for each of price and qty (a non-float-only tuple boxes its
-    floats), plus a boxed float on every [ref] accumulator update. A single scan of an
+    floats), plus a fresh list head on every accumulator update. A single scan of an
     N-order feed therefore touched the minor heap ~18 words per order. Storing ids in a
     [string array] and price/qty in [float array]s keeps the doubles unboxed and reuses
     one backing allocation across cycles, so a steady-state scan is allocation-free.
@@ -43,10 +43,9 @@ let create capacity =
 ;;
 
 (** Recompute the O(n) aggregates from scratch. Only used on the cold mutators (prefix
-    removal, first-match replace) and when the minimum leaves. Accumulates in a
-    [float array] (unboxed cells) rather than [float ref]s or a recursive float-threaded
-    loop: a boxed accumulator would allocate ~2 words per element and turn this walk into
-    a minor -GC tax every time the closest sell is amended. *)
+    removal, first-match replace) and when the minimum leaves. Accumulates in a reusable
+    two-element [float array] rather than rebuilding a list per element, so the walk
+    allocates only that one small buffer per call. *)
 let recompute_aggregates t =
   let buf = [| 0.0; Float.infinity |] in
   for i = 0 to t.len - 1 do

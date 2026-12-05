@@ -18,9 +18,9 @@
     sell orders is part of the hedgeable inventory.
 
     Reading balances and open orders is an in-memory store access on the overlay cycle,
-    not the grid hot path. The open-order walk uses the venue's allocation-free iterator
-    (primitive values, no [Types.open_order] list), so a pair with a large resting ladder
-    does not allocate a record per order on every cycle. *)
+    not the grid hot path. The open-order walk uses the venue's primitive iterator (no
+    [Types.open_order] list). A cached refresh allocates one [(price, qty)] pair per
+    priced resting sell and only runs when the venue's open-orders generation moves. *)
 
 let section = "overlay_inventory"
 

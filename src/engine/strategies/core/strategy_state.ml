@@ -210,10 +210,11 @@ type strategy_state =
          [capital_low]. *)
   ; mutable capital_low_logged : bool (* suppresses repeated capital-low log warnings *)
   ; mutable capital_low_at_balance : float
-      (* quote_bal snapshot when capital_low was set (log context only); -1.0 = unstamped.
-         Recovery is affordability-based: the flag clears once available quote covers the
-         next buy (a price drop or released reservation counts - no balance increase
-         required). *)
+      (* quote_bal snapshot when capital_low was set (log context only). Created at 0.0;
+         setters write -1.0 to mark it unstamped, and the next balance pass fills in the
+         quote balance. Recovery is affordability-based: the flag clears once available
+         quote covers the next buy (a price drop or released reservation counts, no
+         balance increase required). *)
   ; mutable capital_low_last_log_at : float
       (* unix time of the last latched-status log; re-emitted every
          [capital_low_log_interval_s]. *)

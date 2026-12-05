@@ -240,9 +240,10 @@ let diag_key ~exchange ~symbol = exchange ^ "|" ^ String.uppercase_ascii symbol
     reader that recomputes one share can use it to tell whether the others went stale. *)
 let diagnostics_generation () = Atomic.get diagnostics_gen
 
-(** [dg_at] older than the snapshot age is dropped as a stopped book. A reserve-owned book
-    is live for the process lifetime, so it publishes this instead of a timestamp and
-    needs no heartbeat to stay in the pool. *)
+(** [dg_at] older than the snapshot age is dropped as a stopped book. Reserve-owned and
+    controller books are live for the process lifetime, so they publish this instead of a
+    timestamp and need no heartbeat to stay in the pool. A controller that stops
+    publishing is therefore never aged out. *)
 let live_at = Float.infinity
 
 (* [dg_at] refreshes every cycle, so it must not count as a change: the generation is the

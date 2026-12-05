@@ -1,6 +1,7 @@
 (* Client-only WebSocket connection over the in-tree Conduit/Cohttp/Lwt stack.
-   [Websocket.Make] owns RFC 6455 framing; this file owns the opening handshake, channel
-   lifetime and TCP tuning. *)
+   [Websocket.Make] decodes one RFC 6455 frame at a time; this file owns the opening
+   handshake, channel lifetime and TCP tuning. Fragments are not reassembled and control
+   frames are returned to callers. *)
 
 open Lwt.Infix
 

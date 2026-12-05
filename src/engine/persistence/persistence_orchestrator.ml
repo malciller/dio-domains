@@ -16,8 +16,8 @@
     registered hooks. *)
 
 (* OxCaml marks [Domain.spawn] as [do_not_spawn_domains]. This module spawns one bounded
-   background drain domain per store instance (a small fixed set) so persistence never
-   blocks a trading domain. *)
+   background drain domain per store instance (a small fixed set) so async saves never
+   block a trading domain. [put] is synchronous and writes plus fsyncs on the caller. *)
 [@@@alert "-unsafe_multidomain"]
 [@@@alert "-do_not_spawn_domains"]
 

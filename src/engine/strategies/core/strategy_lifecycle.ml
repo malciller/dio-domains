@@ -762,9 +762,9 @@ let evaluate_capital_low_recovery
         venue_quote
         overlay_reserved
         total_reserved
-        was_at)
-    (* Set from the live condition; an attempt-only latch stays stale when the oracle
-       gates the buy before the grid attempts it. *)
+        was_at
+      (* Set from the live condition; an attempt-only latch stays stale when the oracle
+         gates the buy before the grid attempts it. *))
     else if price_known
             && (not state.exposure_high)
             && available_quote < quote_needed_fast
@@ -791,13 +791,14 @@ let evaluate_capital_low_recovery
 
     Amendment success gating is event-driven ([InFlightAmendments]); the order-id keys
     here only hold back an amend whose failure left the order live at the venue, which
-    emits no terminal event of its own. Pending tokens are not swept: every dispatched
-    place/amend produces one terminal event (Ack/Failed,
+    emits no terminal event of its own. Pending tokens are not swept. A dispatched
+    place/amend normally produces one terminal event (Ack/Failed,
     Amended/Amendment_skipped/Amendment_failed, or a recognized cancel) whose handler
-    removes the token, flag, and registry entry. An age-based sweep resolved state while
-    the exchange could still be executing the request (Alpaca amends exceed 5s under SSL
-    degradation), so a mid-flight cancel was no longer recognized as the amend's side
-    effect and wrongly reset buy tracking. *)
+    removes the token, flag, and registry entry, but delivery is best effort:
+    [Strategy_events.enqueue_event] drops the event when its queue is full. An age-based
+    sweep resolved state while the exchange could still be executing the request (Alpaca
+    amends exceed 5s under SSL degradation), so a mid-flight cancel was no longer
+    recognized as the amend's side effect and wrongly reset buy tracking. *)
 let expire_amend_cooldowns ~state ~now ~(asset : trading_config) =
   if Hashtbl.length state.amend_cooldowns > 0
   then (

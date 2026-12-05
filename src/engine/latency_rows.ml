@@ -17,8 +17,8 @@
     - order-operation windows per symbol: [place], [amend], [cancel];
     - the stop-the-world canary, domain [_engine], stage [canary].
 
-    Readers only: every source is a published atomic snapshot, so a caller cannot observe
-    a torn histogram or block a trading cycle. *)
+    Reads do not block a trading cycle and every source is a published atomic snapshot.
+    [canary_snapshot] consumes the canary peak, so call it from a single consumer. *)
 
 (** Synthetic canary row: the canary reports one maximum per window, not a distribution,
     so every percentile field carries that maximum. Use the peak over every window since

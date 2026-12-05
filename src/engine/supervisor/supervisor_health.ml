@@ -472,8 +472,8 @@ let monitor_loop () =
   in
   Lwt.async loop
 [@@ocaml.doc
-  " Tick-driven health monitor. Subscribes to the tick event bus and checks all registered\n\
-  \    connections at most once per second. Implements:\n\
+  " Sleep-driven health monitor. Wakes every second and checks all registered\n\
+  \    connections. Implements:\n\
   \    - Exponential backoff reconnection for [Failed] connections (0s..30s, up to 300s \
    for\n\
   \      IBKR and Lighter)\n\

@@ -18,9 +18,9 @@
     - [remove] is a single store of [None]. Nothing to repair, so deletion cannot orphan a
       neighbour.
 
-    Pages are allocated lazily and the directory grows by copying pointers, so memory
-    tracks the span of ids in use rather than the largest id: sparse 10^9-scale order ids
-    cost a page each.
+    Pages are allocated lazily and the directory doubles by copying pointers until it can
+    address the largest id. Memory therefore tracks the largest id, not the number of live
+    ids: one sparse 10^9 id allocates a directory of 2^22 atomic slots.
 
     Negative keys are not representable — lookups return [None], writes are ignored and
     counted in [dropped_negative].

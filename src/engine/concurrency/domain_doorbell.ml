@@ -55,8 +55,9 @@ let drain t =
 ;;
 
 (** Block until the next ring. [pending] is cleared before draining so a producer that
-    rings in the window between the wake and the read observes [false], writes its own
-    byte, and is either drained here or caught by the caller's predicate re-check. *)
+    rings in that window observes [false] and writes its own byte. That byte is consumed
+    by the same drain, while [pending] stays set, so later rings are suppressed until the
+    flag is reset. *)
 let wait t =
   Lwt_unix.wait_read t.lwt_read_fd
   >>= fun () ->

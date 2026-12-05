@@ -13,10 +13,10 @@
       allocation-free, and safe against a concurrent writer, because a published shard is
       never mutated again. ([find_opt] boxes the value into a fresh option per hit;
       [find_default] destructures in place and allocates nothing.)
-    - A write copies only the shard it lands in and CAS-replaces that one slot, so the
-      copy cost is O(size of one shard) rather than O(size of the whole map). The obvious
-      alternative — [Hashtbl.copy] of the entire table per insert — is quadratic in the
-      number of keys and is what this type exists to avoid.
+    - A write copies only the shard it lands in and CAS-replaces that shard's pointer, so
+      the copy cost is O(size of one shard) rather than O(size of the whole map). The
+      obvious alternative, [Hashtbl.copy] of the entire table per insert, is quadratic in
+      the number of keys and is what this type exists to avoid.
 
     The outer array is fixed at [create] and never resized, so there is no second resize
     to race on either.

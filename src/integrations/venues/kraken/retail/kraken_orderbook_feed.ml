@@ -1,6 +1,6 @@
 (** Kraken V2 WebSocket orderbook feed. Maintains per-symbol orderbook state via lock-free
-    ring buffers. Validates orderbook integrity using CRC32 checksums per Kraken
-    specification. Sequence tracking enforces strict ordering; gaps or rollbacks trigger
+    ring buffers. Samples CRC32 checksums per Kraken specification on every tenth accepted
+    frame. Sequence tracking enforces strict ordering; gaps or rollbacks trigger
     resynchronization. *)
 
 open Lwt.Infix

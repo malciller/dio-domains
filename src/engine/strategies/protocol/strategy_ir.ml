@@ -29,9 +29,8 @@ type env =
 type layout =
   { kinds : (Strategy_expr.scope * string, kind * int) Hashtbl.t
   ; keys : (Strategy_expr.scope * string, string) Hashtbl.t
-  (** Insertion-ordered copy of [kinds]. The compiled runtime walks it every cycle to fill
-      the env; a preallocated array avoids both the [Hashtbl.iter] cursor and the
-      [scope, key] tuple allocation per entry. *)
+  (** Reverse insertion-order list of [kinds]. [Strategy_program] materialises it into an
+      array once at load, so the per-cycle fill does not walk a hashtable. *)
   ; mutable entries : (Strategy_expr.scope * string * kind * int) list
   ; mutable float_count : int
   ; mutable int_count : int

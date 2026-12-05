@@ -609,8 +609,8 @@ let amend_order ~token ?retry_config (request : amend_request) =
 (** Cancels one or more orders on the target exchange.
 
     At least one identifier list ([order_ids], [cl_ord_ids], or [order_userrefs]) must be
-    non-empty. Triggers [InFlightOrders] cleanup and profiles latency. Not blocked by
-    shutdown. *)
+    non-empty. Profiles latency on success or failure. In-flight keys are released by the
+    strategy ack and cancel handlers, not here. Not blocked by shutdown. *)
 let cancel_orders ~token ?retry_config (request : cancel_request) =
   with_error_handling ~operation_name:"cancel_orders" (fun () ->
     match validate_cancel_request request with
@@ -652,11 +652,12 @@ let cancel_orders ~token ?retry_config (request : cancel_request) =
          Lwt.return result))
 ;;
 
-(** Closes all underlying trading client connections (Kraken and Hyperliquid). Invoked
-    during graceful shutdown to tear down WebSocket transports, fail pending request
-    waiters, and release subscriber streams. The Kraken FIX session is closed too, even
-    when it is not the active transport: closing an idle session is a no-op, and with
-    [CancelOrdersOnDisconnect=1] the working orders survive either way. *)
+(** Closes all underlying trading client connections (Kraken and Hyperliquid). Available
+    for explicit teardown; the current shutdown path does not call it. It tears down
+    WebSocket transports, fails pending request waiters, and releases subscriber streams.
+    The Kraken FIX session is closed too, even when it is not the active transport:
+    closing an idle session is a no-op, and with [CancelOrdersOnDisconnect=1] the working
+    orders survive either way. *)
 let close () : unit Lwt.t =
   Logging.info ~section "Closing order executor";
   Lwt.join
