@@ -142,14 +142,21 @@ module Hyperliquid_impl = struct
          | _ -> 0.0)
     in
     let hl_tif =
-      if Option.value post_only ~default:false
-      then Hyperliquid_types.Alo
-      else (
-        match time_in_force with
-        | Some Types.IOC -> Hyperliquid_types.Ioc
-        | Some Types.GTC -> Hyperliquid_types.Gtc
-        | Some Types.FOK -> Hyperliquid_types.Ioc
-        | None -> Hyperliquid_types.Gtc)
+      match order_type with
+      | Types.Market ->
+        (* Hyperliquid has no market type: a market order is an aggressive limit at the
+           slippage price, and must be IOC. Leaving it GTC let an unfilled remainder rest
+           on the book at the protection price. *)
+        Hyperliquid_types.Ioc
+      | _ ->
+        if Option.value post_only ~default:false
+        then Hyperliquid_types.Alo
+        else (
+          match time_in_force with
+          | Some Types.IOC -> Hyperliquid_types.Ioc
+          | Some Types.GTC -> Hyperliquid_types.Gtc
+          | Some Types.FOK -> Hyperliquid_types.Ioc
+          | None -> Hyperliquid_types.Gtc)
     in
     let px_rounded =
       Hyperliquid_instruments_feed.round_price_to_tick_for_symbol symbol px
