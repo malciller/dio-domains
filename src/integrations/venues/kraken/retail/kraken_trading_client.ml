@@ -656,6 +656,10 @@ let send_message ~message_str ~req_id ~expected_method ~timeout_ms =
   if Atomic.get shutdown_requested
   then Lwt.fail_with (Printf.sprintf "Request req_id %d cancelled due to shutdown" req_id)
   else
+    (* The mutex guards [state.conn] and the response table, not the socket. Holding it
+       across [Ws_lwt.write] put the process-wide trading lock in front of every other
+       request for the duration of a write (and its flush). *)
+    let frame = Websocket.Frame.create ~content:message_str () in
     Lwt_mutex.with_lock state.mutex (fun () ->
       match state.conn with
       | None ->
@@ -663,7 +667,7 @@ let send_message ~message_str ~req_id ~expected_method ~timeout_ms =
           ~section
           "Cannot send request req_id=%d: WebSocket not connected"
           req_id;
-        Lwt.return (Error (Failure "Trading WebSocket not connected"))
+        Lwt.return `No_conn
       | Some conn_with_gen ->
         (* Guard against req_id collision before registering the wakener. *)
         if Response_table.mem state.responses req_id
@@ -672,12 +676,7 @@ let send_message ~message_str ~req_id ~expected_method ~timeout_ms =
             ~section
             "Request ID collision detected: req_id %d already in use"
             req_id;
-          Lwt.return
-            (Error
-               (Failure
-                  (Printf.sprintf
-                     "Request ID collision detected: req_id %d already in use"
-                     req_id))))
+          Lwt.return `Collision)
         else (
           let waiter, wakener = Lwt.wait () in
           Response_table.add
@@ -685,30 +684,34 @@ let send_message ~message_str ~req_id ~expected_method ~timeout_ms =
             req_id
             (wakener, expected_method, Unix.time ());
           let pending_count = Response_table.length state.responses in
-          if pending_count > 10
-          then (
-            Logging.warn_f
-              ~section
-              "Response table size is high: %d pending requests"
-              pending_count;
-            request_cleanup ());
-          Lwt.catch
-            (fun () ->
-              Ws_lwt.write
-                conn_with_gen.conn
-                (Websocket.Frame.create ~content:message_str ())
-              >|= fun () -> Ok waiter)
-            (fun exn ->
-              Logging.error_f
-                ~section
-                "Request req_id=%d: failed to write to WebSocket: %s"
-                req_id
-                (Printexc.to_string exn);
-              Response_table.remove state.responses req_id;
-              Lwt.return (Error exn))))
+          Lwt.return (`Ready (conn_with_gen, waiter, pending_count))))
     >>= function
-    | Error exn -> Lwt.fail exn
-    | Ok waiter ->
+    | `No_conn -> Lwt.fail (Failure "Trading WebSocket not connected")
+    | `Collision ->
+      Lwt.fail
+        (Failure
+           (Printf.sprintf "Request ID collision detected: req_id %d already in use" req_id))
+    | `Ready (conn_with_gen, waiter, pending_count) ->
+      (if pending_count > 10
+       then (
+         Logging.warn_f
+           ~section
+           "Response table size is high: %d pending requests"
+           pending_count;
+         request_cleanup ()));
+      Lwt.catch
+        (fun () -> Ws_lwt.write conn_with_gen.conn frame >|= fun () -> waiter)
+        (fun exn ->
+          Logging.error_f
+            ~section
+            "Request req_id=%d: failed to write to WebSocket: %s"
+            req_id
+            (Printexc.to_string exn);
+          Lwt_mutex.with_lock state.mutex (fun () ->
+            Response_table.remove state.responses req_id;
+            Lwt.return_unit)
+          >>= fun () -> Lwt.fail exn)
+      >>= fun waiter ->
       Lwt.on_cancel waiter (fun () ->
         Lwt.async (fun () ->
           Lwt_mutex.with_lock state.mutex (fun () ->
