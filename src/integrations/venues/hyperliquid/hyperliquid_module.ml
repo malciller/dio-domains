@@ -353,7 +353,10 @@ module Hyperliquid_impl = struct
            | Some p -> p
            | None -> Option.value existing.limit_price ~default:0.0
          in
-         let sz = Option.value qty ~default:existing.order_qty in
+         (* Hyperliquid sizes a replace by the new total order quantity. Defaulting to the
+            original size re-opened the already filled part of a partially filled order,
+            so default to what is still working. *)
+         let sz = Option.value qty ~default:existing.remaining_qty in
          let px_rounded =
            Hyperliquid_instruments_feed.round_price_to_tick_for_symbol sym px
          in
