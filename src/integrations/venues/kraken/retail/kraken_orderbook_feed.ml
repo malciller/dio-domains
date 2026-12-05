@@ -1483,8 +1483,12 @@ let record_book_latency_span message =
   match Json_scan.find_field message 1 (max 0 (dlen - 1)) "data" with
   | Some (di, dj) when di < dj && message.[di] = '[' ->
     let ilo, ihi = Json_scan.array_interior message di dj in
+    (* One timestamp per frame is enough for network latency: every entry in a book frame
+       carries the same arrival. Scanning every level and rendering its RFC3339 string was
+       a second full pass over the frame for the same number. *)
+    let recorded = ref false in
     Json_scan.array_fold message ilo ihi () (fun () e0 e1 ->
-      if e0 < e1 && message.[e0] = '{'
+      if (not !recorded) && e0 < e1 && message.[e0] = '{'
       then (
         let olo, ohi = Json_scan.object_interior message e0 e1 in
         match Json_scan.find_field message olo ohi "timestamp" with
@@ -1492,10 +1496,11 @@ let record_book_latency_span message =
           (match
              Network_latency.unix_of_rfc3339 (Json_scan.string_of_span message ti tj)
            with
-           | Some event -> Network_latency.record_feed_event_s "kraken" ~event ~recv ()
+           | Some event ->
+             Network_latency.record_feed_event_s "kraken" ~event ~recv ();
+             recorded := true
            | None -> ())
-        | _ -> ())
-      else ())
+        | _ -> ()))
   | _ -> ()
 ;;
 
