@@ -132,11 +132,10 @@ let refresh_inventory_state_on_rejection (order : strategy_order) err =
   \    report tradeable (hold-netted) balances. "]
 ;;
 
-(** Carry recovery is event-driven. A rejected amend can leave the venue order gone
-    (Hyperliquid replaces by cancel+create) while the strategy still sees it in the
-    open-order cache. Refresh the venue snapshot and wake the owning domain so the overlay
-    re-places the entry on this event instead of waiting for the next unrelated tick. *)
-let nudge_carry_recovery (order : strategy_order) =
+(** Refresh the venue snapshot for [order]'s symbol and wake the owning domain. Used when
+    a dispatch outcome is unknown: a place that timed out may still have reached the venue,
+    so the strategy's open-order scan must adopt it instead of placing a duplicate. *)
+let reconcile_venue_state (order : strategy_order) =
   (match Dio_engine.Order_executor.get_exchange order.exchange with
    | Ok (module Ex : Dio_exchange.Exchange_intf.S) ->
      (try Ex.resync_market_state ~symbol:order.symbol () with
@@ -146,6 +145,12 @@ let nudge_carry_recovery (order : strategy_order) =
   if not (String.contains order.symbol '/')
   then Concurrency.Exchange_wakeup.signal ~symbol:(order.symbol ^ "/USDC")
 ;;
+
+(** Carry recovery is event-driven. A rejected amend can leave the venue order gone
+    (Hyperliquid replaces by cancel+create) while the strategy still sees it in the
+    open-order cache. Refresh the venue snapshot and wake the owning domain so the overlay
+    re-places the entry on this event instead of waiting for the next unrelated tick. *)
+let nudge_carry_recovery = reconcile_venue_state
 
 let grid_callbacks : strategy_callbacks =
   { on_place_ok =
@@ -648,6 +653,7 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
             (side_str order)
             order.symbol;
           cb.on_place_fail order "dispatch deadline exceeded";
+          reconcile_venue_state order;
           Lwt.return_unit)
         else (
           let resolved = Atomic.make false in
@@ -694,7 +700,10 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
           in
           Lwt.catch
             (fun () ->
-              Lwt.choose
+              (* [Lwt.pick], not [choose]: the loser is cancelled, so a place that is still
+                 in flight after the deadline cannot resolve later and be discarded. If it
+                 did reach the venue, the reconcile below adopts it. *)
+              Lwt.pick
                 [ attempt 0 order
                 ; (Lwt_unix.sleep remaining
                    >>= fun () ->
@@ -709,6 +718,7 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
                          (side_str order)
                          order.symbol;
                        cb.on_place_fail order "dispatch deadline exceeded";
+                       reconcile_venue_state order;
                        Lwt.return_unit)
                      ())
                 ])
