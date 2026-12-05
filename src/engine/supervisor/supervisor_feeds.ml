@@ -208,32 +208,35 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
           let on_failure reason = set_state hl_ws_conn (Failed reason) in
           let on_heartbeat () = update_data_heartbeat hl_ws_conn in
           let on_connected () =
-            set_state hl_ws_conn Connected;
             let wallet =
               Sys.getenv_opt "HYPERLIQUID_WALLET_ADDRESS" |> Option.value ~default:""
             in
-            Lwt.async (fun () ->
+            let dexes =
+              List.filter_map
+                (fun symbol ->
+                  match String.index_opt symbol ':' with
+                  | Some i -> Some (String.sub symbol 0 i)
+                  | None -> None)
+                hyperliquid_symbols
+            in
+            (* Subscribe before publishing Connected, bounded so a venue that accepts the
+               socket but never finishes subscribing fails the health probe instead of
+               looking healthy with no data. *)
+            Lwt_unix.with_timeout 15.0 (fun () ->
               Hyperliquid.Instruments_feed.wait_until_ready ()
               >>= fun () ->
               Hyperliquid.Ws.subscribe_to_feeds ~symbols:hyperliquid_symbols ~wallet
-              >>= fun () ->
-              Hyperliquid.Module.fetch_open_orders_ws ()
-              >>= fun () ->
-              (* Builder-deployed perp dexs report positions only through their own
-                 clearinghouse state; poll the dexs this deployment actually trades. *)
-              let dexes =
-                List.filter_map
-                  (fun symbol ->
-                    match String.index_opt symbol ':' with
-                    | Some i -> Some (String.sub symbol 0 i)
-                    | None -> None)
-                  hyperliquid_symbols
-              in
+              >>= fun () -> Hyperliquid.Module.fetch_open_orders_ws ())
+            >>= fun () ->
+            set_state hl_ws_conn Connected;
+            (* Long-lived position poller: not part of the readiness bound. *)
+            Lwt.async (fun () ->
               Hyperliquid.Dex_positions.start
                 ~testnet:hyperliquid_testnet
                 ~user:wallet
                 ~dexes
-                ())
+                ());
+            Lwt.return_unit
           in
           Hyperliquid.Ws.connect_and_monitor
             ~testnet:hyperliquid_testnet

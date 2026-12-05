@@ -853,7 +853,10 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
       >>= fun current ->
       (if current
        then (
-         on_connected ();
+         (* Awaited: the caller's readiness signal must not claim Connected while its
+            subscriptions are still being installed (or have failed). *)
+         on_connected ()
+         >>= fun () ->
          reset_ping_failures ();
          Lwt.return_unit)
        else (
