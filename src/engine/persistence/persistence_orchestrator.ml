@@ -359,15 +359,17 @@ let rec background_worker t () =
 ;;
 
 let put_async t ~key value =
-  (* Update the read cache immediately so a load after an async save observes the latest
-     value before the background writer flushes to disk. *)
+  (* Cache and queue are updated under one lock, in cache -> queue order. With two
+     separate critical sections a writer that was preempted after the cache write could
+     enqueue its older snapshot after a newer writer had enqueued, so the worker persisted
+     the older value over the newer one on disk. *)
   Mutex.lock t.cache_mutex;
   Hashtbl.replace t.cache key value;
-  Mutex.unlock t.cache_mutex;
   Mutex.lock t.save_queue_mutex;
   Hashtbl.replace t.save_queue key value;
   Condition.signal t.save_cond;
-  Mutex.unlock t.save_queue_mutex
+  Mutex.unlock t.save_queue_mutex;
+  Mutex.unlock t.cache_mutex
 ;;
 
 let create ~filename ~parse ~serialize =
