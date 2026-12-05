@@ -55,13 +55,19 @@ let drain t =
 ;;
 
 (** Block until the next ring. [pending] is cleared before draining so a producer that
-    rings in that window observes [false] and writes its own byte. That byte is consumed
-    by the same drain, while [pending] stays set, so later rings are suppressed until the
-    flag is reset. *)
+    rings in that window observes [false] and writes its own byte. If that byte is
+    consumed by the same drain, the flag stays set with no byte behind it, so the signal
+    is re-armed by writing a fresh byte. Otherwise later rings observe [true], skip the
+    write, and the doorbell goes permanently silent. *)
 let wait t =
   Lwt_unix.wait_read t.lwt_read_fd
   >>= fun () ->
   Atomic.set t.pending false;
   drain t;
+  if Atomic.get t.pending
+  then (
+    try ignore (Unix.write t.write_fd t.byte 0 1) with
+    | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) -> ()
+    | _ -> ());
   Lwt.return_unit
 ;;
