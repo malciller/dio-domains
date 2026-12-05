@@ -253,6 +253,9 @@ let process_asset_balances json =
           let normalized_key =
             if String.uppercase_ascii storage_key = "USDC" then "USDC" else storage_key
           in
+          (* [None] means the object carried no recognisable amount. A field that is
+             present and zero is a real balance: a withdrawal to zero must be published,
+             or the engine keeps sizing orders against funds that are gone. *)
           let balance =
             match balance_json with
             | `Assoc _ ->
@@ -260,44 +263,26 @@ let process_asset_balances json =
                 let v = member key balance_json in
                 if v <> `Null then Some (Lighter_types.parse_json_float v) else None
               in
-              (match try_field "balance" with
-               | Some b -> b
-               | None ->
-                 (match try_field "collateral" with
-                  | Some b -> b
-                  | None ->
-                    (match try_field "margin_balance" with
-                     | Some b -> b
-                     | None ->
-                       (match try_field "available" with
-                        | Some b -> b
-                        | None ->
-                          (match try_field "free" with
-                           | Some b -> b
-                           | None ->
-                             Logging.warn_f
-                               ~section
-                               "Balance object for %s has unknown structure: %s"
-                               normalized_key
-                               (Yojson.Safe.to_string balance_json);
-                             0.0)))))
-            | _ -> Lighter_types.parse_json_float balance_json
+              let rec first = function
+                | [] -> None
+                | key :: rest ->
+                  (match try_field key with
+                   | Some _ as v -> v
+                   | None -> first rest)
+              in
+              first [ "balance"; "collateral"; "margin_balance"; "available"; "free" ]
+            | _ -> Some (Lighter_types.parse_json_float balance_json)
           in
-          if normalized_key = "USDC" && balance <= 0.0
-          then (
-            let existing = get_balance "USDC" in
-            if existing > 0.0
-            then
-              Logging.debug_f
-                ~section
-                "Skipping USDC zero from account_all_assets (existing=%.6f)"
-                existing
-            else (
-              publish_balance_update normalized_key balance;
-              Logging.debug_f ~section "Balance update: %s = %.8f" normalized_key balance))
-          else (
-            publish_balance_update normalized_key balance;
-            Logging.debug_f ~section "Balance update: %s = %.8f" normalized_key balance)
+          (match balance with
+           | Some balance ->
+             publish_balance_update normalized_key balance;
+             Logging.debug_f ~section "Balance update: %s = %.8f" normalized_key balance
+           | None ->
+             Logging.warn_f
+               ~section
+               "Balance object for %s has unknown structure: %s (ignored)"
+               normalized_key
+               (Yojson.Safe.to_string balance_json))
         with
         | exn ->
           Logging.warn_f
