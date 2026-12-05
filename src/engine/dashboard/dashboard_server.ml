@@ -105,6 +105,10 @@ let rec state_broadcaster () =
          Lwt.catch
            (fun () ->
              let now = Unix.gettimeofday () in
+             (* Entries pruned by this pass. The client list is re-read after the await:
+                a client that connects meanwhile must not be overwritten by the pre-await
+                snapshot. *)
+             let pruned = ref [] in
              let __ppx_lwt_0 =
                Lwt_list.filter_map_s
                  (fun entry ->
@@ -115,6 +119,7 @@ let rec state_broadcaster () =
                        ~section
                        "Pruning stale dashboard client (no pong for %.1fs)"
                        age;
+                     pruned := entry :: !pruned;
                      (try Lwt.wakeup entry.cancel () with
                       | Invalid_argument _ -> ());
                      let __ppx_lwt_0 = close_fd entry.fd in
@@ -137,7 +142,10 @@ let rec state_broadcaster () =
                  | exn -> exn)
                __ppx_lwt_0
                (fun live_clients ->
-                 watch_clients := live_clients;
+                 (* Re-read the list: a client may have connected while this pass awaited.
+                    Only the entries this pass pruned are removed. *)
+                 watch_clients
+                 := List.filter (fun e -> not (List.memq e !pruned)) !watch_clients;
                  refresh_capture ();
                  let payload_opt =
                    if now -. !last_full_time >= full_snapshot_interval
@@ -201,7 +209,14 @@ let rec state_broadcaster () =
                        | exn -> exn)
                      __ppx_lwt_0
                      (fun surviving ->
-                       watch_clients := surviving;
+                       (* Keep clients added during the send; drop only the snapshot
+                          entries whose write failed. *)
+                       watch_clients
+                       := List.filter
+                            (fun e ->
+                              List.memq e surviving
+                              || not (List.memq e live_clients))
+                            !watch_clients;
                        refresh_capture ();
                        Lwt.return_unit)))
            (fun exn ->
