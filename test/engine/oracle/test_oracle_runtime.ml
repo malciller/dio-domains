@@ -18,6 +18,8 @@ let make_decision ~active ?(buy_qty = 1.0) ?(symbol = "X/USD") () =
   ; regime = "normal"
   ; branch = "reachable"
   ; cancel_resting_buys = false
+  ; capital_gen = 0
+  ; reserved_quote = 0.0
   ; updated_at = 1700000000.0
   }
 ;;
@@ -286,6 +288,19 @@ let test_partial_fill_delta_is_incremental () =
     true
 ;;
 
+(* A reservation that grew after the pass shrinks the pool; a drop is safe. *)
+let test_capital_fresh_is_directional () =
+  let d =
+    { (make_decision ~active:true ()) with
+      Dio_oracle.Oracle_runtime.reserved_quote = 100.0
+    }
+  in
+  let fresh = Dio_oracle.Oracle_runtime.capital_fresh in
+  Alcotest.(check bool) "unchanged pool is fresh" true (fresh ~reserved_now:100.0 d);
+  Alcotest.(check bool) "smaller reservation is fresh" true (fresh ~reserved_now:50.0 d);
+  Alcotest.(check bool) "larger reservation is stale" false (fresh ~reserved_now:100.5 d)
+;;
+
 let () =
   Alcotest.run
     "oracle_runtime"
@@ -316,6 +331,10 @@ let () =
         ] )
     ; ( "publish"
       , [ Alcotest.test_case "read APIs stable" `Quick test_publish_and_decision_for
+        ; Alcotest.test_case
+            "capital freshness is directional"
+            `Quick
+            test_capital_fresh_is_directional
         ; Alcotest.test_case "startup grace window" `Quick test_startup_grace_window
         ; Alcotest.test_case "spec defaults" `Quick test_default_config_spec_values
         ] )

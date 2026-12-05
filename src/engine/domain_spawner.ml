@@ -4110,6 +4110,21 @@ let asset_domain_worker
               portfolio_pct
               venue_pct
         | None -> ());
+      (* A decision whose pool shrank after the pass must not transition the pause latch.
+         The local affordability check and the venue's funds check still gate the order,
+         so a stale active can only cause a rejected attempt. *)
+      let capital_fresh =
+        match oracle_decision with
+        | Some d ->
+          if d.capital_gen
+             = Dio_exchange.Capital_reservation.generation ~exchange:d.exchange
+          then true
+          else (
+            let now = Dio_exchange.Capital_reservation.get_total ~exchange:d.exchange in
+            Oracle_runtime.capital_fresh ~reserved_now:now d)
+        | None -> true
+      in
+      if not capital_fresh then Oracle_runtime.request_pass ();
       let oracle_halted =
         match oracle_decision with
         | Some d when d.cancel_resting_buys -> true
@@ -4214,8 +4229,9 @@ let asset_domain_worker
              d.grid_interval
              (d.d_surv *. 100.0))
        | _ -> ());
-      (* Log only on active<->inactive transitions, not every cycle. *)
-      if oracle_halted <> !oracle_halted_prev
+      (* Log only on active<->inactive transitions, not every cycle. A stale decision
+         cannot transition the latch: its pool is already out of date. *)
+      if capital_fresh && oracle_halted <> !oracle_halted_prev
       then (
         oracle_halted_prev := oracle_halted;
         (* Halt means cancel resting buys, reactivation means place: both need a pass, and

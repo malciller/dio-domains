@@ -7599,6 +7599,64 @@ let test_buy_placement_balance_guard () =
   drain ()
 ;;
 
+(* The latch derives from the live condition, not from whether a placement failed. *)
+let test_capital_low_latches_from_live_condition () =
+  let open Dio_strategies.Strategy_api in
+  let symbol = "TESTCAPLOWLIVE/USD" in
+  let state = get_strategy_state symbol in
+  state.exchange_id <- "test_capital_low_live";
+  state.grid_qty <- 1.0;
+  state.capital_low <- false;
+  state.exposure_high <- false;
+  let asset =
+    { exchange = state.exchange_id
+    ; symbol
+    ; qty = "1.0"
+    ; grid_interval = 0.5
+    ; sell_mult = "1.0"
+    ; strategy = "jacobs_ladder"
+    ; maker_fee = None
+    ; taker_fee = None
+    ; accumulation_buffer = 0.01
+    ; base_accumulation = true
+    ; sell_levels_persistence = false
+    }
+  in
+  evaluate_capital_low_recovery
+    ~state
+    ~now:1.0
+    ~asset
+    ~quote_balance:10.0
+    ~current_price:100.0
+    ~lot_qty:1.0;
+  check bool "insufficient quote latches without a placement" true state.capital_low;
+  evaluate_capital_low_recovery
+    ~state
+    ~now:2.0
+    ~asset
+    ~quote_balance:150.0
+    ~current_price:100.0
+    ~lot_qty:1.0;
+  check bool "covering quote clears it" false state.capital_low;
+  evaluate_capital_low_recovery
+    ~state
+    ~now:3.0
+    ~asset
+    ~quote_balance:10.0
+    ~current_price:nan
+    ~lot_qty:1.0;
+  check bool "unknown price does not latch" false state.capital_low;
+  state.exposure_high <- true;
+  evaluate_capital_low_recovery
+    ~state
+    ~now:4.0
+    ~asset
+    ~quote_balance:10.0
+    ~current_price:100.0
+    ~lot_qty:1.0;
+  check bool "exposure pause keeps capital_low clear" false state.capital_low
+;;
+
 let test_capital_low_recovery_requires_price_and_quote () =
   (* A missing price must not clear the latch: [need] would be 0 and release the buy
      cooldown without placing an order. *)
@@ -10150,6 +10208,10 @@ let () =
             "buy placement vs fresh/stale balance"
             `Quick
             test_buy_placement_balance_guard
+        ; test_case
+            "capital_low latches from the live condition"
+            `Quick
+            test_capital_low_latches_from_live_condition
         ; test_case
             "capital_low recovery needs a known price and covering quote"
             `Quick

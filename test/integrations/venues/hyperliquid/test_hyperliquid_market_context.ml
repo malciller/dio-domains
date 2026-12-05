@@ -110,6 +110,29 @@ let test_reservation () =
     (Dio_exchange.Capital_reservation.get_total ~exchange:"test")
 ;;
 
+(* Generation moves only on a real change, per venue. *)
+let test_reservation_generation () =
+  let open Dio_exchange.Capital_reservation in
+  let ex = "test-gen" in
+  let other = "test-gen-other" in
+  release ~exchange:ex ~owner:"a";
+  release ~exchange:ex ~owner:"b";
+  let g0 = generation ~exchange:ex in
+  set ~exchange:ex ~owner:"a" ~amount:100.0;
+  set ~exchange:ex ~owner:"b" ~amount:50.0;
+  let g1 = generation ~exchange:ex in
+  check bool "a real change bumps" true (g1 > g0);
+  let total, g_snap = snapshot ~exchange:ex in
+  check (float 1e-9) "snapshot total" 150.0 total;
+  check int "snapshot gen is the table gen" g1 g_snap;
+  set ~exchange:ex ~owner:"a" ~amount:100.0;
+  check int "idempotent set does not bump" g1 (generation ~exchange:ex);
+  set ~exchange:other ~owner:"x" ~amount:9.0;
+  check int "other venue does not bump" g1 (generation ~exchange:ex);
+  set ~exchange:ex ~owner:"a" ~amount:0.0;
+  check bool "release bumps" true (generation ~exchange:ex > g1)
+;;
+
 let test_capabilities () =
   (* Force the exchange module (not just its aliases) to load so its capability
      registration runs. *)
@@ -365,7 +388,10 @@ let () =
             `Quick
             test_builder_publish_drops_closed
         ] )
-    ; "reservation", [ test_case "quote reservation" `Quick test_reservation ]
+    ; ( "reservation"
+      , [ test_case "quote reservation" `Quick test_reservation
+        ; test_case "reservation generation" `Quick test_reservation_generation
+        ] )
     ; "capabilities", [ test_case "optional exchange-intf" `Quick test_capabilities ]
     ; ( "flat"
       , [ test_case "missing assetPositions" `Quick test_flat_without_asset_positions ] )

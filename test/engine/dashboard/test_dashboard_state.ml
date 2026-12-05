@@ -18,6 +18,8 @@ let make_decision () =
   ; regime = "floor extension"
   ; branch = "unreachable"
   ; cancel_resting_buys = false
+  ; capital_gen = 0
+  ; reserved_quote = 0.0
   ; updated_at = 1700000000.0
   }
 ;;

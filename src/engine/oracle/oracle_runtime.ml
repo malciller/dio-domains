@@ -120,6 +120,11 @@ type decision =
       quote; the domain must cancel its resting buys so the capital returns to the pool.
       The resulting cancel event wakes the runtime and every cancelled strategy
       re-evaluates immediately, resuming iff quote covers its buy. *)
+  ; capital_gen : int
+  (** Reservation generation at sizing time; the consumer's fast freshness test. *)
+  ; reserved_quote : float
+  (** Overlay reservation total subtracted from the pool. A live total above this means
+      the pool shrank; a drop is safe. *)
   ; updated_at : float (** Unix time of the pass that produced this. *)
   }
 
@@ -133,6 +138,12 @@ let key_of (d : decision) = d.exchange, d.symbol
 let publish_generation : int Atomic.t = Atomic.make 0
 let get_publish_generation () = Atomic.get publish_generation
 let decisions () = Atomic.get decisions_ref
+
+(** True while the live reservation total has not grown past [d.reserved_quote]. A drop is
+    safe. *)
+let capital_fresh ~(reserved_now : float) (d : decision) : bool =
+  reserved_now <= d.reserved_quote +. Float.max 1e-6 (1e-9 *. Float.abs d.reserved_quote)
+;;
 
 let decision_for ~(exchange : string) ~(symbol : string) : decision option =
   Hashtbl.find_opt (Atomic.get decisions_map) (exchange, symbol)
@@ -975,8 +986,14 @@ let account_snapshot_of (a : account) : account_snapshot option =
 
 (** Available quote within a hoisted snapshot: live/cached balance plus the in-process
     pending deltas the venue has not yet incorporated, minus the quote a resting buy ties
-    before the balance frame nets it. Zero network, zero clock. *)
-let available_quote_in ?(resting_buy_quote = 0.0) (a : account) (acs : account_snapshot)
+    before the balance frame nets it. [reserved] is the overlay reservation total read
+    from the same [Capital_reservation] snapshot the caller stamps on its decisions. Zero
+    network, zero clock. *)
+let available_quote_in
+  ?(resting_buy_quote = 0.0)
+  ~(reserved : float)
+  (a : account)
+  (acs : account_snapshot)
   : float
   =
   let id = account_id a in
@@ -990,10 +1007,10 @@ let available_quote_in ?(resting_buy_quote = 0.0) (a : account) (acs : account_s
   if pending <> [] then prune_pending id ~quote_updated_at;
   let snapshot_quote = Oracle_balances.available_quote acs.acs_snap ~quote:a.a_quote in
   let raw = Float.max 0.0 (snapshot_quote +. dq) in
-  (* Senior overlay reservations are not available to the grid. Subtracting them here
-     keeps the capital oracle's sizing pool aligned with the execution-side
-     [Capital_reservation.available]. With no overlay the total is 0 and this is a no-op. *)
-  let reserved = Dio_exchange.Capital_reservation.get_total ~exchange:a.a_exchange in
+  (* Senior overlay reservations are not available to the grid. Subtracting the snapshot
+     passed by the caller keeps the capital oracle's sizing pool aligned with the
+     execution-side [Capital_reservation.available]. With no overlay the total is 0 and
+     this is a no-op. *)
   (* A buy placed since the venue's last balance frame is still inside [available] while
      the exec store already reports it resting; without this the pool overstates free
      quote for one frame and a senior cascade cancels a hold it never deducted. Read from
@@ -1292,7 +1309,18 @@ let run_account_pass
         0.0
         task_rows
     in
-    let pool = available_quote_in ~resting_buy_quote:committed_venue_buys account acs in
+    (* One reservation snapshot per account pass, stamped on every decision. The consumer
+       skips a latch transition when the live total has grown since. *)
+    let reserved_quote, capital_gen =
+      Dio_exchange.Capital_reservation.snapshot ~exchange:account.a_exchange
+    in
+    let pool =
+      available_quote_in
+        ~resting_buy_quote:committed_venue_buys
+        ~reserved:reserved_quote
+        account
+        acs
+    in
     let key_of_task (t : Oracle_tasks.task) =
       Printf.sprintf "%s|%s" t.exchange t.symbol
     in
@@ -1616,6 +1644,8 @@ let run_account_pass
                 ; regime = string_of_regime o.runway.regime
                 ; branch = string_of_branch o.resolution.branch
                 ; cancel_resting_buys = false
+                ; capital_gen = 0
+                ; reserved_quote = 0.0
                 ; updated_at = Unix.gettimeofday ()
                 }
               in
@@ -1867,6 +1897,7 @@ let run_account_pass
                 * float
                 * float
                 * Oracle_pipeline.outcome option) ->
+           let d = { d with capital_gen; reserved_quote } in
            if List.mem (Printf.sprintf "%s|%s" d.exchange d.symbol) !flagged
            then
              { d with

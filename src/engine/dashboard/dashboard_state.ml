@@ -646,6 +646,8 @@ let json_of_decision (d : Dio_oracle.Oracle_runtime.decision) =
     ; "regime", `String d.regime
     ; "branch", `String d.branch
     ; "cancel_resting_buys", `Bool d.cancel_resting_buys
+    ; "capital_gen", `Int d.capital_gen
+    ; "reserved_quote", `Float d.reserved_quote
     ; "updated_at", `Float d.updated_at
     ]
 ;;

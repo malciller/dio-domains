@@ -762,7 +762,28 @@ let evaluate_capital_low_recovery
         venue_quote
         overlay_reserved
         total_reserved
-        was_at))
+        was_at)
+    (* Set from the live condition; an attempt-only latch stays stale when the oracle
+       gates the buy before the grid attempts it. *)
+    else if price_known
+            && (not state.exposure_high)
+            && available_quote < quote_needed_fast
+    then (
+      state.capital_low <- true;
+      state.capital_low_logged <- true;
+      state.capital_low_at_balance <- quote_bal;
+      state.capital_low_last_log_at <- now;
+      let venue_quote, overlay_reserved = capital_low_venue_figures ~asset in
+      Logging.warn_f
+        ~section
+        "Capital low for %s (available %.2f, need %.2f; venue quote %.2f, overlays \
+         reserved %.2f, grids reserved %.2f) - buy placement paused"
+        asset.symbol
+        available_quote
+        quote_needed_fast
+        venue_quote
+        overlay_reserved
+        total_reserved))
 ;;
 
 (** Expires the placement/amend retry cooldowns (`place_Buy` / `place_Sell` / an order id)
