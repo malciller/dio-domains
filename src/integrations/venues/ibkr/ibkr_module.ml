@@ -242,8 +242,17 @@ module Ibkr_impl = struct
            | Some oo -> oo.Ibkr_executions_feed.oo_qty
            | None -> 0.0)
       in
+      (* A quantity-only amend must keep a resting limit order a limit order: defaulting
+         the type to MKT turned a limit resize into a market fill at whatever the book
+         offered. Reuse the tracked limit price when the caller did not send one. *)
+      let effective_limit_price =
+        match limit_price, existing with
+        | Some p, _ -> Some p
+        | None, Some oo -> oo.Ibkr_executions_feed.oo_limit_price
+        | None, None -> None
+      in
       let order_type =
-        match limit_price with
+        match effective_limit_price with
         | Some _ -> "LMT"
         | None -> "MKT"
       in
@@ -256,7 +265,7 @@ module Ibkr_impl = struct
             ~action
             ~qty:effective_qty
             ~order_type
-            ?limit_price
+            ?limit_price:effective_limit_price
             ()
           >|= fun () ->
           Ok
