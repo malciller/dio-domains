@@ -3727,9 +3727,19 @@ let asset_domain_worker
                       the next book tick or position snapshot. *)
                    match overlay_rt, overlay_ctx, !overlay_shadow with
                    | Some ort, Some octx, Some ns ->
+                     (* Same market context the normal overlay pass publishes. Filling
+                        only the asset/state left every ctx-driven fact (price, cycle,
+                        bid/ask, accumulated override) at an older tick's value for an
+                        event-bound fill. *)
                      octx.cg_asset <- Some overlay_asset;
+                     octx.cg_symbol <- overlay_asset.symbol;
                      octx.cg_state <- overlay_state;
                      octx.cg_now <- now_exec;
+                     octx.cg_cycle <- !cycle_count;
+                     octx.cg_price <- event.avg_price;
+                     octx.cg_bid <- event.avg_price;
+                     octx.cg_ask <- event.avg_price;
+                     octx.cg_overlay_accumulated <- -1.0;
                      octx.cg_carry <- Option.map (fun r -> !r) overlay_carry;
                      let fields =
                        [ "now", Dio_strategies.Strategy_expr.V_float now_exec
