@@ -388,8 +388,36 @@ let start ~start_time =
       in
       (* Chained accepts retain one Lwt node per connection. [accept_done] carries an
          accept failure to the shutdown handler below. *)
+      (* A transient accept failure (fd exhaustion, an aborted connection) must not end
+         the server for the process lifetime. Bound the retry with a short sleep so a
+         persistent EMFILE does not spin the scheduler. *)
+      let is_transient_accept_error = function
+        | Unix.Unix_error
+            ( ( Unix.EAGAIN
+              | Unix.EWOULDBLOCK
+              | Unix.EINTR
+              | Unix.EMFILE
+              | Unix.ENFILE
+              | Unix.ECONNABORTED ),
+              _,
+              _ ) -> true
+        | _ -> false
+      in
       let rec accept_loop () =
-        Lwt.async (fun () -> Lwt.catch accept_one fail_accept);
+        let retry = ref false in
+        Lwt.async (fun () ->
+          Lwt.catch accept_one (fun exn ->
+            if is_transient_accept_error exn
+            then (
+              Logging.warn_f
+                ~section
+                "Dashboard accept failed (%s); retrying"
+                (Printexc.to_string exn);
+              retry := true;
+              Lwt.return_unit)
+            else fail_accept exn)
+          >>= fun () ->
+          if !retry then Lwt_unix.sleep 0.05 >>= accept_loop else Lwt.return_unit);
         Lwt.return_unit
       and accept_one () =
         let __ppx_lwt_0 = Lwt_unix.accept server_socket in
