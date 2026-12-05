@@ -519,6 +519,86 @@ let sync_native_state rt (ns : native_shadow) =
     path that is exercised by tests. *)
 let run_engine_phase ctx rt id = Dio_strategies.Strategy_run.run_engine_phase ctx rt id
 
+(** Venue open-order generation. One read per pass, not per intent: an execution that
+    bumps the generation leaves the other intents' stamps one interval behind, which costs
+    a single extra pass later and never skips a required one. *)
+let open_orders_generation ctx (ns : native_shadow) =
+  match ctx.Dio_strategies.Strategy_cycle_engine.cg_exchange_module with
+  | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
+    (try Ex.get_open_orders_generation ~symbol:ns.ns_oi_symbol with
+     | _ -> -1)
+  | None -> -1
+;;
+
+(** Executor for the order intents of one pass. Each intent is deduped against the last
+    one placed under the same [dedup_key], and re-placed when the venue's open-order
+    generation has moved since. A zero-size intent is a cancel. *)
+let make_order_executor ctx (ns : native_shadow) ~orders ~gen_now =
+  let next_order = ref 0 in
+  fun () ->
+    if !next_order < orders
+    then (
+      let o = ns.ns_sink.Dio_strategies.Strategy_program.orders.(!next_order) in
+      incr next_order;
+      (* One memo slot per dedup key: a pass emits entry plus take-profit, and a single
+         slot would see each as a change of the other. *)
+      let memo =
+        match
+          Array.find_opt
+            (fun (m : order_intent_memo) ->
+              m.om_valid && String.equal m.om_key o.dedup_key)
+            ns.ns_memos
+        with
+        | Some m -> m
+        | None ->
+          (match
+             Array.find_opt (fun (m : order_intent_memo) -> not m.om_valid) ns.ns_memos
+           with
+           | Some m ->
+             m.om_valid <- true;
+             m.om_key <- o.dedup_key;
+             m
+           | None ->
+             let m = ns.ns_memos.(0) in
+             m.om_valid <- true;
+             m.om_key <- o.dedup_key;
+             m)
+      in
+      (* A zero-size intent is a cancel: its price is only a placeholder the strategy
+         re-reads from the book each tick, so comparing it would defeat the skip. *)
+      let compares_price = o.Dio_strategies.Strategy_program.qty > 0.0 in
+      let unchanged =
+        memo.om_valid
+        && Float.equal memo.om_qty o.qty
+        && ((not compares_price) || Float.equal memo.om_price o.price)
+        && Bool.equal memo.om_reduce_only o.reduce_only
+        && String.equal memo.om_market o.market
+        && String.equal memo.om_side o.side
+        && String.equal memo.om_tif o.tif
+      in
+      if (not unchanged) || gen_now <> memo.om_gen
+      then (
+        Dio_strategies.Strategy_cycle_engine.order_replace
+          ctx
+          ~symbol:None
+          ~market:o.Dio_strategies.Strategy_program.market
+          ~side:o.side
+          ~qty:o.qty
+          ~price:(if o.price > 0.0 then Some o.price else None)
+          ~tif:o.tif
+          ~reduce_only:o.reduce_only
+          ~post_only:false
+          ~dedup_key:o.dedup_key;
+        memo.om_market <- o.market;
+        memo.om_side <- o.side;
+        memo.om_qty <- o.qty;
+        memo.om_price <- o.price;
+        memo.om_tif <- o.tif;
+        memo.om_reduce_only <- o.reduce_only;
+        memo.om_gen <- gen_now;
+        memo.om_valid <- true))
+;;
+
 (** Execute a compiled pass for a grid instance.
 
     Unlike an overlay pass, a grid's engine phases run inside the same command stream:
@@ -527,6 +607,9 @@ let run_engine_phase ctx rt id = Dio_strategies.Strategy_run.run_engine_phase ct
 let execute_grid_native ctx rt (ns : native_shadow) ~price:_ ~now:_ ~event:_ =
   let module P = Dio_strategies.Strategy_program in
   let sink = ns.ns_sink in
+  let orders = sink.P.order_count in
+  let gen_now = if orders > 0 then open_orders_generation ctx ns else -1 in
+  let exec_order = make_order_executor ctx ns ~orders ~gen_now in
   let dirty = ref true in
   for c = 0 to sink.P.cmd_count - 1 do
     match sink.cmds.(c) with
@@ -543,9 +626,9 @@ let execute_grid_native ctx rt (ns : native_shadow) ~price:_ ~now:_ ~event:_ =
       (* The phase writes state through the runtime; read it back before the next phase. *)
       Dio_strategies.Strategy_program.fill_state_resolved ns.ns_resolved rt ns.ns_env
     | P.Cm_order ->
-      ()
-      (* A grid places through its engine phases; an order intent here would be ignored
-         rather than half-executed. *)
+      (* A grid file may carry order intents alongside its engine phases (take-profit and
+         re-hedge legs): run them in source order like the overlay executor does. *)
+      exec_order ()
     | P.Cm_reserve amount ->
       Dio_strategies.Strategy_cycle_engine.quote_reserve ctx ~amount
     | P.Cm_release -> Dio_strategies.Strategy_cycle_engine.quote_reserve ctx ~amount:0.0
@@ -614,81 +697,8 @@ let execute_native ?(marks = [||]) ctx rt (ns : native_shadow) =
   mark 0;
   let sink = ns.ns_sink in
   let orders = sink.Dio_strategies.Strategy_program.order_count in
-  let generation () =
-    match ctx.Dio_strategies.Strategy_cycle_engine.cg_exchange_module with
-    | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
-      (try Ex.get_open_orders_generation ~symbol:ns.ns_oi_symbol with
-       | _ -> -1)
-    | None -> -1
-  in
-  (* One venue read per pass, not per intent. An execution that bumps the generation
-     leaves the other intents' stamps one interval behind, which costs a single extra pass
-     later and never skips a required one. *)
-  let gen_now = if orders > 0 then generation () else -1 in
-  let next_order = ref 0 in
-  let exec_order () =
-    if !next_order < orders
-    then (
-      let o = sink.orders.(!next_order) in
-      incr next_order;
-      (* One memo slot per dedup key: a pass emits entry plus take-profit, and a single
-         slot would see each as a change of the other. *)
-      let memo =
-        match
-          Array.find_opt
-            (fun (m : order_intent_memo) ->
-              m.om_valid && String.equal m.om_key o.dedup_key)
-            ns.ns_memos
-        with
-        | Some m -> m
-        | None ->
-          (match
-             Array.find_opt (fun (m : order_intent_memo) -> not m.om_valid) ns.ns_memos
-           with
-           | Some m ->
-             m.om_valid <- true;
-             m.om_key <- o.dedup_key;
-             m
-           | None ->
-             let m = ns.ns_memos.(0) in
-             m.om_valid <- true;
-             m.om_key <- o.dedup_key;
-             m)
-      in
-      (* A zero-size intent is a cancel: its price is only a placeholder the strategy
-         re-reads from the book each tick, so comparing it would defeat the skip. *)
-      let compares_price = o.Dio_strategies.Strategy_program.qty > 0.0 in
-      let unchanged =
-        memo.om_valid
-        && Float.equal memo.om_qty o.qty
-        && ((not compares_price) || Float.equal memo.om_price o.price)
-        && Bool.equal memo.om_reduce_only o.reduce_only
-        && String.equal memo.om_market o.market
-        && String.equal memo.om_side o.side
-        && String.equal memo.om_tif o.tif
-      in
-      if (not unchanged) || gen_now <> memo.om_gen
-      then (
-        Dio_strategies.Strategy_cycle_engine.order_replace
-          ctx
-          ~symbol:None
-          ~market:o.Dio_strategies.Strategy_program.market
-          ~side:o.side
-          ~qty:o.qty
-          ~price:(if o.price > 0.0 then Some o.price else None)
-          ~tif:o.tif
-          ~reduce_only:o.reduce_only
-          ~post_only:false
-          ~dedup_key:o.dedup_key;
-        memo.om_market <- o.market;
-        memo.om_side <- o.side;
-        memo.om_qty <- o.qty;
-        memo.om_price <- o.price;
-        memo.om_tif <- o.tif;
-        memo.om_reduce_only <- o.reduce_only;
-        memo.om_gen <- gen_now;
-        memo.om_valid <- true))
-  in
+  let gen_now = if orders > 0 then open_orders_generation ctx ns else -1 in
+  let exec_order = make_order_executor ctx ns ~orders ~gen_now in
   (* Replay the pass in source order: an engine phase and an order intent interleave
      exactly as the file lists them. *)
   for c = 0 to sink.Dio_strategies.Strategy_program.cmd_count - 1 do
