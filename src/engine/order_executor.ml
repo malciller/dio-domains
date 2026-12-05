@@ -204,8 +204,12 @@ let generate_duplicate_key = Dio_strategies.Strategy_common.generate_duplicate_k
 let validate_order_request (request : order_request) : (unit, string) result =
   if request.exchange = ""
   then Error "Exchange name cannot be empty"
-  else if request.quantity <= 0.0
-  then Error "Order quantity must be positive"
+  else if (not (Float.is_finite request.quantity)) || request.quantity <= 0.0
+  then Error "Order quantity must be a positive finite number"
+  else if match request.limit_price with
+          | Some price -> not (Float.is_finite price)
+          | None -> false
+  then Error "Order limit price must be finite"
   else if request.symbol = ""
   then Error "Symbol cannot be empty"
   else if request.side <> "buy" && request.side <> "sell"
@@ -436,6 +440,15 @@ let place_order ~token ?retry_config ?(check_duplicate = true) (request : order_
             Latency_profiler.record_ns
               profiler
               (Int64.to_int (Int64.sub stop_time start_time));
+            (match result with
+             | Error err when not (Error_handling.is_retriable_error err) ->
+               (* A definitive rejection never reached the book, so there is nothing for
+                  the sweep to reconcile: release the duplicate latch now. A retriable
+                  error (timeout, transport) may still have landed, so its latch stays
+                  until the sweep confirms. *)
+               let _ = InFlightOrders.remove_in_flight_order request.duplicate_key in
+               ()
+             | _ -> ());
             Lwt.return result))
 ;;
 
