@@ -1447,10 +1447,11 @@ let send_ping ~leg ~req_id:_ ~timeout_ms:_ =
   match leg with
   | Public -> ping_side public_state >|= fun result -> result = Ping_ok
   | Private ->
-    if not (Atomic.get private_stream_confirmed)
-    then Lwt.return true
-    else ping_side private_state >|= fun result -> result = Ping_ok
+    (* Probe even before the first authenticated frame. Treating an unconfirmed socket as
+       healthy without a probe let a half-open private connection pass the health monitor
+       for the process lifetime. A pong proves the transport; whether account data is
+       flowing is the data timeout's job. *)
+    ping_side private_state >|= fun result -> result = Ping_ok
 [@@ocaml.doc
-  " One leg's pong verdict for the supervisor. The private probe stays silent until the\n\
-  \    first authenticated frame proves the socket, matching [private_stream_confirmed]. "]
+  " One leg's pong verdict for the supervisor; both legs are always probed. "]
 ;;
