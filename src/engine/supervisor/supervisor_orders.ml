@@ -21,7 +21,7 @@ type strategy_callbacks =
   ; on_amend_skipped : strategy_order -> string -> unit
   ; on_amend_fail : strategy_order -> string -> string -> unit
   ; on_cancel_ok : strategy_order -> string -> unit
-  ; on_cancel_fail : strategy_order -> string -> unit
+  ; on_cancel_fail : strategy_order -> string -> string -> unit
   }
 [@@ocaml.doc
   " Per-strategy callbacks invoked during order lifecycle events. Each strategy supplies\n\
@@ -265,10 +265,13 @@ let grid_callbacks : strategy_callbacks =
           order.symbol
           (Cancel_cleanup { order_id = target_order_id }))
   ; on_cancel_fail =
-      (fun order target_order_id ->
+      (fun order target_order_id reason ->
+        (* The order may still be live: a cleanup here would drop its tracking. Report the
+           failure distinctly so the domain keeps the order and only releases the cancel
+           latch for the retry. *)
         Dio_strategies.Strategy_api.Strategy.enqueue_event
           order.symbol
-          (Cancel_cleanup { order_id = target_order_id }))
+          (Cancel_failed { order_id = target_order_id; reason }))
   }
 ;;
 
@@ -393,7 +396,9 @@ let hedger_callbacks : strategy_callbacks =
           (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
              ("overlay:cancel|" ^ target_order_id)))
   ; on_cancel_fail =
-      (fun _order target_order_id ->
+      (fun _order target_order_id _reason ->
+        (* Only the overlay cancel latch is released: a failed cancel leaves the order
+           live, so its carry tracking must survive for the retry. *)
         ignore
           (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
              ("overlay:cancel|" ^ target_order_id)))
@@ -883,7 +888,7 @@ let dispatch_cancel
         (side_str order)
         order.symbol
         target_order_id;
-      cb.on_cancel_fail order target_order_id;
+      cb.on_cancel_fail order target_order_id "cancel dispatch deadline exceeded";
       Lwt.return_unit)
     else (
       let resolved = Atomic.make false in
@@ -932,7 +937,7 @@ let dispatch_cancel
                 "\226\156\151 Order cancellation failed: %s - %s"
                 target_order_id
                 err;
-              cb.on_cancel_fail order target_order_id;
+              cb.on_cancel_fail order target_order_id err;
               Lwt.return_unit)
             ()
       in
@@ -953,7 +958,7 @@ let dispatch_cancel
                      (side_str order)
                      order.symbol
                      target_order_id;
-                   cb.on_cancel_fail order target_order_id;
+                   cb.on_cancel_fail order target_order_id "cancel dispatch deadline exceeded";
                    Lwt.return_unit)
                  ())
             ])
@@ -967,7 +972,7 @@ let dispatch_cancel
           once_only
             resolved
             (fun () ->
-              cb.on_cancel_fail order target_order_id;
+              cb.on_cancel_fail order target_order_id err;
               Lwt.return_unit)
             ())))
 [@@ocaml.doc
@@ -1026,7 +1031,7 @@ let process_single_order
          | None -> ())
       | Cancel ->
         (match order.order_id with
-         | Some target_order_id -> cb.on_cancel_fail order target_order_id
+         | Some target_order_id -> cb.on_cancel_fail order target_order_id err
          | None -> ())
     in
     let connected = is_connected order in

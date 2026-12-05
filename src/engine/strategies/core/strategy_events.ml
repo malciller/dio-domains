@@ -51,6 +51,10 @@ type lifecycle_event =
       ; reason : string
       }
   | Cancel_cleanup of { order_id : string }
+  | Cancel_failed of
+      { order_id : string
+      ; reason : string
+      }
 
 (* Per-symbol lifecycle-event queues. Read at the top of every strategy cycle from every
    trading Domain and inserted from the Lwt domain, so this was a Hashtbl written under a
@@ -1585,6 +1589,19 @@ let cleanup_pending_cancellation asset_symbol _order_id =
   state.inflight_amend_buy <- false
 ;;
 
+(** Handles a cancel the venue did not accept. The order may still be live, so tracking
+    and any amend latch stay in place; only the cancel latch is released so the reclaim
+    retry can re-issue the cancel. *)
+let handle_cancel_failed asset_symbol order_id reason =
+  let state = get_strategy_state asset_symbol in
+  state.inflight_cancel_buy <- false;
+  Logging.warn_f
+    ~section
+    "Cancel failed for %s: %s. Order stays tracked; the cancel is retried."
+    order_id
+    reason
+;;
+
 (* Drain lifecycle events queued by the supervisor REST path and dispatch them to the
    handlers. Runs on the domain thread at the top of every cycle, so every handler
    invocation (REST- or WS-sourced) is single-writer on the domain thread. *)
@@ -1666,6 +1683,8 @@ let event_to_obs = function
     }
   | Cancel_cleanup { order_id } ->
     { blank_event with ev_kind = "cancel_cleanup"; ev_order_id = order_id }
+  | Cancel_failed { order_id; reason } ->
+    { blank_event with ev_kind = "cancel_failed"; ev_order_id = order_id; ev_reason = reason }
 ;;
 
 (** Record an execution-path event (called from the domain loop before dispatching it to a
@@ -1755,6 +1774,7 @@ let apply_event symbol (e : Strategy_trace.event_obs) =
       (side_of_str e.ev_side)
       e.ev_reason
   | "cancel_cleanup" -> cleanup_pending_cancellation symbol e.ev_order_id
+  | "cancel_failed" -> handle_cancel_failed symbol e.ev_order_id e.ev_reason
   | _ -> ()
 ;;
 
@@ -1773,6 +1793,8 @@ let dispatch_event symbol (ev : lifecycle_event) =
   | Amendment_failed { now; order_id; side; reason } ->
     handle_order_amendment_failed ~now symbol order_id side reason
   | Cancel_cleanup { order_id } -> cleanup_pending_cancellation symbol order_id
+  | Cancel_failed { order_id; reason } ->
+    handle_cancel_failed symbol order_id reason
 ;;
 
 let drain_events symbol =
@@ -1856,4 +1878,8 @@ let runtime_event_of_lifecycle (ev : lifecycle_event) : Strategy_runtime.event =
       ]
   | Cancel_cleanup { order_id } ->
     Strategy_runtime.make_event "cancel_cleanup" [ "order_id", V_string order_id ]
+  | Cancel_failed { order_id; reason } ->
+    Strategy_runtime.make_event
+      "cancel_failed"
+      [ "order_id", V_string order_id; "reason", V_string reason ]
 ;;

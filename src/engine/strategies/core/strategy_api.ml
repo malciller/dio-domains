@@ -308,6 +308,10 @@ module Strategy = struct
         ; reason : string
         }
     | Cancel_cleanup of { order_id : string }
+    | Cancel_failed of
+        { order_id : string
+        ; reason : string
+        }
 
   (** Clears the startup_replay flag so subsequent fills are processed normally. *)
   let set_startup_replay_done symbol =
