@@ -1325,8 +1325,9 @@ let has_orderbook_data symbol =
 ;;
 
 (** Resets all per-symbol stores: clears bid/ask maps, replaces ring buffers, and unsets
-    readiness flags. Called on reconnection to ensure no stale data persists. *)
-let clear_all_stores () =
+    readiness flags. Must run on the domain that owns the stores: the parse domain when
+    its worker is live, otherwise the sole caller. *)
+let clear_stores_now () =
   Ds.Cow_table.iter
     (fun symbol store ->
       Logging.debug_f ~section "Clearing orderbook store for %s" symbol;
@@ -1338,6 +1339,32 @@ let clear_all_stores () =
       Atomic.set store.last_sequence None;
       Atomic.set store.last_update_ns (Mtime_clock.now_ns ()))
     stores
+;;
+
+(* Reset coordination. Reconnect and the supervisor run on the Lwt domain, but the parse
+   domain owns the store maps; clearing them from Lwt was a data race with in-flight
+   deltas. A cross-domain caller only records a generation here, and the parse domain
+   applies the clear at the top of the next frame, before that frame is applied. The
+   initial connection has no worker yet, so the caller still clears inline. *)
+let reset_requested = Atomic.make 0
+let reset_applied = Atomic.make 0
+
+let clear_all_stores () =
+  ignore (Atomic.fetch_and_add reset_requested 1);
+  if not (Concurrency.Parse_worker.worker_running "kraken")
+  then (
+    clear_stores_now ();
+    Atomic.set reset_applied (Atomic.get reset_requested))
+;;
+
+(** Apply a requested store reset on the owning domain. Called before the first store
+    write of a frame, so the reset always precedes the frame that follows it. *)
+let apply_pending_store_reset () =
+  let requested = Atomic.get reset_requested in
+  if requested <> Atomic.get reset_applied
+  then (
+    clear_stores_now ();
+    Atomic.set reset_applied requested)
 ;;
 
 (** Removes stores inactive for over 30 minutes and trims oversized price maps to
@@ -1590,6 +1617,7 @@ let handle_dispatch json on_heartbeat =
     DOM [handle_dispatch]. *)
 let process_parse_domain_frame message =
   try
+    apply_pending_store_reset ();
     (* Every inbound frame is the event that drives the staleness scan; the scan itself is
        throttled inside [maybe_check_book_staleness], so this is one atomic read and one
        clock read per frame. *)
@@ -1998,7 +2026,9 @@ let connect_and_subscribe symbols ~on_failure ~on_heartbeat ~on_connected =
          Lwt.return_unit))
   >>= fun () ->
   (* Clear after the old socket is gone so no straggler delta can land in a book the new
-     snapshot is about to initialise. The supervisor also calls this; idempotent. *)
+     snapshot is about to initialise. The supervisor also calls this; idempotent. When the
+     parse worker owns the stores the clear is deferred to the parse domain and lands
+     before the first frame of the new connection. *)
   clear_all_stores ();
   let ctx = get_conduit_ctx () in
   Ws_lwt.connect_failover

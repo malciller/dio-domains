@@ -328,3 +328,17 @@ let submit_frame venue payload =
 let frame_decoder_registered venue =
   StringMap.mem (venue_handler_name venue) (Atomic.get handlers)
 ;;
+
+(** Whether [venue]'s parse shard has a live worker domain. Until the first frame is
+    submitted no worker exists, so the caller is the only writer of that venue's state. *)
+let worker_running venue =
+  let name = shard_of_name (venue_handler_name venue) in
+  Mutex.lock shards_mutex;
+  let running =
+    match Hashtbl.find_opt shards name with
+    | Some shard -> Atomic.get shard.started
+    | None -> false
+  in
+  Mutex.unlock shards_mutex;
+  running
+;;
