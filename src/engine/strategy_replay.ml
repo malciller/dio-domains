@@ -654,6 +654,7 @@ let replay_candidate
       ctx.cg_ask <- ask;
       ctx.cg_abal <- abal;
       ctx.cg_qbal <- qbal;
+      ctx.cg_raw_qbal <- qbal;
       ctx.cg_now <- now;
       ctx.cg_cycle <- cycle;
       ctx.cg_quote_stale <- quote_stale;

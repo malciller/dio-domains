@@ -68,6 +68,9 @@ type ctx =
   ; mutable cg_ask : float
   ; mutable cg_abal : float
   ; mutable cg_qbal : float
+  (** Raw tradeable quote before overlay reservations; the placement gate needs it to
+      validate against the current unified reservation total. *)
+  ; mutable cg_raw_qbal : float
   ; mutable cg_now : float
   ; mutable cg_cycle : int
   (** Controller key ("venue|symbol") whose [accumulated_profit] this domain drains. Empty
@@ -202,6 +205,7 @@ let create () =
   ; cg_ask = nan
   ; cg_abal = nan
   ; cg_qbal = nan
+  ; cg_raw_qbal = nan
   ; cg_now = 0.0
   ; cg_cycle = 0
   ; cg_credit_key = ""
@@ -2262,7 +2266,8 @@ let buy_place_send c =
              ~now:c.cg_now
              ~asset
              ~qty:p.bp_qty
-             ~buy_price:p.bp_price))
+             ~buy_price:p.bp_price
+             ~raw_quote:c.cg_raw_qbal))
   | _ -> ()
 ;;
 

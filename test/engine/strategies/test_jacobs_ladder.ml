@@ -7657,6 +7657,49 @@ let test_capital_low_latches_from_live_condition () =
   check bool "exposure pause keeps capital_low clear" false state.capital_low
 ;;
 
+(* The placement gate reserves against the unified total: grids and overlays share one
+   quote pool, and two grids cannot spend the same dollar. *)
+let test_atomic_check_and_reserve_gates_the_unified_total () =
+  let open Dio_strategies.Strategy_api in
+  let ex = "test-reserve-atomic" in
+  let mk sym =
+    let st = get_strategy_state sym in
+    st.exchange_id <- ex;
+    st.reserved_quote <- 0.0;
+    st
+  in
+  let a = mk "TESTRSV/A/USD" in
+  let b = mk "TESTRSV/B/USD" in
+  let c = mk "TESTRSV/C/USD" in
+  let ok, _, _ =
+    atomic_check_and_reserve a ~raw_quote:100.0 ~quote_needed:60.0 ~reserve_amount:60.0
+  in
+  Alcotest.(check bool) "first grid reserves" true ok;
+  Alcotest.(check (float 1e-9)) "state tracks its reservation" 60.0 a.reserved_quote;
+  let ok_same, _, _ =
+    atomic_check_and_reserve a ~raw_quote:100.0 ~quote_needed:60.0 ~reserve_amount:60.0
+  in
+  Alcotest.(check bool) "a grid replaces, not stacks, its own claim" true ok_same;
+  let ok_b, avail_b, _ =
+    atomic_check_and_reserve b ~raw_quote:100.0 ~quote_needed:50.0 ~reserve_amount:50.0
+  in
+  Alcotest.(check bool) "second grid cannot double-spend" false ok_b;
+  Alcotest.(check (float 1e-9)) "available excludes the first grid" 40.0 avail_b;
+  Dio_exchange.Capital_reservation.set ~exchange:ex ~owner:"strategy:X" ~amount:30.0;
+  let ok_c, _, _ =
+    atomic_check_and_reserve c ~raw_quote:100.0 ~quote_needed:20.0 ~reserve_amount:20.0
+  in
+  Alcotest.(check bool) "overlay reservation counts" false ok_c;
+  set_asset_reserved_quote a 0.0;
+  let ok_c2, _, _ =
+    atomic_check_and_reserve c ~raw_quote:100.0 ~quote_needed:10.0 ~reserve_amount:10.0
+  in
+  Alcotest.(check bool) "release frees the quote" true ok_c2;
+  set_asset_reserved_quote b 0.0;
+  set_asset_reserved_quote c 0.0;
+  Dio_exchange.Capital_reservation.release ~exchange:ex ~owner:"strategy:X"
+;;
+
 let test_capital_low_recovery_requires_price_and_quote () =
   (* A missing price must not clear the latch: [need] would be 0 and release the buy
      cooldown without placing an order. *)
@@ -10212,6 +10255,10 @@ let () =
             "capital_low latches from the live condition"
             `Quick
             test_capital_low_latches_from_live_condition
+        ; test_case
+            "atomic reservation gates the unified total"
+            `Quick
+            test_atomic_check_and_reserve_gates_the_unified_total
         ; test_case
             "capital_low recovery needs a known price and covering quote"
             `Quick

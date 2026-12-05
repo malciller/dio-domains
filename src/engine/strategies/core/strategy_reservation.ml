@@ -2,6 +2,7 @@
 
 open Strategy_common
 open Strategy_state
+module Capital_reservation = Dio_exchange.Capital_reservation
 
 (* Moved to Platform_accounting (milestone 2). *)
 let total_reserved_by_exchange = Platform_accounting.total_reserved_by_exchange
@@ -49,9 +50,14 @@ let set_asset_reserved_quote state v =
     atomic_add a diff)
 ;;
 
-(** Atomically reserves [reserve_amount] when available quote >= [quote_needed]. Returns
-    (balance_ok, available_quote, total_reserved). *)
-let atomic_check_and_reserve state quote_bal quote_needed reserve_amount =
+(** Atomically reserves [reserve_amount] when the raw account quote covers [quote_needed]
+    after every overlay reservation and every grid reservation. Returns (balance_ok,
+    available_quote, total_reserved).
+
+    A concurrent overlay reservation is detected by its generation: the grid CAS is undone
+    and retried when the overlay table moved between the snapshot and the commit. Bounded
+    retries fail closed. *)
+let atomic_check_and_reserve state ~raw_quote ~quote_needed ~reserve_amount =
   let a =
     match state.exchange_reserved_atomic with
     | Some a -> a
@@ -61,24 +67,37 @@ let atomic_check_and_reserve state quote_bal quote_needed reserve_amount =
       atm
   in
   let diff = reserve_amount -. state.reserved_quote in
-  let rec attempt () =
-    let total_reserved = Atomic.get a in
-    let available = quote_bal -. total_reserved in
-    if available >= quote_needed
-    then
-      if state.exchange_id <> ""
+  let rec attempt tries =
+    if tries <= 0
+    then false, nan, nan
+    else (
+      let og = Capital_reservation.generation ~exchange:state.exchange_id in
+      let overlay = Capital_reservation.get_total ~exchange:state.exchange_id in
+      let quote_bal = raw_quote -. overlay in
+      let total_reserved = Atomic.get a in
+      (* The grid's own current claim is replaced, not stacked: credit it back before
+         testing the new amount. *)
+      let available = quote_bal -. (total_reserved -. state.reserved_quote) in
+      if (not (Float.is_finite quote_bal)) || not (Float.is_finite quote_needed)
+      then false, nan, nan
+      else if available < quote_needed
+      then false, available, total_reserved
+      else if Atomic.compare_and_set a total_reserved (total_reserved +. diff)
       then
-        if Atomic.compare_and_set a total_reserved (total_reserved +. diff)
+        if Capital_reservation.generation ~exchange:state.exchange_id = og
         then (
           state.reserved_quote <- reserve_amount;
           true, available, total_reserved)
-        else attempt ()
-      else (
-        state.reserved_quote <- reserve_amount;
-        true, available, total_reserved)
-    else false, available, total_reserved
+        else (
+          atomic_add a (-.diff);
+          attempt (tries - 1))
+      else attempt tries)
   in
-  attempt ()
+  if state.exchange_id = ""
+  then (
+    state.reserved_quote <- reserve_amount;
+    true, max 0.0 (raw_quote -. reserve_amount), reserve_amount)
+  else attempt 4
 ;;
 
 (** True iff [quote_balance] >= [quote_needed]. *)

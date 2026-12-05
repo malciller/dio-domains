@@ -5256,6 +5256,7 @@ let asset_domain_worker
            ctx.cg_ask <- !tob_ask;
            ctx.cg_abal <- asset_bal_val;
            ctx.cg_qbal <- available_quote quote_bal_val;
+           ctx.cg_raw_qbal <- quote_bal_val;
            ctx.cg_now <- now;
            ctx.cg_cycle <- !cycle_count;
            ctx.cg_quote_stale <- quote_balance_stale;

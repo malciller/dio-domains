@@ -320,42 +320,58 @@ let buy_place_plan
   }
 ;;
 
-(** Branch action: send the balanced fresh buy. *)
-let buy_place_send ~state ~now ~(asset : trading_config) ~qty ~buy_price =
+(** Branch action: send the balanced fresh buy. Reserves its quote atomically against the
+    overlay and grid ledgers first, so two grids cannot both spend the same quote. *)
+let buy_place_send ~state ~now ~(asset : trading_config) ~qty ~buy_price ~raw_quote =
   if state.exposure_high
   then false
   else (
     state.last_buy_attempted_insufficient <- false;
     (* A fresh placement starts a new buy cycle. *)
     state.buy_clamp <- None;
-    let order =
-      create_order
-        state.duplicate_key_buy
-        asset.symbol
-        Buy
-        qty
-        (Some buy_price)
-        true
-        asset.exchange
+    let reserve = buy_price *. qty in
+    let prev_reserved = state.reserved_quote in
+    let ok, _, _ =
+      atomic_check_and_reserve
+        state
+        ~raw_quote
+        ~quote_needed:reserve
+        ~reserve_amount:reserve
     in
-    if push_order ~now ~state order
-    then (
-      (* Don't overwrite a tracked buy's price: the rejection handlers match on it. *)
-      if state.last_buy_order_id = None then state.last_buy_order_price <- Some buy_price;
-      state.tif_recovery_pending <- false;
-      state.force_buy_reanchor <- false;
-      (* When the decision-flow layer is on, [push_order] already emitted a SEND block for
-         this intent; skip the plain line so placement is not logged twice. *)
-      if not (Flow_log.enabled ())
-      then
-        Logging.info_f
-          ~section
-          "Placed buy order for %s: %.8f @ %.4f"
+    if not ok
+    then false
+    else (
+      let order =
+        create_order
+          state.duplicate_key_buy
           asset.symbol
+          Buy
           qty
-          buy_price;
-      true)
-    else false)
+          (Some buy_price)
+          true
+          asset.exchange
+      in
+      if push_order ~now ~state order
+      then (
+        (* Don't overwrite a tracked buy's price: the rejection handlers match on it. *)
+        if state.last_buy_order_id = None
+        then state.last_buy_order_price <- Some buy_price;
+        state.tif_recovery_pending <- false;
+        state.force_buy_reanchor <- false;
+        (* When the decision-flow layer is on, [push_order] already emitted a SEND block
+           for this intent; skip the plain line so placement is not logged twice. *)
+        if not (Flow_log.enabled ())
+        then
+          Logging.info_f
+            ~section
+            "Placed buy order for %s: %.8f @ %.4f"
+            asset.symbol
+            qty
+            buy_price;
+        true)
+      else (
+        set_asset_reserved_quote state prev_reserved;
+        false)))
 ;;
 
 (** Branch action: the balance snapshot is stale - attempt anyway (the exchange's verdict
@@ -504,7 +520,19 @@ let buy_place_initial
           p.bp_inflight
       else if p.bp_balance_ok
       then
-        attempted := buy_place_send ~state ~now ~asset ~qty:p.bp_qty ~buy_price:p.bp_price
+        attempted
+        := buy_place_send
+             ~state
+             ~now
+             ~asset
+             ~qty:p.bp_qty
+             ~buy_price:p.bp_price
+             (* [quote_balance] is net of the overlay reservations at cycle start; add
+                them back so the atomic gate subtracts the live total once. *)
+             ~raw_quote:
+               (quote_balance
+                +. Dio_exchange.Capital_reservation.get_total
+                     ~exchange:state.exchange_id)
       else if not (Hashtbl.mem state.amend_cooldowns "place_Buy")
       then
         if quote_balance_stale
