@@ -633,23 +633,24 @@ let subscribe_to_feeds ~symbols ~wallet =
   \    coin. "]
 ;;
 
-(* Book frames are full snapshots or touches, so a frame the parse domain cannot accept is
-   dropped rather than parsed inline. The next push repairs the touch, and this keeps the
-   parse domain the only writer of every book store (the ring buffer is single-writer). *)
-let dropped_book_frames = Atomic.make 0
-
-let note_dropped_book () =
-  let n = Atomic.fetch_and_add dropped_book_frames 1 + 1 in
-  if n land 63 = 1
-  then
-    Logging.warn_f
-      ~section
-      "Hyperliquid parse queue full: dropped %d book frame(s); the next push repairs the \
-       touch"
-      n
+(* A book frame must never be decoded on this thread while the parse domain is running:
+   the parse domain is the only writer of the book stores and their single-writer ring.
+   When its queue is full, the read loop waits for a slot instead, which back-pressures
+   the socket. The decoder is only called inline when no decoder is registered, i.e. when
+   no parse domain exists to race. *)
+let rec submit_book_frame content =
+  if Concurrency.Parse_worker.submit_frame "hyperliquid" content
+  then Lwt.return_unit
+  else Lwt_unix.sleep 0.001 >>= fun () -> submit_book_frame content
 ;;
 
-let get_dropped_book_frames () = Atomic.get dropped_book_frames
+let dispatch_book_frame content =
+  if Concurrency.Parse_worker.frame_decoder_registered "hyperliquid"
+  then submit_book_frame content
+  else (
+    Hyperliquid_orderbook_feed.process_raw_market_data content;
+    Lwt.return_unit)
+;;
 
 let dispatch_frame ~on_heartbeat (frame : Websocket.Frame.t) =
   match frame.Websocket.Frame.opcode with
@@ -663,9 +664,7 @@ let dispatch_frame ~on_heartbeat (frame : Websocket.Frame.t) =
     then (
       (* The shadow decodes l2Book depth only; feeding it bbo would count parse failures. *)
       if l2book then Hotpath_feed.submit ~recv_ns:(Monotonic_clock.now_ns ()) content;
-      if not (Concurrency.Parse_worker.submit_frame "hyperliquid" content)
-      then note_dropped_book ();
-      Lwt.return_unit)
+      dispatch_book_frame content)
     else (
       (try
          let json = Yojson.Safe.from_string content in
@@ -879,20 +878,21 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
                 | End_of_file -> Lwt.return_none
                 | exn -> Lwt.fail exn))
       in
+      (* Awaited, not detached: book frames must stay in wire order, and a full parse
+         queue must stall the read loop rather than drop or decode a frame from here. *)
       let process_frame frame =
-        Lwt.async (fun () ->
-          Lwt.catch
-            (fun () -> handle_frame ~generation:my_gen ~on_heartbeat frame)
-            (fun exn ->
-              Logging.error_f
-                ~section
-                "Error handling Hyperliquid frame: %s"
-                (Printexc.to_string exn);
-              Lwt.return_unit))
+        Lwt.catch
+          (fun () -> handle_frame ~generation:my_gen ~on_heartbeat frame)
+          (fun exn ->
+            Logging.error_f
+              ~section
+              "Error handling Hyperliquid frame: %s"
+              (Printexc.to_string exn);
+            Lwt.return_unit)
       in
       let done_p =
         Lwt.catch
-          (fun () -> Concurrency.Lwt_util.consume_stream process_frame stream)
+          (fun () -> Concurrency.Lwt_util.consume_stream_s process_frame stream)
           (fun _exn -> Lwt.return_unit)
       in
       Lwt.catch
