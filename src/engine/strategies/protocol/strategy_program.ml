@@ -142,24 +142,42 @@ let param_kind = function
   | P_string | P_decimal_str | P_enum _ -> K_string
 ;;
 
+(** Event fields whose runtime value is a string. The emitters in Domain_spawner build
+    every lifecycle event from this set; typing any of them as a float made
+    [fill_env_resolved] coerce a [V_string] to 0.0, so a file reading
+    [\$event.order_id] always saw zero. *)
+let event_string_keys =
+  [ "order_id"; "new_order_id"; "side"; "market"; "reason"; "cl_ord_id"; "kind" ]
+;;
+
 let event_kind = function
   | "seq" -> Strategy_ir.K_int
-  | "side" -> Strategy_ir.K_string
+  | key when List.mem key event_string_keys -> Strategy_ir.K_string
   | _ -> Strategy_ir.K_float
 ;;
 
+(** Platform facts published as strings. Mirrors the [setstr] calls in
+    Strategy_cycle_engine.market_facts_io. *)
+let platform_string_keys = [ "symbol"; "base_coin" ]
+
+let platform_bool_keys =
+  [ "parent_unfunded"
+  ; "perp_valid"
+  ; "funding_valid"
+  ; "buy_capital_low"
+  ; "buy_crossing"
+  ; "buy_cooldown"
+  ; "buy_inflight"
+  ; "buy_balance_ok"
+  ; "quote_balance_stale"
+  ; "price_nan"
+  ; "oracle_halted"
+  ]
+;;
+
 let platform_kind = function
-  | "parent_unfunded"
-  | "perp_valid"
-  | "funding_valid"
-  | "buy_capital_low"
-  | "buy_crossing"
-  | "buy_cooldown"
-  | "buy_inflight"
-  | "buy_balance_ok"
-  | "quote_balance_stale"
-  | "price_nan"
-  | "oracle_halted" -> Strategy_ir.K_bool
+  | key when List.mem key platform_bool_keys -> Strategy_ir.K_bool
+  | key when List.mem key platform_string_keys -> Strategy_ir.K_string
   | _ -> Strategy_ir.K_float
 ;;
 
