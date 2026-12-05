@@ -141,16 +141,21 @@ let connect
   let next_frame () =
     Lwt.catch next_frame (fun exn -> close_channels ic oc >>= fun () -> Lwt.fail exn)
   in
-  let out = Buffer.create 256 in
+  (* One buffer per send: a shared buffer was cleared and refilled by concurrent senders
+     (order calls, pings, subscriptions), so their frames could interleave. The write lock
+     keeps a whole frame atomic on the wire, because [write_from_exactly] yields. *)
+  let write_mutex = Lwt_mutex.create () in
   let send_frame frame =
-    Buffer.clear out;
+    let out = Buffer.create 256 in
     Lwt.wrap2 (Wire.write_frame_to_buf ~mode:(Wire.Client random_string)) out frame
     >>= fun () ->
+    let payload = Buffer.to_bytes out in
+    let len = Bytes.length payload in
     (* [to_bytes] + [write_from_exactly] avoids the string round-trip [Lwt_io.write] adds. *)
     Lwt.catch
       (fun () ->
-        Lwt_io.write_from_exactly oc (Buffer.to_bytes out) 0 (Buffer.length out)
-        >>= fun () -> Lwt_io.flush oc)
+        Lwt_mutex.with_lock write_mutex (fun () ->
+          Lwt_io.write_from_exactly oc payload 0 len >>= fun () -> Lwt_io.flush oc))
       (fun exn -> close_channels ic oc >>= fun () -> Lwt.fail exn)
   in
   { input = ic; output = oc; next_frame; send_frame }
