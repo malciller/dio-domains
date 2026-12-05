@@ -629,9 +629,7 @@ let usd_class_transfer ~amount ~to_perp ~testnet =
               (Yojson.Safe.to_string res)))
     | Error e -> Error e
   in
-  Error_handling.retry_with_backoff
-    ~section
-    ~config:default_retry_config
-    ~f:transfer_once
-    ()
+  (* Single attempt. A usdClassTransfer carries no idempotency key, so retrying after a
+     lost acknowledgement can move the funds twice. *)
+  transfer_once ()
 ;;
