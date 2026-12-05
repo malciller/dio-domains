@@ -123,7 +123,10 @@ let monitor_loop () =
                   let attempts = conn.reconnect_attempts in
                   let last_disconnected = conn.last_disconnected in
                   let last_connecting = conn.last_connecting in
-                  let last_data_received = conn.last_data_received in
+                  let last_data_received =
+                    let bits = Atomic.get conn.last_data_received in
+                    if bits = 0L then None else Some (Int64.float_of_bits bits)
+                  in
                   let last_connected = conn.last_connected in
                   let last_pong_ok = conn.last_pong_ok in
                   let last_ping_warn = conn.last_ping_warn in

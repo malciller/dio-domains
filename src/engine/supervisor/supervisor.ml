@@ -25,6 +25,7 @@ let get_state = Supervisor_connection.get_state
 let get_uptime = Supervisor_connection.get_uptime
 let set_connect_fn = Supervisor_connection.set_connect_fn
 let update_data_heartbeat = Supervisor_connection.update_data_heartbeat
+let last_data_received = Supervisor_connection.last_data_received
 
 let circuit_breaker_allows_connection =
   Supervisor_connection.circuit_breaker_allows_connection

@@ -131,7 +131,10 @@ let test_connection_uptime () =
 let test_data_heartbeat () =
   let conn = Supervisor.register_for_monitoring ~name:"heartbeat_test" in
   Supervisor.update_data_heartbeat conn;
-  Alcotest.(check bool) "heartbeat updated" true (Option.is_some conn.last_data_received)
+  Alcotest.(check bool)
+    "heartbeat updated"
+    true
+    (Option.is_some (Supervisor.last_data_received conn))
 ;;
 
 let test_connection_metrics () =

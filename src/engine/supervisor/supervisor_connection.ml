@@ -69,7 +69,7 @@ let register ~name ~connect_fn =
     ; last_disconnected = Some (Unix.time ())
     ; (* Seed with current time to suppress immediate auto-restart *)
       last_connecting = None
-    ; last_data_received = None
+    ; last_data_received = Atomic.make 0L
     ; last_ping_sent = None
     ; last_pong_ok = None
     ; last_ping_warn = 0.0
@@ -101,7 +101,7 @@ let register_for_monitoring ~name =
       last_connected = Some (Unix.time ())
     ; last_disconnected = None
     ; last_connecting = None
-    ; last_data_received = Some (Unix.time ())
+    ; last_data_received = Atomic.make (Int64.bits_of_float (Unix.time ()))
     ; (* Seed heartbeat timestamp *)
       last_ping_sent = None
     ; last_pong_ok = None
@@ -157,7 +157,7 @@ let set_state conn new_state =
    | Connected ->
      conn.last_connected <- Some (Unix.time ());
      conn.last_connecting <- None;
-     conn.last_data_received <- Some (Unix.time ());
+     Atomic.set conn.last_data_received (Int64.bits_of_float (Unix.time ()));
      conn.last_ping_sent <- None;
      conn.last_pong_ok <- None;
      conn.last_ping_warn <- 0.0;
@@ -258,11 +258,16 @@ let set_connect_fn conn connect_fn =
     connection starts. *)
 let set_data_timeout conn timeout_s = conn.data_timeout_s <- timeout_s
 
-(** Records current time as the last data heartbeat for this connection. *)
+(** Records current time as the last data heartbeat for this connection. Called for every
+    feed frame, so it is a plain atomic store, never the connection mutex. *)
 let update_data_heartbeat conn =
-  Mutex.lock conn.mutex;
-  conn.last_data_received <- Some (Unix.time ());
-  Mutex.unlock conn.mutex
+  Atomic.set conn.last_data_received (Int64.bits_of_float (Unix.time ()))
+;;
+
+(** The stored heartbeat as a Unix timestamp, or [None] before the first frame. *)
+let last_data_received conn =
+  let bits = Atomic.get conn.last_data_received in
+  if bits = 0L then None else Some (Int64.float_of_bits bits)
 ;;
 
 (** Returns whether the circuit breaker permits a connection attempt. Caller must hold

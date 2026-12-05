@@ -22,8 +22,9 @@ type supervised_connection =
   ; mutable last_disconnected : float option
   ; mutable last_connecting : float option
   (** Timestamp of last transition to [Connecting]. *)
-  ; mutable last_data_received : float option
-  (** Data freshness timestamp; drives heartbeat timeout detection. *)
+  ; last_data_received : int64 Atomic.t
+  (** Data freshness timestamp as float bits; 0L means never. An atomic because the feed
+      hot path stamps it on every frame and must not take the connection mutex. *)
   ; mutable last_ping_sent : float option
   (** Timestamp of the last ping; drives ping/pong liveness. *)
   ; mutable last_pong_ok : float option
