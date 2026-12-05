@@ -91,7 +91,7 @@ let atomic_check_and_reserve state ~raw_quote ~quote_needed ~reserve_amount =
         else (
           atomic_add a (-.diff);
           attempt (tries - 1))
-      else attempt tries)
+      else attempt (tries - 1))
   in
   if state.exchange_id = ""
   then (
