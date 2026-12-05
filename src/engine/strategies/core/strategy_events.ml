@@ -81,9 +81,27 @@ let get_event_queue symbol =
 ;;
 
 (** Enqueues a lifecycle event from any thread (supervisor REST path). Lock-free push plus
-    a per-symbol wakeup so the domain drains promptly. *)
+    a per-symbol wakeup so the domain drains promptly.
+
+    A full queue means the domain has fallen 65536 events behind. The event is still lost,
+    so the drop is counted and logged (throttled to powers of two) rather than passing
+    silently: a lost ack strands an order, and a lost cancel strands tracking for a live
+    order. *)
+let dropped_lifecycle_events = Atomic.make 0
+
 let enqueue_event symbol (ev : lifecycle_event) =
-  ignore (LockFreeQueue.write (get_event_queue symbol) ev);
+  (match LockFreeQueue.write (get_event_queue symbol) ev with
+   | Some () -> ()
+   | None ->
+     let dropped = Atomic.fetch_and_add dropped_lifecycle_events 1 + 1 in
+     if dropped land (dropped - 1) = 0
+     then
+       Logging.error_f
+         ~section
+         "Lifecycle queue for %s is full: dropped event (%d dropped in total); order \
+          state can now miss an ack or a cancel"
+         symbol
+         dropped);
   Concurrency.Exchange_wakeup.signal ~symbol
 ;;
 
