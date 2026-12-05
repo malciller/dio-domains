@@ -82,6 +82,10 @@ let publish_fill (event : fill_event) =
     Mutex.unlock write_mutex)
 ;;
 
+(** A caller that is about to compare [get_position] against its cursor snapshots this
+    first, then passes it to [wait_for_fill ~since]. *)
+let current_generation () = Atomic.get generation
+
 (** Current write position; consumers use it as the starting cursor for [iter_since]. *)
 let get_position () = RingBuffer.get_position buffer
 
@@ -98,8 +102,11 @@ let iter_since last_pos f = RingBuffer.iter_since buffer last_pos f
     The polling tail is spawned via [Lwt.async] rather than chaining the next sleep with
     [Lwt.bind], which would accumulate one Lwt [Forward] node per tick while idle.
     [waiter] is a cancellable [Lwt.task]; a caller cancel is observed at the next tick. *)
-let wait_for_fill ?(poll_interval = 0.05) () =
-  let g = Atomic.get generation in
+let wait_for_fill ?(poll_interval = 0.05) ?since () =
+  (* [since] is the generation the caller observed before it checked the position. Taking
+     a fresh snapshot here raced a fill published between the check and the snapshot: the
+     waiter then slept through a fill that was already in the buffer. *)
+  let g = match since with Some g -> g | None -> Atomic.get generation in
   if Atomic.get generation <> g
   then Lwt.return_unit
   else (

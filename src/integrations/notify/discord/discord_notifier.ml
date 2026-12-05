@@ -455,10 +455,13 @@ let consumer_loop ~webhook_url () =
   let rec loop () =
     Lwt.catch
       (fun () ->
+        let generation_before = Concurrency.Fill_event_bus.current_generation () in
         if !read_pos = Concurrency.Fill_event_bus.get_position ()
         then (
-          (* No new fills, wait for the condition variable to be signaled *)
-          Concurrency.Fill_event_bus.wait_for_fill ()
+          (* No new fills, wait for the condition variable to be signaled. The generation
+             snapshot predates the position check, so a fill published in between wakes the
+             wait immediately instead of being slept through. *)
+          Concurrency.Fill_event_bus.wait_for_fill ~since:generation_before ()
           >>= fun () ->
           Lwt.async loop;
           Lwt.return_unit)
