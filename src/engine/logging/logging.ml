@@ -649,17 +649,24 @@ let recent_json () =
 let delta ~since =
   Mutex.lock log_ring_mutex;
   let latest = !log_seq_counter in
-  let fresh =
-    List.filter (fun r -> r.lr_seq > since) (List.of_seq (Queue.to_seq log_ring))
-  in
-  Mutex.unlock log_ring_mutex;
-  ( latest
-  , List.length fresh
-  , `Assoc
-      [ "type", `String "log"
-      ; "seq", `Int latest
-      ; "entries", `List (List.map log_record_to_json fresh)
-      ] )
+  (* The dashboard polls this every 50ms. With nothing new, return an empty delta without
+     copying the whole ring and rebuilding JSON for records the caller already has. *)
+  if since >= latest
+  then (
+    Mutex.unlock log_ring_mutex;
+    latest, 0, `Assoc [ "type", `String "log"; "seq", `Int latest; "entries", `List [] ])
+  else (
+    let fresh =
+      List.filter (fun r -> r.lr_seq > since) (List.of_seq (Queue.to_seq log_ring))
+    in
+    Mutex.unlock log_ring_mutex;
+    ( latest
+    , List.length fresh
+    , `Assoc
+        [ "type", `String "log"
+        ; "seq", `Int latest
+        ; "entries", `List (List.map log_record_to_json fresh)
+        ] ))
 ;;
 
 (* Core logging function. Domain-safe. All levels except CRITICAL are pushed to the async
