@@ -2022,7 +2022,45 @@ let note_config_error exn =
       msg)
 ;;
 
-let read_config () : config =
+(** Hardcoded fallback used when the caller explicitly tolerates a missing config file.
+    It carries no trading entries. *)
+let default_config () : config =
+  { cycle_mod = 10000
+  ; logging = { level = Logging.INFO; sections = []; width = None }
+  ; flow_log =
+      { enabled = flow_log_env_enabled ()
+      ; min_interval_seconds = 0.2
+      ; heartbeat_seconds = 5.0
+      ; pulse_seconds = 5.0
+      ; price_ticks = true
+      }
+  ; gc = None
+  ; oracle = None
+  ; trading = []
+  ; fng_check_threshold = 1.5
+  ; latency_window_seconds = 5.0
+  ; latency_journal =
+      { journal_enabled = journal_env_enabled ()
+      ; journal_interval_s = 30.0
+      ; journal_dir = Filename.concat (data_dir ()) "latency"
+      ; journal_retain_days = 14
+      ; journal_max_total_mb = 128
+      ; journal_min_free_mb = 1024
+      }
+  ; latency_spike_threshold_us = 10.0
+  ; latency_spike_report = Spike_report_internal
+  ; latency_spike_report_seconds = 30.0
+  ; latency_network_spike_threshold_us = 20_000.0
+  ; theme = None
+  ; strategy_trace = false
+  }
+;;
+
+(** [fatal_on_missing] defaults to true: an engine start with an unreadable config and no
+    cached copy would load no assets and look healthy, so it exits 1. Internal readers that
+    only want the optional GC section (a test or a tool with no config file) pass false and
+    get [default_config] instead. *)
+let read_config ?(fatal_on_missing = true) () : config =
   try
     (* DIO_CONFIG overrides the config path; default "config.json". Used to run the
        reference and config-driven candidate side by side. *)
@@ -2335,36 +2373,13 @@ let read_config () : config =
        note_config_error (Sys_error msg);
        config
      | None ->
-       Logging.warn_f ~section "Cannot read config.json: %s, using defaults" msg;
-       { cycle_mod = 10000
-       ; logging = { level = Logging.INFO; sections = []; width = None }
-       ; flow_log =
-           { enabled = flow_log_env_enabled ()
-           ; min_interval_seconds = 0.2
-           ; heartbeat_seconds = 5.0
-           ; pulse_seconds = 5.0
-           ; price_ticks = true
-           }
-       ; gc = None
-       ; oracle = None
-       ; trading = []
-       ; fng_check_threshold = 1.5
-       ; latency_window_seconds = 5.0
-       ; latency_journal =
-           { journal_enabled = journal_env_enabled ()
-           ; journal_interval_s = 30.0
-           ; journal_dir = Filename.concat (data_dir ()) "latency"
-           ; journal_retain_days = 14
-           ; journal_max_total_mb = 128
-           ; journal_min_free_mb = 1024
-           }
-       ; latency_spike_threshold_us = 10.0
-       ; latency_spike_report = Spike_report_internal
-       ; latency_spike_report_seconds = 30.0
-       ; latency_network_spike_threshold_us = 20_000.0
-       ; theme = None
-       ; strategy_trace = false
-       })
+       if fatal_on_missing
+       then (
+         (* Defaults carry no trading entries, so the process would come up with no assets
+            and look healthy; fail instead. *)
+         Logging.critical_f ~section "Cannot read config.json: %s" msg;
+         exit 1)
+       else default_config ())
   | exn ->
     (match !last_good_config with
      | Some config ->
@@ -2391,7 +2406,7 @@ let get_gc_config () =
       if Atomic.get gc_config_resolved
       then !cached_gc_config
       else (
-        let gc = (read_config ()).gc in
+        let gc = (read_config ~fatal_on_missing:false ()).gc in
         cached_gc_config := gc;
         Atomic.set gc_config_resolved true;
         gc)

@@ -399,8 +399,10 @@ let test_parse_latency_journal_config () =
 ;;
 
 let test_read_config_defaults () =
-  (* Precondition: config.json absent. *)
-  let config = Dio_engine.Config.read_config () in
+  (* Precondition: config.json absent. The default entry point exits when it cannot read
+     the file (it would start with no assets); the tolerant reader is opt-in for tools
+     that only need the optional sections. *)
+  let config = Dio_engine.Config.read_config ~fatal_on_missing:false () in
   Alcotest.(check bool) "default logging level" true (config.logging.level = Logging.INFO);
   Alcotest.(check (list string)) "default logging sections" [] config.logging.sections;
   Alcotest.(check bool) "empty trading config" true (config.trading = [])
