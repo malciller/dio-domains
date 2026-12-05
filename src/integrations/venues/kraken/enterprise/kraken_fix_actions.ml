@@ -288,6 +288,7 @@ let amend_order
          let tid = Kraken_fix_order_ids.next () in
          let now = Kraken_fix_codec.utc_timestamp_of_unix (Unix.gettimeofday ()) in
          Kraken_fix_client.submit_amend
+           ?order_userref:existing.Kraken_executions_feed.order_userref
            ~cl_ord_id:tid
            ~timeout_ms:(Kraken_fix_client.request_timeout_ms ())
            ~fill:(fun b ->

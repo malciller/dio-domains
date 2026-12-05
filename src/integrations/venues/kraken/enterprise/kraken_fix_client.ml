@@ -1063,7 +1063,11 @@ let submit_place ?order_userref ~cl_ord_id ~timeout_ms ~fill () =
   submit_generic ~table:state.places ~key:cl_ord_id ~msg_type:'D' ~timeout_ms ~fill
 ;;
 
-let submit_amend ~cl_ord_id ~timeout_ms ~fill () =
+(** Submits an [OrderCancelReplaceRequest] under [cl_ord_id]. The new id is registered
+    exactly like a placement: the venue makes the replacement work under it, and the
+    cancel/amend paths must recognise it as this session's order. *)
+let submit_amend ?order_userref ~cl_ord_id ~timeout_ms ~fill () =
+  Kraken_fix_order_ids.note ?userref:order_userref ~cl_ord_id ();
   submit_generic ~table:state.amends ~key:cl_ord_id ~msg_type:'G' ~timeout_ms ~fill
 ;;
 
