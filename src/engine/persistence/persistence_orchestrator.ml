@@ -258,6 +258,56 @@ let update_entry t key entry_json =
           (Printexc.to_string exn))
 ;;
 
+(** Read-modify-write of several keys in one file rewrite. The background worker drains a
+    batch of dirty keys; writing the file (serialize, fsync, rename) once per key made a
+    burst of updates cost one full durable rewrite each. *)
+let update_entries t entries =
+  if entries <> []
+  then (
+    Mutex.lock t.file_mutex;
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock t.file_mutex)
+      (fun () ->
+        let attempt () =
+          let tree =
+            match t.file_tree with
+            | Some tree -> tree
+            | None -> read_file_unsafe t
+          in
+          let open Yojson.Basic.Util in
+          let current =
+            try tree |> to_assoc with
+            | _ -> []
+          in
+          let keys = List.map fst entries in
+          let kept = List.filter (fun (k, _) -> not (List.mem k keys)) current in
+          write_file_unsafe t (`Assoc (entries @ kept))
+        in
+        try attempt () with
+        | Sys_error _ | Unix.Unix_error _ ->
+          (try Thread.delay 0.05 with
+           | _ -> ());
+          (try attempt () with
+           | exn ->
+             let n = Atomic.fetch_and_add save_failures 1 in
+             Logging.error_f
+               ~section
+               "Failed to persist %s entries (%d) (cumulative failures=%d): %s"
+               t.filename
+               (List.length entries)
+               n
+               (Printexc.to_string exn))
+        | exn ->
+          let n = Atomic.fetch_and_add save_failures 1 in
+          Logging.error_f
+            ~section
+            "Failed to persist %s entries (%d) (cumulative failures=%d): %s"
+            t.filename
+            (List.length entries)
+            n
+            (Printexc.to_string exn)))
+;;
+
 (** Parse the whole file into the per-key cache (lazy first read). MUST be called under
     both mutexes in the caller-chosen order. Cached entries win: the cache can be ahead of
     disk while a coalesced save is still queued, and a stale disk value must not regress
@@ -325,27 +375,24 @@ let rec background_worker t () =
   Hashtbl.reset t.save_queue;
   Mutex.unlock t.save_queue_mutex;
   (try
+     let batch = ref [] in
      Hashtbl.iter
        (fun k v ->
-         (* Serialize is evaluated before update_entry's internal try, so an exception
-            here would escape the worker and kill the persistence domain (all future saves
+         (* Serialize is evaluated before the write's internal try, so an exception here
+            would escape the worker and kill the persistence domain (all future saves
             lost). Guard per key: skip the bad entry, keep the rest. *)
-         let json =
-           match t.serialize v with
-           | json -> Some json
-           | exception exn ->
-             Logging.error_f
-               ~section
-               "Failed to serialize %s entry %s: %s (skipped)"
-               t.filename
-               k
-               (Printexc.to_string exn);
-             None
-         in
-         match json with
-         | Some j -> update_entry t k j
-         | None -> ())
-       pending
+         match t.serialize v with
+         | json -> batch := (k, json) :: !batch
+         | exception exn ->
+           Logging.error_f
+             ~section
+             "Failed to serialize %s entry %s: %s (skipped)"
+             t.filename
+             k
+             (Printexc.to_string exn))
+       pending;
+     (* One durable rewrite for the whole batch, not one per key. *)
+     update_entries t (List.rev !batch)
    with
    | exn ->
      (* Any other escaping exception must not kill the persistence domain, or every future
@@ -392,10 +439,11 @@ let create ~filename ~parse ~serialize =
     let pending = Hashtbl.copy t.save_queue in
     Hashtbl.reset t.save_queue;
     Mutex.unlock t.save_queue_mutex;
+    let batch = ref [] in
     Hashtbl.iter
       (fun k v ->
         match t.serialize v with
-        | json -> update_entry t k json
+        | json -> batch := (k, json) :: !batch
         | exception exn ->
           Logging.error_f
             ~section
@@ -403,7 +451,8 @@ let create ~filename ~parse ~serialize =
             t.filename
             k
             (Printexc.to_string exn))
-      pending
+      pending;
+    update_entries t (List.rev !batch)
   in
   drainers := drain :: !drainers;
   ignore
