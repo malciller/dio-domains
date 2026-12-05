@@ -90,16 +90,20 @@ let run_engine_phase ctx rt id =
 
 (** Run one compiled pass against the engine.
 
-    A grid's engine phases run inside the same command stream, and they both read and
-    write the runtime's state and platform facts, so the env is synchronised around phase
-    boundaries: state is pushed to the runtime before a phase runs (the phase sees what
-    the file just assigned), and both state and facts are pulled back after it (a later
-    guard sees what the phase decided). The runtime therefore stays the single source of
-    truth, which is what makes the compiled path equivalent by construction. *)
+    Steps are executed in source order and an engine phase runs as soon as the stream
+    reaches it, so a guard that follows a phase reads what that phase published. Running
+    every guard up front made those facts one pass late: a guard on [engine_continue] or a
+    buy-plan fact decided on the previous cycle's values.
+
+    State is pushed to the runtime before a phase runs (the phase sees what the file just
+    assigned), and state and facts are pulled back after it. The runtime therefore stays
+    the single source of truth, which is what makes the compiled path equivalent by
+    construction. *)
 let run_pass ctx rt program env sink resolved ~price ~now ~event ~event_kind ~event_fields
   =
+  let module P = Strategy_program in
   rt.Strategy_runtime.event <- Some event;
-  Strategy_program.fill_env_resolved
+  P.fill_env_resolved
     ~state:true
     resolved
     rt
@@ -108,24 +112,61 @@ let run_pass ctx rt program env sink resolved ~price ~now ~event ~event_kind ~ev
     ~now
     ~event_kind
     ~event_fields;
-  Strategy_program.run program env sink;
-  let dirty = ref true in
-  for c = 0 to sink.Strategy_program.cmd_count - 1 do
-    match sink.cmds.(c) with
-    | Strategy_program.Cm_state -> dirty := true
-    | Cm_phase id ->
-      if !dirty
+  P.clear_sink sink;
+  (* Commands are consumed as they are produced: [exec] appends in source order, so the
+     cursor always points at the next command to run. *)
+  let cursor = ref 0 in
+  let state_dirty = ref true in
+  let facts_dirty = ref false in
+  let drain () =
+    while !cursor < sink.P.cmd_count do
+      (match sink.P.cmds.(!cursor) with
+       | P.Cm_state -> state_dirty := true
+       | P.Cm_phase id ->
+         if !state_dirty
+         then (
+           sync_state program env rt;
+           state_dirty := false);
+         run_engine_phase ctx rt id;
+         P.fill_state_resolved resolved rt env;
+         (* The next guard must see the facts this phase published. *)
+         facts_dirty := true
+       | P.Cm_order -> () (* A grid places through its engine phases. *)
+       | P.Cm_reserve amount -> Strategy_cycle_engine.quote_reserve ctx ~amount
+       | P.Cm_release -> Strategy_cycle_engine.quote_reserve ctx ~amount:0.0
+       | P.Cm_credit (seq, qty) -> Strategy_cycle_engine.credit_profit ctx ~qty ~seq);
+      incr cursor
+    done
+  in
+  let stopped = ref false in
+  Array.iter
+    (fun (st : P.step) ->
+      if not !stopped
       then (
-        sync_state program env rt;
-        dirty := false);
-      run_engine_phase ctx rt id;
-      (* Guards were evaluated before any phase ran, so only state written by the phase
-         has a reader left: the final [sync_state]. *)
-      Strategy_program.fill_state_resolved resolved rt env
-    | Cm_order -> () (* A grid places through its engine phases. *)
-    | Cm_reserve amount -> Strategy_cycle_engine.quote_reserve ctx ~amount
-    | Cm_release -> Strategy_cycle_engine.quote_reserve ctx ~amount:0.0
-    | Cm_credit (seq, qty) -> Strategy_cycle_engine.credit_profit ctx ~qty ~seq
-  done;
+        if !facts_dirty
+        then (
+          P.fill_env_resolved
+            ~state:false
+            resolved
+            rt
+            env
+            ~price
+            ~now
+            ~event_kind
+            ~event_fields;
+          facts_dirty := false);
+        let pass =
+          match st.guard with
+          | None -> true
+          | Some g -> g env
+        in
+        let acts = if pass then st.then_actions else st.else_actions in
+        Array.iter
+          (fun action ->
+             P.exec env sink action;
+             drain ())
+          acts;
+        if pass && st.stop then stopped := true))
+    program.P.steps;
   sync_state program env rt
 ;;
