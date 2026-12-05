@@ -206,6 +206,12 @@ let carry_pending_max_age_s = 600.0
     release is bounded because a terminal event can be lost (and the venue can silently
     drop an order): re-sending a close the venue rejects is harmless, while a mapping that
     suppresses placement forever is not. *)
+(* Live carry-order count. [has_live_carry_order] otherwise locks and folds all 16 shards
+   on every replace; the common case (no carry order registered) is one atomic read.
+   Only ever over-counted: Fifo_index eviction does not decrement, so a drifted count
+   costs a redundant scan rather than a false negative. *)
+let carry_live_count = Atomic.make 0
+
 let has_live_carry_order
   ?(max_age = carry_live_release_s)
   ~kind
@@ -214,6 +220,9 @@ let has_live_carry_order
   ~reduce_only
   ()
   =
+  if Atomic.get carry_live_count = 0
+  then false
+  else (
   let scope = carry_scope ~exchange ~instrument ~reduce_only in
   let now = Unix.gettimeofday () in
   (* Early exit: the fold visits every live carry order on a shard, and the common case is
@@ -241,7 +250,7 @@ let has_live_carry_order
     found := hit;
     incr i
   done;
-  !found
+  !found)
 ;;
 
 (** Drop admission records whose row was retired out of band, and pending placements whose
@@ -270,6 +279,8 @@ let trim_carry_orders ?(max_pending_age = carry_pending_max_age_s) () =
 
 (** Insert [meta] at [order_id] in [shard]. The shard's lock must be held. *)
 let set_carry_order_locked ~shard order_id meta =
+  if not (Concurrency.Fifo_index.mem carry_order_shards.(shard) order_id)
+  then ignore (Atomic.fetch_and_add carry_live_count 1);
   Concurrency.Fifo_index.set carry_order_shards.(shard) ~key:order_id ~value:meta
 ;;
 
@@ -328,6 +339,8 @@ let lookup_carry_order ~order_id =
 let retire_carry_order ~order_id =
   let shard = carry_shard_of order_id in
   Mutex.lock carry_order_mutexes.(shard);
+  if Concurrency.Fifo_index.mem carry_order_shards.(shard) order_id
+  then ignore (Atomic.fetch_and_add carry_live_count (-1));
   Concurrency.Fifo_index.remove carry_order_shards.(shard) order_id;
   Mutex.unlock carry_order_mutexes.(shard)
 ;;
@@ -339,6 +352,7 @@ let retire_carry_order_key ~order_id =
   let shard = carry_shard_of order_id in
   Mutex.lock carry_order_mutexes.(shard);
   let meta = Concurrency.Fifo_index.find_opt carry_order_shards.(shard) order_id in
+  if Option.is_some meta then ignore (Atomic.fetch_and_add carry_live_count (-1));
   Concurrency.Fifo_index.remove carry_order_shards.(shard) order_id;
   Mutex.unlock carry_order_mutexes.(shard);
   match meta with
