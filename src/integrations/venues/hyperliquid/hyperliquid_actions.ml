@@ -527,6 +527,39 @@ let amend_order
     ()
 ;;
 
+(** Parses a cancel acknowledgement. Hyperliquid reports per-order outcomes in
+    [response.data.statuses]: each entry carries ["success"] or ["error"]. Treating the
+    transport-level Ok as a completed cancel hid a rejected cancel and let the caller drop
+    its tracking for a live order. *)
+let parse_cancel_response (res : Yojson.Safe.t) : (unit, string) result =
+  let open Yojson.Safe.Util in
+  try
+    match member "status" res |> to_string_option with
+    | Some "err" ->
+      let err_msg =
+        match member "response" res with
+        | `String s -> s
+        | other -> Yojson.Safe.to_string other
+      in
+      Error (Printf.sprintf "HL Cancel Rejected: %s" err_msg)
+    | _ ->
+      (match member "response" res |> member "data" |> member "statuses" with
+       | `List entries ->
+         let errors =
+           List.filter_map
+             (fun entry -> member "error" entry |> to_string_option)
+             entries
+         in
+         if errors = []
+         then Ok ()
+         else Error (Printf.sprintf "HL Cancel Rejected: %s" (String.concat "; " errors))
+       | _ -> Ok ())
+  with
+  | exn ->
+    Error
+      (Printf.sprintf "Failed to parse HL cancel response: %s" (Printexc.to_string exn))
+;;
+
 (** One cancel request for exactly [order_ids]: a batch cancel action submitted over the
     WebSocket, with retry. *)
 let cancel_request ~symbol ~order_ids ~testnet =
@@ -545,7 +578,7 @@ let cancel_request ~symbol ~order_ids ~testnet =
     let is_mainnet = not testnet in
     post_exchange_ws ~testnet ~write_action ~action_msgpack ~is_mainnet
     >>= function
-    | Ok _ -> Lwt.return (Ok ())
+    | Ok res -> Lwt.return (parse_cancel_response res)
     | Error e -> Lwt.return (Error e)
   in
   Error_handling.retry_with_backoff
