@@ -56,6 +56,10 @@ let frame_of (a : Gc.Memprof.allocation) =
    alloc callback re-enters here. A blocking lock then raises
    [Sys_error "Mutex.lock: Resource deadlock avoided"]. Dropping the sample on contention
    is correct for a profiler. *)
+(** [true] when the sample was counted, [false] when [mutex] was contended and the
+    sample was dropped. An allocation callback must return [None] on a dropped bump: it
+    still decides whether memprof tracks the block, and a tracked block whose +1 was
+    dropped decrements on dealloc, driving the live count negative. *)
 let bump site d =
   if Mutex.try_lock mutex
   then (
@@ -65,7 +69,9 @@ let bump site d =
       ((try Hashtbl.find live site with
         | Not_found -> 0)
        + d);
-    Mutex.unlock mutex)
+    Mutex.unlock mutex;
+    true)
+  else false
 ;;
 
 let enabled () =
@@ -91,16 +97,14 @@ let start () =
       { alloc_minor =
           (fun a ->
             let k = frame_of a in
-            bump k 1;
-            Some k)
+            if bump k 1 then Some k else None)
       ; alloc_major =
           (fun a ->
             let k = frame_of a in
-            bump k 1;
-            Some k)
+            if bump k 1 then Some k else None)
       ; promote = (fun k -> Some k)
-      ; dealloc_minor = (fun k -> bump k (-1))
-      ; dealloc_major = (fun k -> bump k (-1))
+      ; dealloc_minor = (fun k -> ignore (bump k (-1)))
+      ; dealloc_major = (fun k -> ignore (bump k (-1)))
       }
     in
     ignore (Gc.Memprof.start ~sampling_rate:rate ~callstack_size:16 tracker);
