@@ -692,17 +692,20 @@ let parse_and_apply_levels symbol tbl json =
   | _ -> ()
 ;;
 
+(** Price/qty decimal precision for [symbol]. Resolved once per frame: doing it per level
+    ran the instrument lookup twice for every level in the book. *)
+let resolve_precision symbol =
+  match get_precision_from_instruments symbol with
+  | Some (price_prec, qty_prec) -> price_prec, qty_prec
+  | None ->
+    (try Ds.Cow_table.find decimals_tbl symbol with
+     | Not_found -> 8, 8)
+;;
+
 (** Span analogue of [parse_level]: renders price/qty from their value spans instead of
-    JSON values. Same precision lookup and fixed-decimal re-render, so [price_wire]/[size]
-    (the checksum inputs) are bit-identical to the DOM path. *)
-let parse_level_from_span symbol s p_lo p_hi q_lo q_hi =
-  let pd, ld =
-    match get_precision_from_instruments symbol with
-    | Some (price_prec, qty_prec) -> price_prec, qty_prec
-    | None ->
-      (try Ds.Cow_table.find decimals_tbl symbol with
-       | Not_found -> 8, 8)
-  in
+    JSON values. Same precision and fixed-decimal re-render, so [price_wire]/[size] (the
+    checksum inputs) are bit-identical to the DOM path. *)
+let parse_level_from_span ~pd ~ld s p_lo p_hi q_lo q_hi =
   let price_str_raw = decimal_str_of_span ~dec:pd s p_lo p_hi in
   let qty_str = decimal_str_of_span ~dec:ld s q_lo q_hi in
   let price_float =
@@ -765,6 +768,7 @@ let level_price_qty_spans s i j = exclave_
 let apply_levels_from_span symbol s tbl i j =
   if i < j && s.[i] = '['
   then (
+    let pd, ld = resolve_precision symbol in
     let lo, hi = Json_scan.array_interior s i j in
     Json_scan.array_fold s lo hi () (fun () e0 e1 ->
       if e0 < e1 && s.[e0] = '{'
@@ -775,7 +779,7 @@ let apply_levels_from_span symbol s tbl i j =
           Json_scan.find_field s olo ohi "price", Json_scan.find_field s olo ohi "qty"
         with
         | Some (p_lo, p_hi), Some (q_lo, q_hi) ->
-          let lvl = parse_level_from_span symbol s p_lo p_hi q_lo q_hi in
+          let lvl = parse_level_from_span ~pd ~ld s p_lo p_hi q_lo q_hi in
           if is_effectively_zero lvl.size
           then Hashtbl.remove tbl lvl.price
           else Hashtbl.replace tbl lvl.price lvl
@@ -785,7 +789,7 @@ let apply_levels_from_span symbol s tbl i j =
         (* Array format: [price, qty] or [price, qty, timestamp] *)
         match level_price_qty_spans s e0 e1 with
         | Some ((p_lo, p_hi), (q_lo, q_hi)) ->
-          let lvl = parse_level_from_span symbol s p_lo p_hi q_lo q_hi in
+          let lvl = parse_level_from_span ~pd ~ld s p_lo p_hi q_lo q_hi in
           if is_effectively_zero lvl.size
           then Hashtbl.remove tbl lvl.price
           else Hashtbl.replace tbl lvl.price lvl
