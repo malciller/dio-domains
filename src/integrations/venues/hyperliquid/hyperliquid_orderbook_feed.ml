@@ -174,29 +174,60 @@ let get_coin msg =
 let parse_float_fast str start_idx end_idx =
   let len = end_idx - start_idx in
   if len = 0
-  then 0.0
+  then Float.nan
   else (
-    let sign, start_idx =
-      if String.unsafe_get str start_idx = '-'
-      then -1.0, start_idx + 1
-      else 1.0, start_idx
-    in
-    let rec loop idx acc dec frac_div =
-      if idx = end_idx
-      then acc /. frac_div
-      else (
-        let c = String.unsafe_get str idx in
-        if c = '.'
-        then loop (idx + 1) acc true 1.0
-        else if c >= '0' && c <= '9'
+    let i = ref start_idx in
+    let neg = String.unsafe_get str !i = '-' in
+    (if String.unsafe_get str !i = '-' || String.unsafe_get str !i = '+'
+     then incr i);
+    let mantissa = ref 0.0 in
+    let frac_div = ref 1.0 in
+    let seen_dot = ref false in
+    let seen_digit = ref false in
+    let bad = ref false in
+    let in_exp = ref false in
+    while (not !bad) && (not !in_exp) && !i < end_idx do
+      let c = String.unsafe_get str !i in
+      (if c = '.'
+       then if !seen_dot then bad := true else seen_dot := true
+       else if c >= '0' && c <= '9'
+       then (
+         seen_digit := true;
+         let d = float_of_int (Char.code c - 48) in
+         mantissa := (!mantissa *. 10.0) +. d;
+         if !seen_dot then frac_div := !frac_div *. 10.0)
+       else if c = 'e' || c = 'E'
+       then in_exp := true
+       else bad := true);
+      incr i
+    done;
+    let exp = ref 0 in
+    let exp_neg = ref false in
+    let exp_digits = ref false in
+    if !in_exp
+    then (
+      if !i < end_idx && (String.unsafe_get str !i = '-' || String.unsafe_get str !i = '+')
+      then (
+        exp_neg := String.unsafe_get str !i = '-';
+        incr i);
+      while (not !bad) && !i < end_idx do
+        let c = String.unsafe_get str !i in
+        if c >= '0' && c <= '9'
         then (
-          let d = float_of_int (Char.code c - 48) in
-          if dec
-          then loop (idx + 1) ((acc *. 10.0) +. d) true (frac_div *. 10.0)
-          else loop (idx + 1) ((acc *. 10.0) +. d) false frac_div)
-        else loop (idx + 1) acc dec frac_div)
-    in
-    sign *. loop start_idx 0.0 false 1.0)
+          exp_digits := true;
+          exp := (!exp * 10) + Char.code c - 48)
+        else bad := true;
+        incr i
+      done);
+    (* Strict: a token with any other character, a second decimal point, or an empty
+       exponent is rejected as NaN instead of having the stray bytes skipped ("1e-8" once
+       read as 18.0). *)
+    if !bad || not !seen_digit || (!in_exp && not !exp_digits)
+    then Float.nan
+    else (
+      let scale = 10.0 ** float_of_int (if !exp_neg then - !exp else !exp) in
+      let v = !mantissa /. !frac_div *. scale in
+      if neg then -.v else v))
 ;;
 
 let rec parse_levels msg pos end_pos count acc =
@@ -229,12 +260,16 @@ let rec parse_levels msg pos end_pos count acc =
            | Some (sz_start, sz_end) ->
              let px = parse_float_fast msg px_start px_end in
              let sz = parse_float_fast msg sz_start sz_end in
-             parse_levels
-               msg
-               (sz_end + 1)
-               end_pos
-               (count + 1)
-               ({ price = px; size = sz } :: acc)
+             (* A rejected token is NaN; drop that level rather than publish a NaN. *)
+             if Float.is_finite px && Float.is_finite sz
+             then
+               parse_levels
+                 msg
+                 (sz_end + 1)
+                 end_pos
+                 (count + 1)
+                 ({ price = px; size = sz } :: acc)
+             else parse_levels msg (sz_end + 1) end_pos (count + 1) acc
            | None -> List.rev acc)
         | None -> List.rev acc))
 ;;
@@ -407,7 +442,14 @@ let parse_bbo_fast msg =
         | Some (bid_px, bid_sz, bid_end) ->
           (match parse_side (bid_end + 1) limit with
            | None -> 0.0, 0.0, 0.0, 0.0, false
-           | Some (ask_px, ask_sz, _) -> bid_px, bid_sz, ask_px, ask_sz, true)))
+           | Some (ask_px, ask_sz, _) ->
+             (if
+                Float.is_finite bid_px
+                && Float.is_finite bid_sz
+                && Float.is_finite ask_px
+                && Float.is_finite ask_sz
+              then bid_px, bid_sz, ask_px, ask_sz, true
+              else 0.0, 0.0, 0.0, 0.0, false))))
 ;;
 
 (** Server event time of a book frame from its millisecond ["time"] field, as

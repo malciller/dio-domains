@@ -150,27 +150,60 @@ let find_key p s key from limit =
 let parse_float_fast s start_idx end_idx =
   let len = end_idx - start_idx in
   if len = 0
-  then 0.0
+  then Float.nan
   else (
-    let sign, start_idx =
-      if String.unsafe_get s start_idx = '-' then -1.0, start_idx + 1 else 1.0, start_idx
-    in
-    let rec loop i acc dec frac_div =
-      if i = end_idx
-      then acc /. frac_div
-      else (
-        let c = String.unsafe_get s i in
-        if c = '.'
-        then loop (i + 1) acc true 1.0
-        else if c >= '0' && c <= '9'
+    let i = ref start_idx in
+    let neg = String.unsafe_get s !i = '-' in
+    (if String.unsafe_get s !i = '-' || String.unsafe_get s !i = '+'
+     then incr i);
+    let mantissa = ref 0.0 in
+    let frac_div = ref 1.0 in
+    let seen_dot = ref false in
+    let seen_digit = ref false in
+    let bad = ref false in
+    let in_exp = ref false in
+    while (not !bad) && (not !in_exp) && !i < end_idx do
+      let c = String.unsafe_get s !i in
+      (if c = '.'
+       then if !seen_dot then bad := true else seen_dot := true
+       else if c >= '0' && c <= '9'
+       then (
+         seen_digit := true;
+         let d = float_of_int (Char.code c - 48) in
+         mantissa := (!mantissa *. 10.0) +. d;
+         if !seen_dot then frac_div := !frac_div *. 10.0)
+       else if c = 'e' || c = 'E'
+       then in_exp := true
+       else bad := true);
+      incr i
+    done;
+    let exp = ref 0 in
+    let exp_neg = ref false in
+    let exp_digits = ref false in
+    if !in_exp
+    then (
+      if !i < end_idx && (String.unsafe_get s !i = '-' || String.unsafe_get s !i = '+')
+      then (
+        exp_neg := String.unsafe_get s !i = '-';
+        incr i);
+      while (not !bad) && !i < end_idx do
+        let c = String.unsafe_get s !i in
+        if c >= '0' && c <= '9'
         then (
-          let d = float_of_int (Char.code c - 48) in
-          if dec
-          then loop (i + 1) ((acc *. 10.0) +. d) true (frac_div *. 10.0)
-          else loop (i + 1) ((acc *. 10.0) +. d) false frac_div)
-        else loop (i + 1) acc dec frac_div)
-    in
-    sign *. loop start_idx 0.0 false 1.0)
+          exp_digits := true;
+          exp := (!exp * 10) + Char.code c - 48)
+        else bad := true;
+        incr i
+      done);
+    (* Strict: a token with any other character, a second decimal point, or an empty
+       exponent is rejected as NaN instead of having the stray bytes skipped ("1e-8" once
+       read as 18.0). *)
+    if !bad || not !seen_digit || (!in_exp && not !exp_digits)
+    then Float.nan
+    else (
+      let scale = 10.0 ** float_of_int (if !exp_neg then - !exp else !exp) in
+      let v = !mantissa /. !frac_div *. scale in
+      if neg then -.v else v))
 ;;
 
 type tob =
@@ -209,11 +242,23 @@ let parse_tob_into p t s =
           let apx_e = p.ke in
           if find_key p s "\"sz\":\"" (apx_e + 1) asks_end
           then (
-            t.bid_px <- parse_float_fast s bpx_s bpx_e;
-            t.bid_sz <- parse_float_fast s bsz_s bsz_e;
-            t.ask_px <- parse_float_fast s apx_s apx_e;
-            t.ask_sz <- parse_float_fast s p.ks p.ke;
-            t.ok <- true)))))
+            let bid_px = parse_float_fast s bpx_s bpx_e in
+            let bid_sz = parse_float_fast s bsz_s bsz_e in
+            let ask_px = parse_float_fast s apx_s apx_e in
+            let ask_sz = parse_float_fast s p.ks p.ke in
+            (* A rejected token is NaN; publishing that frame would poison the shadow
+               book, so leave [ok] false instead. *)
+            if
+              Float.is_finite bid_px
+              && Float.is_finite bid_sz
+              && Float.is_finite ask_px
+              && Float.is_finite ask_sz
+            then (
+              t.bid_px <- bid_px;
+              t.bid_sz <- bid_sz;
+              t.ask_px <- ask_px;
+              t.ask_sz <- ask_sz;
+              t.ok <- true))))))
 ;;
 
 type book =

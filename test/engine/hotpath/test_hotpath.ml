@@ -20,6 +20,29 @@ let test_tob () =
   check_float "ask sz" 2.5 t.Hotpath_feed.ask_sz
 ;;
 
+let test_scientific_notation () =
+  (* A strict float parse: the old scanner skipped non-digits, so 1e-8 became 18.0. *)
+  let frame =
+    "{\"channel\":\"l2Book\",\"data\":{\"coin\":\"BTC\",\"levels\":[[{\"px\":\"7.2e4\",\"sz\":\"1e-8\"}],[{\"px\":\"72001.5\",\"sz\":\"2.5\"}]]}}"
+  in
+  let p = Hotpath_feed.create_parser () in
+  let t = Hotpath_feed.create_tob () in
+  Hotpath_feed.parse_tob_into p t frame;
+  Alcotest.(check bool) "parsed" true t.Hotpath_feed.ok;
+  check_float "bid px" 72000.0 t.Hotpath_feed.bid_px;
+  check_float "bid sz" 1e-8 t.Hotpath_feed.bid_sz
+;;
+
+let test_rejects_garbage () =
+  let frame =
+    "{\"channel\":\"l2Book\",\"data\":{\"coin\":\"BTC\",\"levels\":[[{\"px\":\"1.2.3\",\"sz\":\"1\"}],[{\"px\":\"72001.5\",\"sz\":\"2.5\"}]]}}"
+  in
+  let p = Hotpath_feed.create_parser () in
+  let t = Hotpath_feed.create_tob () in
+  Hotpath_feed.parse_tob_into p t frame;
+  Alcotest.(check bool) "garbage token rejected" false t.Hotpath_feed.ok
+;;
+
 let test_ring () =
   let r = Hotpath_feed.create_ring 4 in
   Alcotest.(check bool) "push 1" true (Hotpath_feed.push r ~payload:"a" ~recv_ns:11);
@@ -51,6 +74,8 @@ let () =
     [ ( "feed"
       , [ Alcotest.test_case "coin filter" `Quick test_coin_filter
         ; Alcotest.test_case "tob parse" `Quick test_tob
+        ; Alcotest.test_case "scientific notation" `Quick test_scientific_notation
+        ; Alcotest.test_case "garbage token rejected" `Quick test_rejects_garbage
         ; Alcotest.test_case "spsc ring" `Quick test_ring
         ; Alcotest.test_case "zero allocation" `Quick test_zero_alloc
         ] )
