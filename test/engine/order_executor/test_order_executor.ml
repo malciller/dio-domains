@@ -100,6 +100,60 @@ let test_duplicate_detection () =
   check bool "is_in_flight returns false after remove" false is_inflight_after
 ;;
 
+let test_nan_quantity_rejected () =
+  let request : Dio_engine.Order_executor.order_request =
+    { exchange = "kraken"
+    ; order_type = "limit"
+    ; side = "buy"
+    ; quantity = Float.nan
+    ; symbol = "BTC/USD"
+    ; limit_price = Some 50000.0
+    ; time_in_force = Some "GTC"
+    ; post_only = None
+    ; margin = None
+    ; reduce_only = None
+    ; order_userref = None
+    ; cl_ord_id = None
+    ; trigger_price = None
+    ; trigger_price_type = None
+    ; display_qty = None
+    ; fee_preference = None
+    ; duplicate_key = "TEST_NAN|buy|nan|50000."
+    }
+  in
+  check
+    bool
+    "NaN quantity is rejected"
+    true
+    (Result.is_error (Dio_engine.Order_executor.validate_order_request request));
+  let infinite_price = { request with quantity = 0.1; limit_price = Some Float.infinity } in
+  check
+    bool
+    "infinite limit price is rejected"
+    true
+    (Result.is_error (Dio_engine.Order_executor.validate_order_request infinite_price))
+;;
+
+let test_classify_keeps_rejections_terminal () =
+  let classify = Error_handling.classify in
+  check
+    bool
+    "a rejection quoting 500 is a rejection"
+    true
+    (classify "Order rejected: 500 units below minimum"
+     = Error_handling.OrderRejected);
+  check
+    bool
+    "an HTTP 500 is a server error"
+    true
+    (classify "HTTP Error 500" = Error_handling.ServerError);
+  check
+    bool
+    "a bare 500 has no status context"
+    true
+    (classify "quantity 500 too large" = Error_handling.Unknown)
+;;
+
 let () =
   run
     "Order Executor"
@@ -110,5 +164,13 @@ let () =
         ] )
     ; ( "in_flight_orders"
       , [ test_case "duplicate detection tracking" `Quick test_duplicate_detection ] )
+    ; ( "validation_finite"
+      , [ test_case "NaN quantity rejected" `Quick test_nan_quantity_rejected ] )
+    ; ( "error_classification"
+      , [ test_case
+            "rejection quoting 500 stays terminal"
+            `Quick
+            test_classify_keeps_rejections_terminal
+        ] )
     ]
 ;;

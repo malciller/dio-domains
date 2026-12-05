@@ -39,6 +39,63 @@ type error_kind =
   | ParseError (** Failed to parse response *)
   | Unknown (** Unclassified error *)
 
+(** [contains_http_code haystack code] is [true] when [code] appears as a standalone
+    number directly attached to an HTTP/status marker: ["http 500"], ["http/1.1 502"],
+    ["status: 503"], ["code 504"], ["500 internal server error"]. A bare ["500"] in a
+    rejection reason is a quantity, not a status. *)
+let contains_http_code (haystack : string) (code : string) : bool =
+  let code_len = String.length code in
+  let total = String.length haystack in
+  let is_digit c = c >= '0' && c <= '9' in
+  let rec find from =
+    if from + code_len > total
+    then false
+    else if String.sub haystack from code_len <> code
+    then find (from + 1)
+    else (
+      let after = from + code_len in
+      let after_ok =
+        after >= total
+        || (not (is_digit haystack.[after]))
+           && haystack.[after] <> '.'
+      in
+      let before = from - 1 in
+      let before_ok = before < 0 || not (is_digit haystack.[before]) in
+      if not (after_ok && before_ok)
+      then find (from + 1)
+      else (
+        let marker_before =
+          let rec skip i =
+            if i < 0 then -1 else if haystack.[i] = ' ' || haystack.[i] = ':' then skip (i - 1) else i
+          in
+          skip before
+        in
+        let marker_ok =
+          let suffix_at i word =
+            let wl = String.length word in
+            i - wl + 1 >= 0
+            && String.sub haystack (i - wl + 1) wl = word
+          in
+          marker_before >= 0
+          && (suffix_at marker_before "http"
+              || suffix_at marker_before "status"
+              || suffix_at marker_before "code"
+              || suffix_at marker_before "error")
+        in
+        let phrase_after =
+          let rest =
+            String.sub haystack after (total - after)
+          in
+          string_contains rest "internal server error"
+          || string_contains rest "bad gateway"
+          || string_contains rest "service unavailable"
+          || string_contains rest "gateway timeout"
+        in
+        if marker_ok || phrase_after then true else find (from + 1)))
+  in
+  find 0
+;;
+
 (** Classify an error message string into an [error_kind]. *)
 let classify (err : string) : error_kind =
   let e = String.lowercase_ascii err in
@@ -68,15 +125,25 @@ let classify (err : string) : error_kind =
           || string_contains e "too many requests"
           || string_contains e "too many cumulative requests"
   then RateLimit
-  else if string_contains e "500"
-          || string_contains e "502"
-          || string_contains e "503"
-          || string_contains e "504"
+  else if string_contains e "rejected"
+          || string_contains e "declined"
+          || string_contains e "not accepted"
+  then OrderRejected
+  else if
+    (* 5xx detection needs token context. A bare digit run is often a quantity or a price
+       ("rejected: 500 below minimum"), and classifying it as a server error made the
+       executor resubmit a definitive rejection. *)
+    string_contains e "internal server error"
+    || string_contains e "bad gateway"
+    || string_contains e "service unavailable"
+    || string_contains e "gateway timeout"
+    || contains_http_code e "500"
+    || contains_http_code e "502"
+    || contains_http_code e "503"
+    || contains_http_code e "504"
   then ServerError
   else if string_contains e "failed to parse"
   then ParseError
-  else if string_contains e "rejected"
-  then OrderRejected (* Fallback *)
   else Unknown
 ;;
 
