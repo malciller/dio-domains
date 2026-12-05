@@ -303,11 +303,11 @@ let compile_action ?locals layout ~kind_of ~state_kinds (a : Strategy_file.actio
     let dedup_key = json_string (find_arg a.a_args "dedup_key") in
     Order_replace { market; side; qty; price; tif; reduce_only; dedup_key }
   | "quote_reserve" | "quote.reserve" ->
-    Quote_reserve (compile_num layout ~kind_of (find_arg a.a_args "amount"))
+    Quote_reserve (compile_num ?locals layout ~kind_of (find_arg a.a_args "amount"))
   | "quote_release" | "quote.release" -> Quote_release
   | "credit_profit" ->
     let qty = compile_num ?locals layout ~kind_of (find_arg a.a_args "qty") in
-    let seq = compile_num layout ~kind_of (find_arg a.a_args "seq") in
+    let seq = compile_num ?locals layout ~kind_of (find_arg a.a_args "seq") in
     Credit_profit { qty; seq }
   | "market_facts" | "market.facts" | "context" -> Noop
   | name ->
