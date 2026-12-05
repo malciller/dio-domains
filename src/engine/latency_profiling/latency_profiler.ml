@@ -95,8 +95,8 @@ type t =
       (* The window recorders write. Swapped by {!rotate}; after the swap the old window
          is never the target of a new record. *)
   ; active : int Atomic.t
-      (* In-flight recorders. Non-zero only between a shared recorder's increment and
-         decrement; {!rotate} waits for zero before handing the window over. *)
+      (* Aggregate in-flight recorder count, republished by {!rotate} from the per-domain
+         counters. Kept for diagnostics. *)
   ; shared : bool
       (* Recorded from several domains and rotated from another (network metrics). *)
   ; pending : window option Atomic.t
@@ -271,18 +271,47 @@ let[@inline] [@zero_alloc] record_ns t ns =
 (** [record t span] converts [span] to nanoseconds and records it via [record_ns]. *)
 let[@inline] record t span = record_ns t (Int64.to_int (Span.to_uint64_ns span))
 
+(* In-flight recorders, one counter per writer domain. A single shared counter put every
+   recording domain's increment and decrement on the same cache line, so each sample paid
+   two contended seq_cst read-modify-writes across cores. A domain's own counter is
+   uncontended; rotate sums the small array. *)
+let active_slot_count = 64
+let active_slots : int Atomic.t array = Array.init active_slot_count (fun _ -> Atomic.make 0)
+let active_slot_cursor = Atomic.make 0
+
+(* [Domain.DLS] is flagged unsafe_multidomain because a value may be shared between a
+   domain's initial and runtime phase. The value here is an immutable slot index, so
+   sharing it is harmless. *)
+[@@@alert "-unsafe_multidomain"]
+
+let active_slot_key = Domain.DLS.new_key (fun () -> Atomic.fetch_and_add active_slot_cursor 1 mod active_slot_count)
+
+[@@@alert "+unsafe_multidomain"]
+
+let active_total () =
+  let total = ref 0 in
+  Array.iter (fun a -> total := !total + Atomic.get a) active_slots;
+  !total
+;;
+
+[@@@alert "-unsafe_multidomain"]
+
 (** [record_shared_ns t ns] is {!record_ns} for a profiler written by several domains and
-    rotated from another. The in-flight count lets {!rotate} wait out a writer that
+    rotated from another. The in-flight counters let {!rotate} wait out a writer that
     captured the old window without putting a lock on the recording path. *)
 let[@inline] record_shared_ns t ns =
-  ignore (Atomic.fetch_and_add t.active 1);
+  let slot = Domain.DLS.get active_slot_key in
+  let counter = Array.unsafe_get active_slots slot in
+  ignore (Atomic.fetch_and_add counter 1);
   match record_ns t ns with
-  | () -> ignore (Atomic.fetch_and_add t.active (-1))
+  | () -> ignore (Atomic.fetch_and_add counter (-1))
   | exception exn ->
     (* A stuck count would make every later rotation spin. *)
-    ignore (Atomic.fetch_and_add t.active (-1));
+    ignore (Atomic.fetch_and_add counter (-1));
     raise exn
 ;;
+
+[@@@alert "+unsafe_multidomain"]
 
 (** [record_shared t span] is {!record_shared_ns} on a [Mtime.Span]. *)
 let[@inline] record_shared t span =
@@ -721,14 +750,15 @@ let rotate t =
     Atomic.set t.live spare;
     spare.window_start <- Unix.gettimeofday ();
     if t.shared
-    then
-      while
-        (* A recorder that loaded [closed] before the swap may still be writing it. Its
-           increment precedes that load, so a zero count proves the window is quiescent. *)
-        Atomic.get t.active <> 0
-      do
-        Domain.cpu_relax ()
+    then (
+      (* A recorder that loaded [closed] before the swap may still be writing it. Its
+         increment precedes that load, so a zero total proves the window is quiescent. *)
+      let total = ref (active_total ()) in
+      while !total <> 0 do
+        Domain.cpu_relax ();
+        total := active_total ()
       done;
+      Atomic.set t.active 0);
     Atomic.set t.pending (Some closed)
 ;;
 
