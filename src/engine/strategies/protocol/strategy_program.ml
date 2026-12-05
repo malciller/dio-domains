@@ -16,7 +16,7 @@ type action =
       ; price : Strategy_ir.t
       ; tif : string
       ; reduce_only : bool
-      ; dedup_key : string
+      ; dedup_key : Strategy_ir.t
       }
   | Quote_reserve of Strategy_ir.t
   | Quote_release
@@ -208,7 +208,14 @@ let compile_num ?locals layout ~kind_of j =
   | _ -> invalid_arg "strategy_program: expected numeric argument"
 ;;
 
-let compile_string j = Strategy_ir.String (fun _ -> json_string j)
+let compile_string j =
+  match j with
+  | `String s when String.contains s '$' ->
+    (* A reference that the expression parser rejected must not be stored verbatim: the
+       engine would key orders by the literal "\$..." text. *)
+    invalid_arg ("strategy_program: unparseable string argument " ^ s)
+  | _ -> Strategy_ir.String (fun _ -> json_string j)
+;;
 
 let compile_arg ?locals layout ~kind_of j =
   match j with
@@ -334,7 +341,15 @@ let compile_action ?locals layout ~kind_of ~state_kinds (a : Strategy_file.actio
     let reduce_only =
       match opt "reduce_only" with Some j -> json_bool j | None -> false
     in
-    let dedup_key = json_string (find_arg a.a_args "dedup_key") in
+    (* Evaluated per pass: a reference like \$platform.symbol must interpolate, and a
+       literal must not be stored with its reference text. *)
+    let dedup_key =
+      compile_arg
+        ?locals
+        layout
+        ~kind_of:(fun _scope ~key:_ -> Strategy_ir.K_string)
+        (find_arg a.a_args "dedup_key")
+    in
     Order_replace { market; side; qty; price; tif; reduce_only; dedup_key }
   | "quote_reserve" | "quote.reserve" ->
     Quote_reserve (compile_num ?locals layout ~kind_of (find_arg a.a_args "amount"))
@@ -580,7 +595,7 @@ let exec env sink = function
     o.price <- Strategy_ir.as_float price env;
     o.tif <- tif;
     o.reduce_only <- reduce_only;
-    o.dedup_key <- dedup_key;
+    o.dedup_key <- Strategy_ir.as_string dedup_key env;
     sink.order_count <- sink.order_count + 1;
     push_cmd sink Cm_order
   | Quote_reserve e -> push_cmd sink (Cm_reserve (Strategy_ir.as_float e env))
