@@ -1448,7 +1448,7 @@ let handle_order_amendment_failed ~now asset_symbol order_id side reason =
   if is_order_gone
   then (
     let cancel_order =
-      create_cancel_order order_id asset_symbol Ladder state.exchange_id
+      create_cancel_order ~side order_id asset_symbol Ladder state.exchange_id
     in
     ignore (push_order ~now ~state cancel_order);
     if side = Buy then state.inflight_cancel_buy <- true;

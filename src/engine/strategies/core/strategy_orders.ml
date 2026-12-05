@@ -203,14 +203,23 @@ let create_amend_order
   }
 ;;
 
-(** Constructs a Cancel strategy_order targeting [order_id]. *)
-let create_cancel_order ?(market = Spot) order_id asset_symbol strategy exchange =
+(** Constructs a Cancel strategy_order targeting [order_id]. [side] is the side of the
+    order being cancelled: [push_order] uses it to latch the matching in-flight cancel
+    marker, so a sell cancel must not be tagged [Buy]. *)
+let create_cancel_order
+  ?(market = Spot)
+  ?(side = Buy)
+  order_id
+  asset_symbol
+  strategy
+  exchange
+  =
   { operation = Cancel
   ; order_id = Some order_id
   ; symbol = asset_symbol
   ; market
   ; exchange
-  ; side = Buy
+  ; side
   ; order_type = "limit"
   ; qty = 0.0
   ; price = None
