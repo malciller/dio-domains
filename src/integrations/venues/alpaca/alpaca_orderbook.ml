@@ -112,6 +112,9 @@ module SymbolStore = struct
     ; ask_px : float
     ; ask_sz : float
     ; valid : bool
+    ; mark : bool
+    (** true when the price came from a position mark rather than a quote or print, so a
+        consumer can tell a valuation from a touch. *)
     ; ts : float (** venue timestamp of the last quote or print that set this book *)
     ; data_at : float
     (** arrival of the last quote, promoted print, or mark; unlike [quote_at] it advances
@@ -169,6 +172,7 @@ module SymbolStore = struct
           ; ask_px = 0.0
           ; ask_sz = 0.0
           ; valid = false
+          ; mark = false
           ; ts = 0.0
           ; data_at = 0.0
           ; quote_at = 0.0
@@ -182,7 +186,7 @@ module SymbolStore = struct
       timestamp stays old while its quote is current, so using [ts] let prints and marks
       overwrite the quote on alternate polls. Compare-and-swap, because a quote write and
       a promotion must not publish the same [pos] and a fresh quote must win. *)
-  let rec promote t ~price ~now ~stale_after =
+  let rec promote t ~mark ~price ~now ~stale_after =
     let prev = Atomic.get t.tob in
     if price > 0.0 && now -. prev.quote_at > stale_after
     then (
@@ -194,11 +198,12 @@ module SymbolStore = struct
         ; ask_px = price
         ; ask_sz = 0.0
         ; valid = true
+        ; mark
         ; data_at = now
         }
       in
       if not (Atomic.compare_and_set t.tob prev next)
-      then promote t ~price ~now ~stale_after
+      then promote t ~mark ~price ~now ~stale_after
       else true)
     else false
   ;;
@@ -237,15 +242,15 @@ module SymbolStore = struct
         else mid, q.bid_price, q.bid_size, q.ask_price, q.ask_size
       in
       t.session <- observe_session t.session ~price:px ~volume:0.0 ~at:q.timestamp;
-      let prev_pos = (Atomic.get t.tob).pos in
       let now = now_s () in
       let cache =
-        { pos = prev_pos + 1
+        { pos = 0 (* replaced by the publish CAS below *)
         ; bid_px
         ; bid_sz
         ; ask_px
         ; ask_sz
         ; valid = q.bid_price > 0.0 || q.ask_price > 0.0
+        ; mark = false
         ; ts = q.timestamp
         ; data_at = now
         ; quote_at = now
@@ -254,7 +259,15 @@ module SymbolStore = struct
       Mutex.unlock t.mutex;
       cache
     in
-    Atomic.set t.tob tob_cache;
+    (* Publish by CAS: a concurrent promotion may have advanced [pos] between the read
+       above and the store, and a plain Atomic.set rewound it, making readers believe the
+       book went backwards. *)
+    let rec publish () =
+      let prev = Atomic.get t.tob in
+      let next = { tob_cache with pos = prev.pos + 1 } in
+      if not (Atomic.compare_and_set t.tob prev next) then publish ()
+    in
+    publish ();
     (* Wake only the domain trading this symbol; signal_all woke every configured asset
        per tick (O(N) futex wakes). *)
     Concurrency.Exchange_wakeup.signal ~symbol:t.symbol
@@ -277,7 +290,13 @@ module SymbolStore = struct
        [trade_tob_fallback_s], the print becomes the price and the tick: bid=ask=print,
        zero size, so the file's own rung/spread logic still decides what to place. This is
        a degraded price, not a fabricated quote - it is the venue's last traded price. *)
-    ignore (promote t ~price:tr.price ~now:(now_s ()) ~stale_after:trade_tob_fallback_s);
+    ignore
+      (promote
+         t
+         ~mark:false
+         ~price:tr.price
+         ~now:(now_s ())
+         ~stale_after:trade_tob_fallback_s);
     Concurrency.Exchange_wakeup.signal ~symbol:t.symbol
   ;;
 
@@ -287,7 +306,7 @@ module SymbolStore = struct
       while the last quote is older than [trade_tob_fallback_s], stale timestamp retained
       so each poll re-promotes. *)
   let push_mark t ~(price : float) =
-    if promote t ~price ~now:(now_s ()) ~stale_after:trade_tob_fallback_s
+    if promote t ~mark:true ~price ~now:(now_s ()) ~stale_after:trade_tob_fallback_s
     then Concurrency.Exchange_wakeup.signal ~symbol:t.symbol
   ;;
 
