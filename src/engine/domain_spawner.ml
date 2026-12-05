@@ -22,8 +22,30 @@ let book_update_events = [ "book_update", [] ]
 (** Round-robin CPU allocator for the per-asset trading domains: pins each to a P-core
     (see [Thread_affinity]) so a busy cycle cannot be migrated onto an E-core or preempted
     against other runnable threads - the source of the wall >> cpu p999 stalls. Returns
-    [-1] (no pinning) when no CPU list is configured or the topology is unavailable. *)
-let trading_cpu_alloc = Thread_affinity.make_allocator ()
+    [-1] (no pinning) when no CPU list is configured or the topology is unavailable.
+
+    Built on first use, not at module init: the allocator snapshots the CPU-list
+    environment variables, and dotenv has not run when this module is loaded. A mutex
+    memo, not [Lazy.force], because domains may race the first allocation. *)
+let cpu_alloc_mutex = Mutex.create ()
+let cpu_alloc_cell : (unit -> int) option ref = ref None
+
+let get_cpu_allocator () =
+  match !cpu_alloc_cell with
+  | Some f -> f
+  | None ->
+    Mutex.lock cpu_alloc_mutex;
+    let f =
+      match !cpu_alloc_cell with
+      | Some f -> f
+      | None ->
+        let f = Thread_affinity.make_allocator () in
+        cpu_alloc_cell := Some f;
+        f
+    in
+    Mutex.unlock cpu_alloc_mutex;
+    f
+;;
 
 (** Sampling mask for the per-cycle [Gc.quick_stat] capture, which allocates ~24 words and
     costs ~0.3us. Sampling every cycle was pure per-cycle overhead on the hot path; sample
@@ -5856,7 +5878,7 @@ let register_domain asset =
     ; restart_count = Atomic.make 0
     ; is_running = Atomic.make false
     ; mutex = Mutex.create ()
-    ; pinned_cpu = trading_cpu_alloc ()
+    ; pinned_cpu = (get_cpu_allocator ()) ()
     }
   in
   Mutex.lock registry_mutex;
