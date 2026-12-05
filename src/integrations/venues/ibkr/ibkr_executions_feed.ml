@@ -179,13 +179,25 @@ let unregister_order ~order_id = Ds.Id_table.remove order_to_symbol order_id
     filled orders, otherwise updates fill quantities. *)
 let update_open_orders symbol (event : execution_event) =
   let store = get_symbol_store symbol in
+  Mutex.lock store.orders_mutex;
+  let existing = Hashtbl.find_opt store.open_orders event.order_id in
+  (* An execution report carries the cumulative filled quantity but no remaining, so
+     derive the remainder from the tracked order. Treating every such report as a full
+     fill deleted a partially filled order, which then lost its side: later orderStatus
+     updates had no open order to read and defaulted a sell to BUY. *)
+  let remaining_qty =
+    match existing with
+    | Some oo when event.remaining_qty <= 0.0 && oo.oo_qty > event.filled_qty ->
+      oo.oo_qty -. event.filled_qty
+    | _ -> event.remaining_qty
+  in
   let is_terminal =
     match event.status with
-    | Ibkr_types.Filled | Cancelled | Inactive | ApiCancelled -> true
-    | _ -> false
+    | Ibkr_types.Filled -> remaining_qty <= 0.0
+    | Cancelled | Inactive | ApiCancelled -> true
+    | PreSubmitted | Submitted | PartiallyFilled | ApiPending | Unknown_status _ -> false
   in
-  Mutex.lock store.orders_mutex;
-  if is_terminal || event.remaining_qty <= 0.0
+  if is_terminal
   then (
     Hashtbl.remove store.open_orders event.order_id;
     note_change store event.order_id None;
@@ -195,21 +207,36 @@ let update_open_orders symbol (event : execution_event) =
     | _ -> ())
   else (
     let limit_price =
-      match Hashtbl.find_opt store.open_orders event.order_id with
-      | Some existing -> existing.oo_limit_price
+      match existing with
+      | Some oo -> oo.oo_limit_price
       | None -> None
+    in
+    (* A status that carries no side keeps the tracked one instead of flipping the order
+       to the BUY default. *)
+    let side =
+      if String.equal event.side ""
+      then (
+        match existing with
+        | Some oo -> oo.oo_side
+        | None -> "BUY")
+      else event.side
+    in
+    let status =
+      match event.status with
+      | Ibkr_types.Filled -> Ibkr_types.PartiallyFilled
+      | s -> s
     in
     Hashtbl.replace
       store.open_orders
       event.order_id
       { oo_order_id = event.order_id
       ; oo_symbol = symbol
-      ; oo_side = event.side
-      ; oo_qty = event.filled_qty +. event.remaining_qty
+      ; oo_side = side
+      ; oo_qty = event.filled_qty +. remaining_qty
       ; oo_filled_qty = event.filled_qty
-      ; oo_remaining_qty = event.remaining_qty
+      ; oo_remaining_qty = remaining_qty
       ; oo_limit_price = limit_price
-      ; oo_status = event.status
+      ; oo_status = status
       ; oo_last_updated = event.timestamp
       };
     note_change

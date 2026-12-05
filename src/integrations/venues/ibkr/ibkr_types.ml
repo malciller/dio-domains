@@ -191,6 +191,7 @@ type execution =
 type tws_order_status =
   | PreSubmitted
   | Submitted
+  | PartiallyFilled
   | Filled
   | Cancelled
   | Inactive
@@ -202,6 +203,7 @@ type tws_order_status =
 let parse_tws_order_status = function
   | "PreSubmitted" -> PreSubmitted
   | "Submitted" -> Submitted
+  | "PartiallyFilled" -> PartiallyFilled
   | "Filled" -> Filled
   | "Cancelled" -> Cancelled
   | "Inactive" -> Inactive
@@ -216,6 +218,7 @@ let parse_tws_order_status = function
 let to_exchange_order_status = function
   | PreSubmitted -> Dio_exchange.Exchange_intf.Types.Pending
   | Submitted -> Dio_exchange.Exchange_intf.Types.New
+  | PartiallyFilled -> Dio_exchange.Exchange_intf.Types.PartiallyFilled
   | Filled -> Dio_exchange.Exchange_intf.Types.Filled
   | Cancelled -> Dio_exchange.Exchange_intf.Types.Canceled
   | Inactive -> Dio_exchange.Exchange_intf.Types.Rejected
