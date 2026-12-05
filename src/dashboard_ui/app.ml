@@ -353,10 +353,14 @@ let run ?(config_file = "config.json") ?(theme_override = "") () =
            fd_ref := Some fd;
            Some fd
          with
-         | Unix.Unix_error _ ->
+         | Unix.Unix_error ((Unix.ECONNREFUSED | Unix.ENOENT), _, _) ->
+           (* Only a refused (no listener) or absent socket is stale. Unlinking on any
+              other error removed the engine's live socket file, so the dashboard server
+              kept listening on an unlinked inode and no client could ever reconnect. *)
            (try Unix.unlink p with
             | _ -> ());
-           try_candidates rest)
+           try_candidates rest
+         | Unix.Unix_error _ -> try_candidates rest)
     in
     if List.length candidates > 1
     then Printf.eprintf "Warning: multiple engine sockets found, trying newest first\n%!";
