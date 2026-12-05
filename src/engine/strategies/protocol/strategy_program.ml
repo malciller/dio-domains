@@ -327,7 +327,20 @@ let compile (f : Strategy_file.t) : (program, string) result =
     let param_kinds = Hashtbl.create 16 in
     List.iter
       (fun (p : Strategy_file.param) ->
-        Hashtbl.replace param_kinds p.p_name (param_kind p.p_kind))
+        Hashtbl.replace param_kinds p.p_name (param_kind p.p_kind);
+        (* The runtime expands these parameters into derived names (see
+           Strategy_runtime.expand_params). A file may reference them, and validation
+           accepts them, so register the same aliases here or compile raises unknown
+           param. *)
+        let alias suffix kind = Hashtbl.replace param_kinds (p.p_name ^ suffix) kind in
+        match p.p_kind with
+        | Strategy_file.P_decimal_str ->
+          alias "_dec" Strategy_ir.K_string;
+          alias "_f" Strategy_ir.K_float
+        | P_range ->
+          alias "_lo" Strategy_ir.K_float;
+          alias "_hi" Strategy_ir.K_float
+        | _ -> ())
       f.params;
     let kind_of scope ~key =
       match scope with
