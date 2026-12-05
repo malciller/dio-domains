@@ -695,16 +695,16 @@ let resolve program =
     program.fills
 ;;
 
-(** Pull the runtime's state into the compiled env. An engine phase writes state through
-    the runtime, so the compiled pass must read it back or a later guard would decide on
-    the value from before the phase. *)
-let fill_state_resolved resolved rt env =
+(** Pull the runtime's state back into the compiled env. An engine phase writes state
+    through the runtime, so the compiled pass must read it back or a later guard would
+    decide on the value from before the phase. Walks only the program's state slots: the
+    previous version walked every resolved slot (params, facts, event fields) and filtered,
+    on every phase boundary. *)
+let fill_state_slots program rt env =
   Array.iter
-    (fun (rs : resolved_slot) ->
-      if rs.rs_scope = Strategy_expr.State
-      then
-        set_typed env rs.rs_kind rs.rs_env (Strategy_runtime.get_state_slot rt rs.rs_slot))
-    resolved
+    (fun (slot, kind, index) ->
+      set_typed env kind index (Strategy_runtime.get_state_slot rt slot))
+    program.state_slots
 ;;
 
 (** Fact sink for a cutover: write straight into the compiled env's typed slots. Facts the

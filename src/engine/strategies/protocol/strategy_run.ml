@@ -127,7 +127,7 @@ let run_pass ctx rt program env sink resolved ~price ~now ~event ~event_kind ~ev
            sync_state program env rt;
            state_dirty := false);
          run_engine_phase ctx rt id;
-         P.fill_state_resolved resolved rt env;
+         P.fill_state_slots program rt env;
          (* The next guard must see the facts this phase published. *)
          facts_dirty := true
        | P.Cm_order -> () (* A grid places through its engine phases. *)

@@ -666,7 +666,7 @@ let execute_grid_native ctx rt (ns : native_shadow) ~price:_ ~now:_ ~event:_ =
         dirty := false);
       run_engine_phase ctx rt id;
       (* The phase writes state through the runtime; read it back before the next phase. *)
-      Dio_strategies.Strategy_program.fill_state_resolved ns.ns_resolved rt ns.ns_env
+      Dio_strategies.Strategy_program.fill_state_slots ns.ns_program rt ns.ns_env
     | P.Cm_order ->
       (* A grid file may carry order intents alongside its engine phases (take-profit and
          re-hedge legs): run them in source order like the overlay executor does. *)
