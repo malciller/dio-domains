@@ -2541,10 +2541,7 @@ let asset_domain_worker
                := Array.init 3 (fun i ->
                     if orders_marks.(i) > 0 && orders_marks.(i + 1) > 0
                     then orders_marks.(i + 1) - orders_marks.(i)
-                    else 0);
-               (* The existing STRATEGY column shows the compiled strategy call, not the
-                  legacy bridge/action overhead. *)
-               if run > 0 then Latency_profiler.record_ns profs.prof_strategy run)
+                    else 0))
            | None -> ());
           if t_native0 > 0
           then (
@@ -2552,6 +2549,10 @@ let asset_domain_worker
             (* BOOK is the market-facts read that starts the pass, not the pass itself. *)
             let facts = !facts_ns in
             if facts > 0 then Latency_profiler.record_ns profs.prof_ob facts;
+            (* One span per event stage. The compiled call was also recorded to
+               STRATEGY inside the pass, so every event booked two different spans into
+               the same column and the median meant neither. The whole pass (minus the
+               leading facts read) is the stage. *)
             let prof =
               match event_name with
               | "filled" -> profs.prof_exec
