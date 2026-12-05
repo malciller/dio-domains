@@ -1492,6 +1492,7 @@ let open_orders_snapshot (module Ex : Dio_exchange.Exchange_intf.S) ~exchange ~s
   | Some s when gen >= 0 && s.osn_gen = gen -> s.osn_rows
   | _ ->
     let acc = ref [] in
+    let complete = ref true in
     (try
        Ex.iter_open_orders_fast ~symbol (fun id price remaining side userref ->
          acc
@@ -1503,11 +1504,14 @@ let open_orders_snapshot (module Ex : Dio_exchange.Exchange_intf.S) ~exchange ~s
             }
             :: !acc)
      with
-     | _ -> ());
+     | _ -> complete := false);
     let rows = Array.of_list (List.rev !acc) in
-    (* No generation means the venue cannot report a change, so caching would be
-       unverifiable: skip the publish rather than republishing an unvalidated row set. *)
-    if gen >= 0
+    (* Cache only a complete scan. A failed scan leaves a partial row set, and caching it
+       under the current generation made every later replace in that generation believe no
+       order was resting, so it re-placed on top of a live one. A missing generation also
+       skips the publish: the venue cannot report a change, so the cache would never be
+       invalidated. *)
+    if gen >= 0 && !complete
     then
       Ds.Cow_table.set order_scans (exchange, symbol) { osn_gen = gen; osn_rows = rows };
     rows
