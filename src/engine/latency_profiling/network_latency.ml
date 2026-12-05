@@ -308,31 +308,42 @@ type offset_state =
   ; mutable last_rtt : float (* Unix time of the newest RTT sample; -inf = never *)
   ; mutable last_stale_warn : float
   ; fresh : Feed_freshness.t
+  ; mutex : Mutex.t (* Per-venue: a global lock serialized every venue's feed path. *)
   }
 
-let offsets : (string, offset_state) Hashtbl.t = Hashtbl.create 8
-let offsets_mutex = Mutex.create ()
+(* Copy-on-write table so the per-message lookup is lock-free; creation is rare and
+   serialized. Each venue then owns its lock: one global mutex put every venue's feed
+   path behind the same critical section. *)
+let offsets : (string, offset_state) Ds.Cow_table.t =
+  Ds.Cow_table.create ~shard_count:8 ()
+;;
+
+let offsets_create_mutex = Mutex.create ()
 
 let offset_state venue =
-  Mutex.lock offsets_mutex;
-  let st =
-    match Hashtbl.find_opt offsets venue with
-    | Some st -> st
-    | None ->
-      let st =
-        { d = Window_min.create ~window_s:offset_window_s ~max_len:offset_max_len
-        ; rtt = Window_min.create ~window_s:offset_window_s ~max_len:offset_max_len
-        ; max_event = neg_infinity
-        ; last_rtt = neg_infinity
-        ; last_stale_warn = neg_infinity
-        ; fresh = Feed_freshness.create ()
-        }
-      in
-      Hashtbl.replace offsets venue st;
-      st
-  in
-  Mutex.unlock offsets_mutex;
-  st
+  match Ds.Cow_table.find_opt offsets venue with
+  | Some st -> st
+  | None ->
+    Mutex.lock offsets_create_mutex;
+    let st =
+      match Ds.Cow_table.find_opt offsets venue with
+      | Some st -> st
+      | None ->
+        let st =
+          { d = Window_min.create ~window_s:offset_window_s ~max_len:offset_max_len
+          ; rtt = Window_min.create ~window_s:offset_window_s ~max_len:offset_max_len
+          ; max_event = neg_infinity
+          ; last_rtt = neg_infinity
+          ; last_stale_warn = neg_infinity
+          ; fresh = Feed_freshness.create ()
+          ; mutex = Mutex.create ()
+          }
+        in
+        Ds.Cow_table.set offsets venue st;
+        st
+    in
+    Mutex.unlock offsets_create_mutex;
+    st
 ;;
 
 (** Records a ping RTT (seconds) as a candidate for the best-case one-way transit floor
@@ -346,11 +357,11 @@ let observe_rtt ?now venue rtt =
       | None -> Unix.gettimeofday ()
     in
     let st = offset_state venue in
-    Mutex.lock offsets_mutex;
+    Mutex.lock st.mutex;
     Window_min.push st.rtt ~time:now ~value:rtt;
     Window_min.evict st.rtt ~now;
     st.last_rtt <- now;
-    Mutex.unlock offsets_mutex)
+    Mutex.unlock st.mutex)
 ;;
 
 (** [corrected_one_way ?now venue ~recv ~event] returns the clock-offset-corrected one-way
@@ -367,7 +378,7 @@ let corrected_one_way ?now venue ~recv ~event =
     | None -> recv
   in
   let st = offset_state venue in
-  Mutex.lock offsets_mutex;
+  Mutex.lock st.mutex;
   Feed_freshness.push st.fresh ~recv ~event;
   let live = Feed_freshness.is_live st.fresh ~now in
   let ordered = event >= st.max_event -. stale_event_tolerance_s in
@@ -402,7 +413,7 @@ let corrected_one_way ?now venue ~recv ~event =
         in
         None, warn)
   in
-  Mutex.unlock offsets_mutex;
+  Mutex.unlock st.mutex;
   (match warn with
    | Some msg -> Logging.warn_f ~section "%s" msg
    | None -> ());
@@ -413,14 +424,15 @@ let corrected_one_way ?now venue ~recv ~event =
     [rtt_stale_after_s] the one-way feed metric is suspended. *)
 let clock_age_s venue =
   let now = Unix.gettimeofday () in
-  Mutex.lock offsets_mutex;
-  let age =
-    match Hashtbl.find_opt offsets venue with
-    | Some st when Float.is_finite st.last_rtt -> Some (now -. st.last_rtt)
-    | _ -> None
-  in
-  Mutex.unlock offsets_mutex;
-  age
+  match Ds.Cow_table.find_opt offsets venue with
+  | None -> None
+  | Some st ->
+    Mutex.lock st.mutex;
+    let age =
+      if Float.is_finite st.last_rtt then Some (now -. st.last_rtt) else None
+    in
+    Mutex.unlock st.mutex;
+    age
 ;;
 
 (** Parse an RFC3339 / ISO8601 timestamp (e.g. "2025-01-14T16:05:51.872012Z") into Unix
