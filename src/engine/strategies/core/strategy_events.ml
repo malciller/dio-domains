@@ -570,16 +570,22 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
     then fill_qty
     else venue_lot_qty state.grid_qty state.exchange_id state
   in
+  (* The per-id set catches a redelivered fill. The monotonic high-water mark is a
+     startup-only guard for replaying history: after replay, a venue can fill an older
+     order later (a resting order outlives newer ones), and comparing every live fill
+     against the mark dropped it silently. *)
   let is_persisted_fill =
     Hashtbl.mem state.processed_fills order_id
     ||
-    match state.last_fill_oid with
-    | Some persisted_oid ->
-      (try
-         Int64.compare (Int64.of_string order_id) (Int64.of_string persisted_oid) <= 0
-       with
-       | _ -> order_id = persisted_oid)
-    | None -> state.startup_replay
+    (state.startup_replay
+     &&
+     match state.last_fill_oid with
+     | Some persisted_oid ->
+       (try
+          Int64.compare (Int64.of_string order_id) (Int64.of_string persisted_oid) <= 0
+        with
+        | _ -> order_id = persisted_oid)
+     | None -> true)
   in
   let skip_fill = is_persisted_fill in
   if skip_fill
