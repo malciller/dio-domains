@@ -47,6 +47,26 @@ let is_crypto_exchange = function
 (** Construct a unique registry key from exchange and symbol. *)
 let domain_key asset = Printf.sprintf "%s/%s" asset.exchange asset.symbol
 
+(* Execution-ring read position per asset. It survives a domain restart inside this
+   process: a restarted domain that began at 0 replayed every historical execution and
+   re-booked carry fills. A fresh process starts at 0 on purpose, because the first scan
+   replays the venue snapshot to restore order tracking. *)
+let exec_positions : (string, int) Hashtbl.t = Hashtbl.create 32
+let exec_positions_mutex = Mutex.create ()
+
+let load_exec_position key =
+  Mutex.lock exec_positions_mutex;
+  let pos = Option.value (Hashtbl.find_opt exec_positions key) ~default:0 in
+  Mutex.unlock exec_positions_mutex;
+  pos
+;;
+
+let save_exec_position key pos =
+  Mutex.lock exec_positions_mutex;
+  Hashtbl.replace exec_positions key pos;
+  Mutex.unlock exec_positions_mutex
+;;
+
 (** Persisted accumulation entry that owns a carry controller's recycled profit: the leg
     with a primary strategy. Empty when the controller has no grid leg. *)
 let credit_store_key (c : overlay_controller) =
@@ -1471,7 +1491,8 @@ let asset_domain_worker
       asset_with_fees.exchange
       asset_with_fees.symbol
   | Some (module Ex) ->
-    let exec_read_pos = ref 0 in
+    let exec_key = domain_key asset_with_fees in
+    let exec_read_pos = ref (load_exec_position exec_key) in
     (* The first execution scan replays the feed's snapshot. Generic overlay instances
        must not treat those historical fills as new spot sells. *)
     let startup_replay = ref true in
@@ -1730,14 +1751,15 @@ let asset_domain_worker
                 ~symbol:asset_with_fees.symbol)
            ~current:default_taker;
       ());
-    (* Exec read position starts at 0 for all exchanges so snapshot events replay through
-       handle_order_acknowledged, restoring last_buy_order_id and open sell tracking
-       before the first strategy cycle. *)
+    (* A first start replays from 0 so snapshot events pass through
+       handle_order_acknowledged and restore last_buy_order_id and open sell tracking
+       before the first strategy cycle. A restarted domain resumes from the position it
+       already consumed, so the same snapshot is not booked twice. *)
     Logging.debug_f
       ~section
       "About to get execution feed position for %s"
       asset_with_fees.symbol;
-    exec_read_pos := 0;
+    exec_read_pos := load_exec_position exec_key;
     (* Waits for the execution snapshot before entering the loop; otherwise the first
        cycle can see zero open orders and place duplicates. 15s timeout. *)
     let deadline = Unix.gettimeofday () +. 15.0 in
@@ -3902,6 +3924,7 @@ let asset_domain_worker
               asset_with_fees.exchange
               asset_with_fees.symbol);
         exec_read_pos := new_pos;
+        save_exec_position exec_key new_pos;
         exec_checked := true);
       startup_replay := false;
       let t3 = if latency_this_cycle then Monotonic_clock.now_ns () else 0 in
