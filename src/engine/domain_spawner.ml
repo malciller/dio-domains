@@ -2316,6 +2316,16 @@ let asset_domain_worker
       | [] -> false
       | _ -> true
     in
+    (* Reused scratch for the overlay pass's latency accounting. These refs and arrays were
+       allocated on every pass; the domain evaluates its overlay instances sequentially, so
+       one set per domain is enough. *)
+    let scratch_facts_ns = ref 0 in
+    let scratch_fseg = ref [||] in
+    let scratch_fae = ref [||] in
+    let scratch_orders_marks = ref [||] in
+    let scratch_alloc_ev = ref [||] in
+    let scratch_oseg = ref [||] in
+    let scratch_env_ns = ref 0 in
     let run_overlay_cycles (ov : overlay_instance_rt) ~now ~price ~events =
       let measured = !latency_active in
       let cutover = overlay_is_cutover ov in
@@ -2341,13 +2351,23 @@ let asset_domain_worker
       in
       let res_ns = if t_res0 > 0 then Monotonic_clock.now_ns () - t_res0 else 0 in
       if res_ns > 0 then Latency_profiler.record_ns profs.prof_native_res res_ns;
-      let facts_ns = ref 0 in
-      let fseg = ref [||] in
-      let fae = ref [||] in
-      let orders_marks = if measured then Array.make 4 0 else [||] in
-      let alloc_ev = if measured then Array.make 5 0 else [||] in
-      let oseg = ref [||] in
-      let env_ns = ref 0 in
+      let facts_ns = scratch_facts_ns in
+      facts_ns := 0;
+      let fseg = scratch_fseg in
+      fseg := [||];
+      let fae = scratch_fae in
+      fae := [||];
+      let take_scratch cell size =
+        if Array.length !cell <> size then cell := Array.make size 0;
+        Array.fill !cell 0 size 0;
+        !cell
+      in
+      let orders_marks = if measured then take_scratch scratch_orders_marks 4 else [||] in
+      let alloc_ev = if measured then take_scratch scratch_alloc_ev 5 else [||] in
+      let oseg = scratch_oseg in
+      oseg := [||];
+      let env_ns = scratch_env_ns in
+      env_ns := 0;
       ctx.cg_asset <- Some asset;
       ctx.cg_symbol <- asset.symbol;
       ctx.cg_adopt_untagged_orders <- ov.oir_adopt_untagged;
