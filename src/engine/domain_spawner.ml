@@ -3440,7 +3440,7 @@ let asset_domain_worker
             (* Decision-flow tick stream (opt-in): the raw top-of-book update, one block
                per observed tick, tagged with the asset's strategy and live sizing. This
                is the market-data firehose — deliberately unthrottled. *)
-            if Flow_log.enabled ()
+            if Flow_log.ticks_enabled ()
             then (
               let delta_bp =
                 if prev_mid > 0.0 then (mid -. prev_mid) /. prev_mid *. 10000.0 else 0.0

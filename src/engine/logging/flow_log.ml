@@ -185,6 +185,10 @@ let digest ~section ~key ~signature ~category ~headline ~fields =
 (** Cross-symbol heartbeat. *)
 let pulse ~headline ~fields = output ~section:"pulse" ~category:Pulse ~headline ~fields
 
+(** Cheap gate for a caller that would otherwise build a tick's headline and field
+    strings for a stream that is switched off. Same condition [tick] applies itself. *)
+let ticks_enabled () = enabled () && !config.price_ticks
+
 (** Stream one top-of-book update (the raw market-data firehose). Unthrottled: every tick
     the domain saw is shown. Gated by [price_ticks] so the decision digests can stay on
     while the tick stream is silenced. *)
