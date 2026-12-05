@@ -255,6 +255,43 @@ let validate_cancel_request (request : cancel_request) : (unit, string) result =
 
 (** Returns [true] if [exn_str] matches a transport-level connection failure. Delegates to
     centralized [Error_handling.classify]. *)
+(* No-op amend check cache. [amend_order] looks the order up to compare the exchange-rounded
+   price, which walks the venue's open-order snapshot on every priced amend. Remembering the
+   rounded price an amend was last dispatched against turns the steady state (a trailing
+   rung whose target has not moved yet) into a hit. The entry is short-lived: a venue-side
+   change is picked up after the TTL, and our own successful amend refreshes it immediately. *)
+type amend_memo =
+  { am_price : float (* exchange-rounded limit price *)
+  ; am_qty : float
+  ; am_at : float
+  }
+
+let amend_memo_ttl_s = 2.0
+let amend_memos : (string, amend_memo) Hashtbl.t = Hashtbl.create 64
+let amend_memos_mutex = Mutex.create ()
+
+let amend_memo_key (request : amend_request) =
+  request.exchange
+  ^ "|"
+  ^ Option.value request.symbol ~default:""
+  ^ "|"
+  ^ request.order_id
+;;
+
+let amend_memo_get key =
+  Mutex.lock amend_memos_mutex;
+  let found = Hashtbl.find_opt amend_memos key in
+  Mutex.unlock amend_memos_mutex;
+  found
+;;
+
+let amend_memo_set key ~price ~qty =
+  Mutex.lock amend_memos_mutex;
+  if Hashtbl.length amend_memos > 1024 then Hashtbl.reset amend_memos;
+  Hashtbl.replace amend_memos key { am_price = price; am_qty = qty; am_at = Unix.gettimeofday () };
+  Mutex.unlock amend_memos_mutex
+;;
+
 let is_connection_error exn_str =
   match Error_handling.classify exn_str with
   | Error_handling.Connection -> true
@@ -484,13 +521,30 @@ let amend_order ~token ?retry_config (request : amend_request) =
                 request.order_id
                 p
             | None -> ());
+           let memo_key = amend_memo_key request in
+           let now_amend = Unix.gettimeofday () in
            let should_skip_amendment =
              match request.symbol, request.new_limit_price with
              | Some symbol, Some new_price ->
-               (match Ex.get_open_order ~symbol ~order_id:request.order_id with
-                | Some current_order ->
-                  (match current_order.limit_price with
-                   | Some current_price ->
+               let rounded_new_price = Ex.round_price ~symbol ~price:new_price in
+               let qty_matches qty =
+                 match request.new_quantity with
+                 | Some nq -> abs_float (nq -. qty) < 1e-9
+                 | None -> true
+               in
+               (* Fresh memo: the price this order was last amended to (or observed at).
+                  Skip without touching the venue's open-order snapshot. *)
+               (match amend_memo_get memo_key with
+                | Some m
+                  when now_amend -. m.am_at <= amend_memo_ttl_s
+                       && abs_float (m.am_price -. rounded_new_price) < 1e-9
+                       && qty_matches m.am_qty ->
+                  true
+                | _ ->
+                  (match Ex.get_open_order ~symbol ~order_id:request.order_id with
+                   | Some current_order ->
+                     (match current_order.limit_price with
+                      | Some current_price ->
                      (* Compare prices after exchange-specific tick rounding. *)
                      let rounded_new_price = Ex.round_price ~symbol ~price:new_price in
                      let rounded_current_price =
@@ -508,6 +562,10 @@ let amend_order ~token ?retry_config (request : amend_request) =
                        | None -> true
                      in
                      (* Skip only if NO requested field actually changes. *)
+                     amend_memo_set
+                       memo_key
+                       ~price:rounded_current_price
+                       ~qty:current_order.qty;
                      diff < 0.000000001 && qty_matches
                    | None -> false)
                 | None ->
@@ -520,7 +578,7 @@ let amend_order ~token ?retry_config (request : amend_request) =
                     "Order %s not found in open orders cache, proceeding with amendment \
                      (exchange will reject if invalid)"
                     request.order_id;
-                  false)
+                  false))
              | _ -> false
            in
            if should_skip_amendment
@@ -609,6 +667,21 @@ let amend_order ~token ?retry_config (request : amend_request) =
                 tracking. *)
              (match result with
               | Ok r ->
+                (match request.new_limit_price with
+                 | Some new_price ->
+                   let rounded =
+                     match request.symbol with
+                     | Some symbol -> Ex.round_price ~symbol ~price:new_price
+                     | None -> new_price
+                   in
+                   amend_memo_set
+                     memo_key
+                     ~price:rounded
+                     ~qty:
+                       (match request.new_quantity with
+                        | Some q -> q
+                        | None -> 0.0)
+                 | None -> ());
                 InFlightAmendments.note_amendment_succeeded
                   ~old_id:request.order_id
                   ~new_id:r.Types.new_order_id
