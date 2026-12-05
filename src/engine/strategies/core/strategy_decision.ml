@@ -19,6 +19,17 @@ module Sell_orders = Strategy_sell_orders
     dust resting state and the latch is consumed. *)
 let sell_owed_settle_s = 120.0
 
+(** Prices of the live sell commitments, snapshotted once per sell evaluation. Testing a
+    rung against the hashtable folded every commitment for every rung, twice per cycle. *)
+let commitment_prices ~(state : strategy_state) =
+  Hashtbl.fold (fun _ (c : sell_commitment) acc -> c.sc_price :: acc) state.sell_commitments []
+;;
+
+let commitment_at_price prices price =
+  let tol = Float.max (price *. 0.0001) 1e-9 in
+  List.exists (fun committed -> abs_float (committed -. price) <= tol) prices
+;;
+
 (** True when an outstanding sell commitment already holds base at [price]. The commitment
     is armed at dispatch, before the venue ack or the open-order feed, so a rung
     dispatched in the current pass still reads as missing to the venue partition while its
@@ -26,11 +37,7 @@ let sell_owed_settle_s = 120.0
     must neither consume the free-base budget again nor be re-dispatched. Price matching
     mirrors the ack re-key in [handle_order_acknowledged]. *)
 let sell_commitment_at_price ~(state : strategy_state) price =
-  let tol = Float.max (price *. 0.0001) 1e-9 in
-  Hashtbl.fold
-    (fun _ (c : sell_commitment) found -> found || abs_float (c.sc_price -. price) <= tol)
-    state.sell_commitments
-    false
+  commitment_at_price (commitment_prices ~state) price
 ;;
 
 (** Price at which a newly-owed sell would be placed, given the current book; the single
@@ -1125,6 +1132,8 @@ let sell_leg_prepare_into
       let rem_avail = ref available_for_missing_sells in
       let kept_missing = ref [] in
       let pruned = ref [] in
+      (* One snapshot for every rung, not a fold per rung. *)
+      let committed_prices = commitment_prices ~state in
       (* Top-down, as the file records the ladder: the highest rung is re-placed first,
          and once the sellable inventory is spent every rung below it is removed. A level
          left recorded without base behind it is re-tried forever and reports inventory
@@ -1137,7 +1146,7 @@ let sell_leg_prepare_into
           let min_order_size =
             if state.cached_qty_increment > 0.0 then state.cached_qty_increment else 1e-8
           in
-          let in_flight = sell_commitment_at_price ~state target_p in
+          let in_flight = commitment_at_price committed_prices target_p in
           if target_q > 0.0
              && target_q >= min_order_size -. 1e-9
              && (in_flight || !rem_avail >= target_q -. 1e-6)
