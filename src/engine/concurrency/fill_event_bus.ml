@@ -45,8 +45,20 @@ type fill_event =
     exceeds one drain without blocking; ~200 KB. *)
 let buffer : fill_event RingBuffer.t = RingBuffer.create 1024
 
-(** Mutex serializing writes from multiple domains. *)
-let write_mutex = Mutex.create ()
+(** Spin lock serializing writes from multiple domains. A blocking mutex put a futex
+    syscall on a parse domain's fill path whenever two venues published at once; the
+    critical section here is a hash insert and a ring store. *)
+let write_lock = Atomic.make false
+
+let rec acquire_write () =
+  if Atomic.compare_and_set write_lock false true
+  then ()
+  else (
+    Domain.cpu_relax ();
+    acquire_write ())
+;;
+
+let release_write () = Atomic.set write_lock false
 
 (** Monotonic fill counter, incremented under [write_mutex] after each new event. *)
 let generation = Atomic.make 0
@@ -63,9 +75,9 @@ let dedup_queue : (string * string) Queue.t = Queue.create ()
     [(order_id, trade_id)] fills are dropped silently. *)
 let publish_fill (event : fill_event) =
   let key = event.order_id, event.trade_id in
-  Mutex.lock write_mutex;
+  acquire_write ();
   if Hashtbl.mem dedup_set key
-  then Mutex.unlock write_mutex (* Duplicate fill; already published, skip silently *)
+  then release_write () (* Duplicate fill; already published, skip silently *)
   else (
     Hashtbl.replace dedup_set key ();
     Queue.push key dedup_queue;
@@ -79,7 +91,7 @@ let publish_fill (event : fill_event) =
     done;
     RingBuffer.write buffer event;
     Atomic.set generation (Atomic.get generation + 1);
-    Mutex.unlock write_mutex)
+    release_write ())
 ;;
 
 (** A caller that is about to compare [get_position] against its cursor snapshots this
