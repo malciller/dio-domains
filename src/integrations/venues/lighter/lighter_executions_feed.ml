@@ -5,6 +5,30 @@
 
 let section = "lighter_executions_feed"
 
+(* Cumulative filled quantity already announced per order. An execution report carries a
+   cumulative quantity, so each report publishes only the delta; a report that repeats a
+   seen quantity publishes nothing. Entries are dropped at terminal status and duplicate
+   terminal reports are caught by the fill bus's (order_id, trade_id) dedupe. *)
+let announced_fill : (string, float) Hashtbl.t = Hashtbl.create 64
+let announced_fill_mutex = Mutex.create ()
+
+let take_fill_increment ~order_id ~cum_qty =
+  Mutex.lock announced_fill_mutex;
+  let previous =
+    Hashtbl.find_opt announced_fill order_id |> Option.value ~default:0.0
+  in
+  let delta = cum_qty -. previous in
+  if delta > 0.0 then Hashtbl.replace announced_fill order_id cum_qty;
+  Mutex.unlock announced_fill_mutex;
+  if delta > 0.0 then Some delta else None
+;;
+
+let forget_fill_increment ~order_id =
+  Mutex.lock announced_fill_mutex;
+  Hashtbl.remove announced_fill order_id;
+  Mutex.unlock announced_fill_mutex
+;;
+
 type side =
   | Buy
   | Sell
@@ -940,34 +964,18 @@ let process_account_orders_update json =
                 }
               in
               update_orders_internal store event;
-              (* Re-stamp expiry on the stored order; delta updates omit it. *)
               let is_terminal_status =
                 match order_status with
                 | FilledStatus | CanceledStatus | RejectedStatus | ExpiredStatus -> true
                 | _ -> false
               in
-              (match order_expiry with
-               | Some exp when not is_terminal_status ->
-                 Mutex.lock store.orders_mutex;
-                 (match Hashtbl.find_opt store.open_orders event.order_id with
-                  | Some o ->
-                    Hashtbl.replace
-                      store.open_orders
-                      event.order_id
-                      { o with order_expiry = Some exp }
-                  | None -> ());
-                 Mutex.unlock store.orders_mutex
-               | _ -> ());
-              (match order_status with
-               | FilledStatus ->
-                 Logging.info_f
-                   ~section
-                   "Order FILLED: %s [%s] %.8f @ %.2f"
-                   order_id
-                   symbol
-                   base_amount
-                   price;
-                 let fill_value = filled_base_amount *. avg_price in
+              (* Publish every execution increment as it lands. Publishing only at the
+                 terminal status loses the filled part of an order that is then cancelled
+                 and hides a live partial entirely. *)
+              (match take_fill_increment ~order_id ~cum_qty:filled_base_amount with
+               | None -> ()
+               | Some amount ->
+                 let fill_value = amount *. avg_price in
                  let maker_fee_rate =
                    match Dio_exchange.Exchange_intf.Registry.get "lighter" with
                    | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
@@ -989,13 +997,13 @@ let process_account_orders_update json =
                      Lighter_positions.close_pnl
                        ~coin
                        ~price:avg_price
-                       ~amount:filled_base_amount
+                       ~amount
                        ~closing:"long"
                    | "close_short" ->
                      Lighter_positions.close_pnl
                        ~coin
                        ~price:avg_price
-                       ~amount:filled_base_amount
+                       ~amount
                        ~closing:"short"
                    | _ -> None
                  in
@@ -1003,13 +1011,13 @@ let process_account_orders_update json =
                    { venue = "lighter"
                    ; symbol
                    ; side = (if is_ask then "sell" else "buy")
-                   ; amount = filled_base_amount
+                   ; amount
                    ; fill_price = avg_price
                    ; value = fill_value
                    ; fee
                    ; timestamp = Unix.gettimeofday ()
                    ; order_id
-                   ; trade_id = order_id (* no separate trade id available *)
+                   ; trade_id = Printf.sprintf "%s:%.9f" order_id filled_base_amount
                    ; market = "perp"
                    ; intent
                    ; strategy = "carry"
@@ -1020,7 +1028,32 @@ let process_account_orders_update json =
                     often lags, especially for unified account USDC collateral. Without
                     this, the strategy may see stale 0.00 quote balance and be unable to
                     place new orders. *)
-                 Lighter_balances.request_balance_refresh ()
+                 Lighter_balances.request_balance_refresh ());
+              if is_terminal_status then forget_fill_increment ~order_id;
+              (* Re-stamp expiry on the stored order; delta updates omit it. *)
+              (match order_expiry with
+               | Some exp when not is_terminal_status ->
+                 Mutex.lock store.orders_mutex;
+                 (match Hashtbl.find_opt store.open_orders event.order_id with
+                  | Some o ->
+                    Hashtbl.replace
+                      store.open_orders
+                      event.order_id
+                      { o with order_expiry = Some exp }
+                  | None -> ());
+                 Mutex.unlock store.orders_mutex
+               | _ -> ());
+              (match order_status with
+               | FilledStatus ->
+                 Logging.info_f
+                   ~section
+                   "Order FILLED: %s [%s] %.8f @ %.2f"
+                   order_id
+                   symbol
+                   base_amount
+                   price;
+                 (* The increment was published above, before the status branch. *)
+                 ()
                | CanceledStatus ->
                  Logging.info_f
                    ~section
