@@ -221,6 +221,30 @@ let compile_arg ?locals layout ~kind_of j =
   | _ -> invalid_arg "strategy_program: unsupported argument"
 ;;
 
+(** Local names an expression reads. Used only for the compile-time cycle check. *)
+let local_refs e =
+  let rec walk acc = function
+    | Strategy_expr.Ref { scope = Strategy_expr.Local; path = name :: _; _ } ->
+      name :: acc
+    | Ref _ -> acc
+    | Lit_float _ | Lit_int _ | Lit_bool _ | Lit_string _ -> acc
+    | Neg a | Not a -> walk acc a
+    | Add (a, b)
+    | Sub (a, b)
+    | Mul (a, b)
+    | Div (a, b)
+    | Lt (a, b)
+    | Le (a, b)
+    | Gt (a, b)
+    | Ge (a, b)
+    | Eq (a, b)
+    | Ne (a, b)
+    | And (a, b)
+    | Or (a, b) -> walk (walk acc a) b
+  in
+  walk [] e
+;;
+
 let find_arg args name =
   match List.assoc_opt name args with
   | Some j -> j
@@ -395,6 +419,24 @@ let compile (f : Strategy_file.t) : (program, string) result =
                     invalid_arg
                       ("strategy_program: let " ^ name ^ " in " ^ st.st_id ^ ": " ^ m))
                 binds;
+              (* A binding that reads itself recurses without bound at compile. Reject the
+                 cycle here: the handler only maps Invalid_argument, and an escaping
+                 Stack_overflow kills the load. *)
+              let rec reaches seen name =
+                if List.mem name seen
+                then true
+                else (
+                  match Hashtbl.find_opt table name with
+                  | None -> false
+                  | Some e -> List.exists (reaches (name :: seen)) (local_refs e))
+              in
+              Hashtbl.iter
+                (fun name _ ->
+                  if reaches [] name
+                  then
+                    invalid_arg
+                      ("strategy_program: cyclic let " ^ name ^ " in " ^ st.st_id))
+                table;
               Some table
           in
           { guard =
