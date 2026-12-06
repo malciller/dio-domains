@@ -638,10 +638,28 @@ let subscribe_to_feeds ~symbols ~wallet =
    When its queue is full, the read loop waits for a slot instead, which back-pressures
    the socket. The decoder is only called inline when no decoder is registered, i.e. when
    no parse domain exists to race. *)
-let rec submit_book_frame content =
-  if Concurrency.Parse_worker.submit_frame "hyperliquid" content
-  then Lwt.return_unit
-  else Lwt_unix.sleep 0.001 >>= fun () -> submit_book_frame content
+(* Bounded. A retry that recursed through [>>=] until the queue accepted the frame grew
+   the read loop's promise chain by one Forward node per attempt, forever, if the parse
+   domain was wedged. Retry for a fixed window, then drop this frame: Hyperliquid pushes
+   full l2Book snapshots, so the next push repairs the book. *)
+let book_submit_deadline_s = 5.0
+
+let submit_book_frame content =
+  let started = Unix.gettimeofday () in
+  let rec retry () =
+    if Concurrency.Parse_worker.submit_frame "hyperliquid" content
+    then Lwt.return_unit
+    else if Unix.gettimeofday () -. started >= book_submit_deadline_s
+    then (
+      Logging.error_f
+        ~section
+        "Hyperliquid parse queue stalled for %.1fs: dropping a book frame (the next push \
+         repairs the book)"
+        book_submit_deadline_s;
+      Lwt.return_unit)
+    else Lwt_unix.sleep 0.001 >>= fun () -> retry ()
+  in
+  retry ()
 ;;
 
 let dispatch_book_frame content =
