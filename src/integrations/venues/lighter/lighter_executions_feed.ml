@@ -324,6 +324,9 @@ let update_orders_internal store (event : execution_event) =
       in
       if is_terminal
       then (
+        (* Every terminal path funnels here (WS update, snapshot omit, venue reject), so
+           this is the one place the per-order announced-fill entry is released. *)
+        forget_fill_increment ~order_id:event.order_id;
         Hashtbl.remove store.open_orders event.order_id;
         Hashtbl.remove store.missing_since event.order_id;
         note_change store event.order_id None;
@@ -963,7 +966,6 @@ let process_account_orders_update json =
                 ; reduce_only = parse_reduce_only order_json
                 }
               in
-              update_orders_internal store event;
               let is_terminal_status =
                 match order_status with
                 | FilledStatus | CanceledStatus | RejectedStatus | ExpiredStatus -> true
@@ -971,8 +973,13 @@ let process_account_orders_update json =
               in
               (* Publish every execution increment as it lands. Publishing only at the
                  terminal status loses the filled part of an order that is then cancelled
-                 and hides a live partial entirely. *)
-              (match take_fill_increment ~order_id ~cum_qty:filled_base_amount with
+                 and hides a live partial entirely. The increment is taken before the
+                 update, because a terminal update forgets the announced quantity. *)
+              let announced =
+                take_fill_increment ~order_id ~cum_qty:filled_base_amount
+              in
+              update_orders_internal store event;
+              (match announced with
                | None -> ()
                | Some amount ->
                  let fill_value = amount *. avg_price in
@@ -1029,7 +1036,6 @@ let process_account_orders_update json =
                     this, the strategy may see stale 0.00 quote balance and be unable to
                     place new orders. *)
                  Lighter_balances.request_balance_refresh ());
-              if is_terminal_status then forget_fill_increment ~order_id;
               (* Re-stamp expiry on the stored order; delta updates omit it. *)
               (match order_expiry with
                | Some exp when not is_terminal_status ->
