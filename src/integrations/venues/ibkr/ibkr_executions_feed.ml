@@ -65,12 +65,6 @@ let ready_condition = Lwt_condition.create ()
     venue-assigned integer, so it is indexed and needs no lock (see [Ds.Id_table]). *)
 let order_to_symbol : string Ds.Id_table.t = Ds.Id_table.create ()
 
-(** permId -> orderId index. The order tables are keyed by the IB order id, while the TWS
-    permId is the durable id that survives reconnects and appears on execution reports.
-    [execDetails] normally carries both; when it carries no order id, this index resolves
-    the permId instead of keying the execution state by an id no table knows. *)
-let perm_to_order : int Ds.Id_table.t = Ds.Id_table.create ()
-
 let get_symbol_store symbol =
   match Ds.Cow_table.find_opt symbol_stores symbol with
   | Some store -> store
@@ -259,13 +253,12 @@ let handle_order_status fields =
   let filled, fields = Ibkr_codec.read_float fields in
   let remaining, fields = Ibkr_codec.read_float fields in
   let avg_fill_price, fields = Ibkr_codec.read_float fields in
-  let perm_id, fields = Ibkr_codec.read_int fields in
+  let _perm_id, fields = Ibkr_codec.read_int fields in
   let _parent_id, fields = Ibkr_codec.read_int fields in
   let last_fill_price, fields = Ibkr_codec.read_float fields in
   let _client_id, fields = Ibkr_codec.read_int fields in
   let _why_held, _fields = Ibkr_codec.read_string fields in
   let status = Ibkr_types.parse_tws_order_status status_str in
-  if perm_id > 0 then Ds.Id_table.set perm_to_order perm_id order_id;
   match resolve_symbol order_id with
   | Some symbol ->
     let event =
@@ -469,12 +462,11 @@ let handle_exec_details fields =
     time
     account;
   (* [execDetails] belongs to the same order the open-order table tracks: the IB order
-     id. Keying it by permId left the real entry in place and inserted a phantom one. *)
-  let order_id =
-    if order_id > 0
-    then order_id
-    else Option.value (Ds.Id_table.find_opt perm_to_order perm_id) ~default:perm_id
-  in
+     id. Keying it by permId left the real entry in place and inserted a phantom one. The
+     permId is only a last resort for a malformed frame with no order id, and is neither
+     indexed nor retained: permIds are large sparse integers, so a permId-keyed table
+     would allocate a directory sized by the id, not by the number of orders. *)
+  let order_id = if order_id > 0 then order_id else perm_id in
   let event : execution_event =
     { order_id = string_of_int order_id
     ; symbol
