@@ -1694,10 +1694,29 @@ let handle_message message on_heartbeat =
     domain applies the next delta, a data race on the same maps. The caller awaits, which
     back-pressures the socket read loop; frames are never dropped because a lost delta
     desyncs the book until the next snapshot. *)
-let rec submit_book_frame message =
-  if Concurrency.Parse_worker.submit_frame "kraken" message
-  then Lwt.return_unit
-  else Lwt_unix.sleep 0.001 >>= fun () -> submit_book_frame message
+(* Bounded. A retry that recursed through [>>=] until the queue accepted the frame grew
+   the read loop's promise chain by one Forward node per attempt, without limit if the
+   parse domain was wedged. Retry for a fixed window, then drop the frame. A dropped delta
+   leaves a sequence gap, and the gap/checksum path forces a resubscribe, so the book
+   repairs itself instead of the reader hanging forever. *)
+let book_submit_deadline_s = 5.0
+
+let submit_book_frame message =
+  let started = Unix.gettimeofday () in
+  let rec retry () =
+    if Concurrency.Parse_worker.submit_frame "kraken" message
+    then Lwt.return_unit
+    else if Unix.gettimeofday () -. started >= book_submit_deadline_s
+    then (
+      Logging.error_f
+        ~section
+        "Parse queue stalled for %.1fs: dropping a book frame (the sequence gap forces a \
+         resync)"
+        book_submit_deadline_s;
+      Lwt.return_unit)
+    else Lwt_unix.sleep 0.001 >>= fun () -> retry ()
+  in
+  retry ()
 ;;
 
 (** Async path for the WS read loop: tick accounting and heartbeat stay on the Lwt fiber;
