@@ -76,22 +76,26 @@ let dedup_queue : (string * string) Queue.t = Queue.create ()
 let publish_fill (event : fill_event) =
   let key = event.order_id, event.trade_id in
   acquire_write ();
-  if Hashtbl.mem dedup_set key
-  then release_write () (* Duplicate fill; already published, skip silently *)
-  else (
-    Hashtbl.replace dedup_set key ();
-    Queue.push key dedup_queue;
-    (* Evict oldest entries when cap is exceeded *)
-    while Hashtbl.length dedup_set > dedup_cap do
-      if Queue.is_empty dedup_queue
-      then ignore (Hashtbl.length dedup_set)
+  (* Release on every path: an exception here would leave the spin lock held and every
+     later publish on every parse domain would spin forever. *)
+  Fun.protect
+    ~finally:release_write
+    (fun () ->
+      if Hashtbl.mem dedup_set key
+      then () (* Duplicate fill; already published, skip silently *)
       else (
-        let oldest = Queue.pop dedup_queue in
-        Hashtbl.remove dedup_set oldest)
-    done;
-    RingBuffer.write buffer event;
-    Atomic.set generation (Atomic.get generation + 1);
-    release_write ())
+        Hashtbl.replace dedup_set key ();
+        Queue.push key dedup_queue;
+        (* Evict oldest entries when cap is exceeded *)
+        while Hashtbl.length dedup_set > dedup_cap do
+          if Queue.is_empty dedup_queue
+          then ignore (Hashtbl.length dedup_set)
+          else (
+            let oldest = Queue.pop dedup_queue in
+            Hashtbl.remove dedup_set oldest)
+        done;
+        RingBuffer.write buffer event;
+        Atomic.set generation (Atomic.get generation + 1)))
 ;;
 
 (** A caller that is about to compare [get_position] against its cursor snapshots this
