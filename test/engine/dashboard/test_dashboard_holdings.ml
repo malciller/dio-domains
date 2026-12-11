@@ -702,6 +702,29 @@ let perp_json ?(qty = -1.0) ?(mark = 100.0) ?(buys = []) ?(sells = []) () =
     ]
 ;;
 
+(* A disabled ladder's perp rides on its balance row, so the short and its resting close
+   stay visible after the strategy row is gone. *)
+let test_balance_carries_perp () =
+  let json =
+    `Assoc
+      [ "exchange", `String "hyperliquid"
+      ; "asset", `String "TEST"
+      ; "symbol", `String "TEST/USDC"
+      ; "balance", `Float 0.0
+      ; "perp", perp_json ~qty:(-0.5) ~buys:[ order_json "close" 98.0 0.5 ] ()
+      ]
+  in
+  let b = Dashboard_ui.Snapshot.parse_balance json in
+  match b.perp with
+  | Some p ->
+    Alcotest.(check bool) "position parsed" true p.has_position;
+    Alcotest.(check (option (float 1e-9)))
+      "close read from the short's buy"
+      (Some 98.0)
+      (Dashboard_ui.Holdings.perp_close_price p)
+  | None -> Alcotest.fail "expected a perp on the balance row"
+;;
+
 let test_perp_close_distance () =
   let parse = Dashboard_ui.Snapshot.parse_perp in
   let dist p = Dashboard_ui.Holdings.perp_close_dist_pct p in
@@ -819,6 +842,10 @@ let () =
             "nearest exit distance uses the reducing side"
             `Quick
             test_perp_close_distance
+        ; Alcotest.test_case
+            "balance row carries a disabled ladder's perp"
+            `Quick
+            test_balance_carries_perp
         ] )
     ; ( "latency formatting"
       , [ Alcotest.test_case

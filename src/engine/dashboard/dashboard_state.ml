@@ -758,8 +758,16 @@ let json_of_perp ~exchange ~coin =
     in
     let mark =
       match funding with
-      | Some f -> f.mark
-      | None -> 0.0
+      | Some f when f.mark > 0.0 -> f.mark
+      | _ ->
+        (* A coin dropped from the feed list stops publishing mark/funding, but the
+           clearinghouse state still carries the position. Derive the mark from it so an
+           orphan leg keeps its close price instead of collapsing to zero. *)
+        (match position with
+         | Some p when abs_float p.position_value > 1e-12 && abs_float p.qty > 1e-12 ->
+           abs_float p.position_value /. abs_float p.qty
+         | Some p when p.entry > 0.0 -> p.entry
+         | _ -> 0.0)
     in
     let notional =
       match position with
@@ -904,8 +912,16 @@ let json_of_overlay_long (oi : Dio_engine.Config.overlay_instance) =
     let funding = Mc.get_funding ~coin in
     let mark =
       match funding with
-      | Some f -> f.mark
-      | None -> 0.0
+      | Some f when f.mark > 0.0 -> f.mark
+      | _ ->
+        (* A coin dropped from the feed list stops publishing mark/funding, but the
+           clearinghouse state still carries the position. Derive the mark from it so an
+           orphan leg keeps its close price instead of collapsing to zero. *)
+        (match position with
+         | Some p when abs_float p.position_value > 1e-12 && abs_float p.qty > 1e-12 ->
+           abs_float p.position_value /. abs_float p.qty
+         | Some p when p.entry > 0.0 -> p.entry
+         | _ -> 0.0)
     in
     let qty =
       match position with
@@ -1389,6 +1405,126 @@ let build_snapshot () =
                     ])))
             (Ex.get_all_balances ()))
       exchange_names
+  in
+  (* A disabled ladder still holds its perp: the short and its resting close live on the
+     venue, not in the config. Attach any open position whose asset has no strategy row to
+     that asset's balance row, preferring the row on the position's own venue. One row per
+     position, so a Kraken and a Hyperliquid balance for the same coin never both show it. *)
+  let all_balances =
+    let base_of_coin coin =
+      let coin =
+        match String.index_opt coin ':' with
+        | Some i when i > 0 -> String.sub coin (i + 1) (String.length coin - i - 1)
+        | _ -> coin
+      in
+      Dio_engine.Config.base_coin_of_symbol coin
+    in
+    let strategy_bases =
+      List.map
+        (fun (tc : Dio_engine.Config.trading_config) ->
+          Dio_engine.Config.base_coin_of_symbol tc.symbol)
+        strategy_assets
+    in
+    let orphan_positions =
+      List.concat_map
+        (fun exch ->
+          let acc = ref [] in
+          Dio_exchange.Market_context.iter_positions ~exchange:exch (fun p ->
+            acc := (exch, p) :: !acc);
+          List.rev !acc)
+        exchange_names
+      |> List.filter (fun (_, (p : Dio_exchange.Market_context.position)) ->
+        abs_float p.qty > 1e-12 && not (List.mem (base_of_coin p.coin) strategy_bases))
+    in
+    let rows = Array.of_list all_balances in
+    let row_str i name =
+      match rows.(i) with
+      | `Assoc fields ->
+        (match List.assoc_opt name fields with
+         | Some (`String s) -> Some s
+         | _ -> None)
+      | _ -> None
+    in
+    let row_positive i =
+      match rows.(i) with
+      | `Assoc fields ->
+        (match List.assoc_opt "balance" fields with
+         | Some (`Float v) -> v > 0.0
+         | _ -> false)
+      | _ -> false
+    in
+    let attach = Hashtbl.create 8 in
+    (* Positions with no balance row of their own still get rendered: a perp leg is real
+       exposure whether or not the spot side is still held. *)
+    let orphaned = ref [] in
+    List.iter
+      (fun (exch, (p : Dio_exchange.Market_context.position)) ->
+        let base = base_of_coin p.coin in
+        (* The client drops zero-balance rows, so a funded row outranks a bare venue
+           match: otherwise the position lands on a row nothing renders. *)
+        let score i =
+          if row_str i "asset" <> Some base
+          then -1
+          else (
+            let venue = row_str i "exchange" = Some exch in
+            let funded = row_positive i in
+            if venue && funded then 3 else if funded then 2 else if venue then 1 else 0)
+        in
+        let best = ref None in
+        Array.iteri
+          (fun i _ ->
+            let s = score i in
+            if s >= 0
+               &&
+               match !best with
+               | None -> true
+               | Some (_, bs) -> s > bs
+            then best := Some (i, s))
+          rows;
+        match !best with
+        | Some (i, _) when not (Hashtbl.mem attach i) ->
+          Hashtbl.replace attach i (json_of_perp ~exchange:exch ~coin:p.coin)
+        | _ -> orphaned := (base, exch, p.coin) :: !orphaned)
+      orphan_positions;
+    let attached_rows =
+      Array.to_list
+        (Array.mapi
+           (fun i row ->
+             match Hashtbl.find_opt attach i, row with
+             | Some perp, `Assoc fields -> `Assoc (fields @ [ "perp", perp ])
+             | _ -> row)
+           rows)
+    in
+    (* A synthesized row carries no spot balance, so the mark doubles as its price and the
+       client keeps it on the strength of [perp] alone. *)
+    let synthetic_row (base, exch, coin) =
+      let perp = json_of_perp ~exchange:exch ~coin in
+      let mark =
+        match perp with
+        | `Assoc fields ->
+          (match List.assoc_opt "mark" fields with
+           | Some (`Float m) -> m
+           | _ -> 0.0)
+        | _ -> 0.0
+      in
+      `Assoc
+        [ "exchange", `String exch
+        ; "asset", `String base
+        ; "symbol", `String coin
+        ; "balance", `Float 0.0
+        ; "staked_balance", `Float 0.0
+        ; "tradeable_balance", `Float 0.0
+        ; "available_balance", `Null
+        ; "bid", `Float mark
+        ; "ask", `Float mark
+        ; "bids", `List []
+        ; "asks", `List []
+        ; "sell_orders", `List []
+        ; "sell_count", `Int 0
+        ; "perp", perp
+        ]
+    in
+    attached_rows @ List.rev_map synthetic_row !orphaned
   in
   `Assoc
     [ "type", `String "snapshot"

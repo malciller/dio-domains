@@ -719,6 +719,39 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
       then add_commas (string_of_int b.sell_count), a_yellow
       else "0", a_dim
     in
+    (* A perp leg whose asset no longer runs a grid: the short and its resting close still
+       live on the venue, so the row shows them in the short columns. *)
+    let perp_qty_str, perp_qty_attr =
+      match b.perp with
+      | Some p when p.has_position ->
+        truncate_string 8 (format_qty (abs_float p.abs_qty)), a_cyan
+      | _ -> "--", a_dim
+    in
+    let perp_close_price_opt =
+      match b.perp with
+      | Some p -> perp_close_price p
+      | None -> None
+    in
+    let perp_dist_pct =
+      match b.perp with
+      | Some p -> perp_close_dist_pct p
+      | None -> None
+    in
+    let perp_close_str, perp_close_attr =
+      match perp_close_price_opt with
+      | Some p -> format_price p, a_green
+      | None -> "--", a_dim
+    in
+    let perp_dist_str, perp_dist_attr =
+      match perp_dist_pct with
+      | None -> "--", a_dim
+      | Some d ->
+        let abs_d = abs_float d in
+        let attr =
+          if abs_d < 0.5 then a_green else if abs_d < 2.0 then a_cyan else a_dim
+        in
+        format_pct d, attr
+    in
     let render_gauge b_pct s_pct =
       let half = 7 in
       let pos d =
@@ -793,10 +826,10 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
            ; I.hcat [ I.string status_attr status_str; I.string row_text "  " ]
            ; price_cell
            ; I.string a_border "│ "
-           ; col w_sqty a_dim "--"
+           ; col w_sqty perp_qty_attr perp_qty_str
            ; I.string a_border " "
-           ; col_right w_sclose a_dim "--"
-           ; col_right w_ds a_dim "--"
+           ; col_right w_sclose perp_close_attr perp_close_str
+           ; col_right w_ds perp_dist_attr perp_dist_str
            ; col_right w_dl a_dim "--"
            ; col_right w_lclose a_dim "--"
            ; I.string a_border " "
@@ -833,10 +866,10 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
            ; I.hcat [ I.string status_attr status_str; I.string row_text "  " ]
            ; price_cell
            ; I.string a_border "│ "
-           ; col w_sqty a_dim "--"
+           ; col w_sqty perp_qty_attr perp_qty_str
            ; I.string a_border " "
-           ; col_right w_sclose a_dim "--"
-           ; col_right w_ds a_dim "--"
+           ; col_right w_sclose perp_close_attr perp_close_str
+           ; col_right w_ds perp_dist_attr perp_dist_str
            ; col_right w_dl a_dim "--"
            ; col_right w_lclose a_dim "--"
            ; I.string a_border " "
@@ -880,7 +913,8 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
               || (ex2 = b.exchange && b2 = b.asset))
             strat_keys
         in
-        b.balance > 0.0 && not is_strat_asset)
+        (* A synthesized row has no spot balance; its perp leg is the whole row. *)
+        (b.balance > 0.0 || Option.is_some b.perp) && not is_strat_asset)
       all_balances
   in
   let inactive_rows_data =

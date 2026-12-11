@@ -121,6 +121,19 @@ let get_position ~exchange ~coin =
   Hashtbl.find_opt (Atomic.get position_table) (key exchange coin)
 ;;
 
+(** Every stored position on [exchange], including flat entries the venue still reports.
+    The published table is immutable, so the fold takes no lock. *)
+let iter_positions ~exchange f =
+  let n = String.length exchange in
+  Hashtbl.iter
+    (fun k p ->
+      if String.length k > n
+         && String.unsafe_get k n = '|'
+         && String.equal (String.sub k 0 n) exchange
+      then f p)
+    (Atomic.get position_table)
+;;
+
 (** Marks a full position snapshot as received without changing the stored positions. Used
     when the venue's frame omits [assetPositions] on a flat account. *)
 let mark_positions_updated ~exchange ~updated_at =

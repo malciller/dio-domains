@@ -145,6 +145,9 @@ type balance =
   ; asks : level list
   ; sell_orders : order list
   ; sell_count : int
+  (** A perp leg whose asset no longer runs a grid: a disabled ladder's short and its
+      resting close still live on the venue, so the balance row renders them. *)
+  ; perp : perp option
   }
 
 type fill =
@@ -438,6 +441,10 @@ let parse_balance j =
   ; sell_count =
       (let sc = j |?> "sell_count" |> to_int_d 0 in
        if sc > 0 then sc else List.length sell_orders)
+  ; perp =
+      (match j |?> "perp" with
+       | `Assoc _ as p -> Some (parse_perp p)
+       | _ -> None)
   }
 ;;
 
