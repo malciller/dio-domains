@@ -28,6 +28,7 @@ let book_update_events = [ "book_update", [] ]
     environment variables, and dotenv has not run when this module is loaded. A mutex
     memo, not [Lazy.force], because domains may race the first allocation. *)
 let cpu_alloc_mutex = Mutex.create ()
+
 let cpu_alloc_cell : (unit -> int) option ref = ref None
 
 let get_cpu_allocator () =
@@ -891,6 +892,9 @@ type overlay_instance_rt =
   ; oir_save_names : string array
   ; oir_save_values : Dio_strategies.Strategy_expr.value array
   ; oir_reservation : Aux_services.reservation option
+  (** Fresh (unlatched) affordability of the owner grid's next buy, resolved once at
+      spawn. One [Atomic.get] per cycle; [None] when the owner runs no grid. *)
+  ; oir_parent_funding : bool Atomic.t option
   }
 
 (** State and platform reads for an instance. A live instance keeps the state the compiled
@@ -1204,7 +1208,25 @@ let load_overlay_instances ~(owner : trading_config) ~(all_trading : trading_con
            zero share without touching the pool. *)
         let reservation =
           if List.mem "flow_short" oi.oi_capabilities
-          then
+          then (
+            (* Resting sells on the hedge's own venue fund the short from the same quote
+               balance. A split-venue pair has no such cash flow: full reserve. *)
+            let sells =
+              if String.equal oi.oi_owner_exchange oi.oi_exchange
+              then (
+                match
+                  Dio_strategies.Strategy_venue.get_exchange_module oi.oi_exchange
+                with
+                | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
+                  let owner_symbol = oi.oi_owner_symbol in
+                  Some
+                    ( owner_symbol
+                    , fun () ->
+                        try Ex.get_open_orders_generation ~symbol:owner_symbol with
+                        | _ -> -1 )
+                | None -> None)
+              else None
+            in
             Some
               (Aux_services.register_reservation
                  ~exchange:oi.oi_exchange
@@ -1216,7 +1238,18 @@ let load_overlay_instances ~(owner : trading_config) ~(all_trading : trading_con
                  ~maintenance
                  ~free:(quote_free ())
                  ~target:(Float.max 0.0 (restored_float "short_base_target"))
-                 ~pending:(Float.max 0.0 (restored_float "pending_short_base")))
+                 ~pending:(Float.max 0.0 (restored_float "pending_short_base"))
+                 ~sells))
+          else None
+        in
+        (* Resolved once so the stand-in short reads one bool per cycle, no key hashing. *)
+        let parent_funding =
+          if List.mem "flow_short" oi.oi_capabilities
+          then
+            Some
+              (Dio_strategies.Strategy_capital_plan.funding_atomic
+                 ~exchange:oi.oi_owner_exchange
+                 ~symbol:oi.oi_owner_symbol)
           else None
         in
         let save_names =
@@ -1263,6 +1296,7 @@ let load_overlay_instances ~(owner : trading_config) ~(all_trading : trading_con
           ; oir_save_names = save_names
           ; oir_save_values = save_values
           ; oir_reservation = reservation
+          ; oir_parent_funding = parent_funding
           ; oir_profs =
               (get_overlay_profiler
                  ~owner_exchange:oi.oi_owner_exchange
@@ -2316,9 +2350,9 @@ let asset_domain_worker
       | [] -> false
       | _ -> true
     in
-    (* Reused scratch for the overlay pass's latency accounting. These refs and arrays were
-       allocated on every pass; the domain evaluates its overlay instances sequentially, so
-       one set per domain is enough. *)
+    (* Reused scratch for the overlay pass's latency accounting. These refs and arrays
+       were allocated on every pass; the domain evaluates its overlay instances
+       sequentially, so one set per domain is enough. *)
     let scratch_facts_ns = ref 0 in
     let scratch_fseg = ref [||] in
     let scratch_fae = ref [||] in
@@ -2450,6 +2484,11 @@ let asset_domain_worker
           | Some s -> s.capital_low, s.exposure_high
           | None -> false, false
         in
+        (* Fresh, unlatched: a close hands its margin back to the grid. *)
+        ctx.cg_parent_fundable
+        <- (match ov.oir_parent_funding with
+            | Some atomic -> Atomic.get atomic
+            | None -> false);
         let was_unfunded = ctx.cg_parent_unfunded in
         ctx.cg_parent_unfunded
         <- Exposure.parent_unfunded
@@ -2569,10 +2608,10 @@ let asset_domain_worker
             (* BOOK is the market-facts read that starts the pass, not the pass itself. *)
             let facts = !facts_ns in
             if facts > 0 then Latency_profiler.record_ns profs.prof_ob facts;
-            (* One span per event stage. The compiled call was also recorded to
-               STRATEGY inside the pass, so every event booked two different spans into
-               the same column and the median meant neither. The whole pass (minus the
-               leading facts read) is the stage. *)
+            (* One span per event stage. The compiled call was also recorded to STRATEGY
+               inside the pass, so every event booked two different spans into the same
+               column and the median meant neither. The whole pass (minus the leading
+               facts read) is the stage. *)
             let prof =
               match event_name with
               | "filled" -> profs.prof_exec
@@ -6311,4 +6350,15 @@ let stop_all_domains () =
     Logging.warn
       ~section
       "Skipping final persistence flush: a domain did not stop within 10s"
+;;
+
+(* Strategies cannot see the overlay pool; publish the uncapped requirement and the
+   release price so the capital-low log can forecast a resume. *)
+let () =
+  Dio_strategies.Strategy_capital_plan.set_overlay_required (fun exchange ->
+    try Overlay_reserve.required_net ~exchange with
+    | _ -> Float.nan);
+  Dio_strategies.Strategy_capital_plan.set_overlay_release (fun exchange budget ->
+    try Aux_services.overlay_release_price ~exchange ~budget with
+    | _ -> None)
 ;;

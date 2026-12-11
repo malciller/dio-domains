@@ -207,7 +207,7 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
         (fun () ->
           let on_failure reason = set_state hl_ws_conn (Failed reason) in
           let on_heartbeat () = update_data_heartbeat hl_ws_conn in
-          let on_connected () =
+          let on_connected ~still_current () =
             let wallet =
               Sys.getenv_opt "HYPERLIQUID_WALLET_ADDRESS" |> Option.value ~default:""
             in
@@ -228,7 +228,9 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
               Hyperliquid.Ws.subscribe_to_feeds ~symbols:hyperliquid_symbols ~wallet
               >>= fun () -> Hyperliquid.Module.fetch_open_orders_ws ())
             >>= fun () ->
-            set_state hl_ws_conn Connected;
+            (* A superseded handshake must not report the replacement healthy: its
+               subscriptions landed on a socket this wave no longer owns. *)
+            if still_current () then set_state hl_ws_conn Connected;
             (* Long-lived position poller: not part of the readiness bound. *)
             Lwt.async (fun () ->
               Hyperliquid.Dex_positions.start

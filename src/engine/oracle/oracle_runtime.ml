@@ -1514,6 +1514,10 @@ let run_account_pass
       =
       ref []
     in
+    (* Priority walk for the execution-side capital-low log. Collected with the same need
+       and resting flag the allocation above uses, so the advertised resume threshold
+       matches the money the seniors actually claim. *)
+    let plan_slots : Dio_strategies.Strategy_capital_plan.slot list ref = ref [] in
     List.iter
       (fun ( (t : Oracle_tasks.task)
            , (resting_buy, committed_buy, resting_sell)
@@ -1825,9 +1829,19 @@ let run_account_pass
               in
               record_asset_latency t.symbol (span_from t_asset) (fun () ->
                 if d.active then "active" else "inactive");
+              plan_slots
+              := { Dio_strategies.Strategy_capital_plan.symbol = t.symbol
+                 ; priority = Hashtbl.find priority_of_key key
+                 ; need_quote = need
+                 ; resting_buy
+                 }
+                 :: !plan_slots;
               built := (t, d, need, current, Some o) :: !built))
       task_rows;
     let built_rev = List.rev !built in
+    Dio_strategies.Strategy_capital_plan.publish
+      ~exchange:account.a_exchange
+      (List.rev !plan_slots);
     let global_index (lt : Oracle_tasks.task) =
       let rec pos (k : int) (l : Oracle_tasks.task list) : int =
         match l with

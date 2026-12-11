@@ -26,6 +26,9 @@ type reserve_input =
   ; mutable free : float
   ; mutable positions_at : float
   ; mutable margin_at : float
+  (** Owner spot open-orders generation. Resting sells hold base, not quote, so no field
+      above moves when a rung is cancelled: without this the share keeps crediting it. *)
+  ; mutable sells_at : int
   }
 
 type reservation =
@@ -38,6 +41,9 @@ type reservation =
   ; maintenance : float
   ; input : reserve_input
   ; share : float Atomic.t
+  (** [(owner spot symbol, generation reader)] on a same-venue pair, whose sells fund the
+      short from the same balance. [None] on a split venue: no such cash flow. *)
+  ; sells : (string * (unit -> int)) option
   }
 
 let reservations : reservation list Atomic.t = Atomic.make []
@@ -69,12 +75,20 @@ let generations ~exchange =
 let publish_share r ~target ~pending ~free =
   let i = r.input in
   let positions_at, margin_at = generations ~exchange:r.exchange in
+  let sells_at =
+    match r.sells with
+    | Some (_, gen) ->
+      (try gen () with
+       | _ -> -1)
+    | None -> -2
+  in
   if not
        (same_float i.target target
         && same_float i.pending pending
         && same_float i.free free
         && same_float i.positions_at positions_at
-        && same_float i.margin_at margin_at)
+        && same_float i.margin_at margin_at
+        && i.sells_at = sells_at)
   then (
     Mutex.lock reserve_mutex;
     i.target <- target;
@@ -82,34 +96,25 @@ let publish_share r ~target ~pending ~free =
     i.free <- free;
     i.positions_at <- positions_at;
     i.margin_at <- margin_at;
+    i.sells_at <- sells_at;
     Atomic.incr reserve_epoch;
     Condition.signal reserve_wake;
     Mutex.unlock reserve_mutex);
   Atomic.get r.share
 ;;
 
-let compute_reservation r ~target ~pending ~free =
-  let now = Unix.gettimeofday () in
-  let exchange = r.exchange in
+(** Requirement of one reservation book at a hypothetical mark. [None] when the book has
+    no size, no usable mark, or no leverage. [mark_override] lets the release forecast
+    price the same book at a lower mark without touching the live diag. [sells_cache] is
+    shared across a price solve so the order book is walked once, not per step. *)
+let requirement_at ?sells_cache r ~target ~pending ~mark_override =
   let key = r.key in
-  let publish_zero () =
-    Overlay_reserve.update_diag
-      { Overlay_reserve.dg_key = r.diag_key
-      ; dg_exchange = exchange
-      ; dg_at = Overlay_reserve.live_at
-      ; dg_gross = 0.0
-      ; dg_sells = 0.0
-      ; dg_required = 0.0
-      ; dg_margin = 0.0
-      };
-    0.0
-  in
   let funding_mark =
     match Dio_exchange.Market_context.get_funding_key key with
     | Some f when f.mark > 0.0 -> f.mark
     | _ -> 0.0
   in
-  let open_short, entry, mark =
+  let open_short, entry, live_mark =
     match Overlay_reserve.pos_leg_key ~coin:r.coin ~key with
     | Some leg ->
       ( Float.max 0.0 (-.leg.Overlay_reserve.qty)
@@ -119,11 +124,12 @@ let compute_reservation r ~target ~pending ~free =
       , leg.Overlay_reserve.mark )
     | None -> 0.0, funding_mark, funding_mark
   in
+  let mark = Option.value mark_override ~default:live_mark in
   let total_qty =
     if open_short > 1e-9 || pending > 1e-9 then open_short +. pending else target
   in
   if total_qty <= 1e-9 || mark <= 0.0
-  then publish_zero ()
+  then None
   else (
     let position = Dio_exchange.Market_context.get_position_key key in
     let position_leverage =
@@ -135,7 +141,7 @@ let compute_reservation r ~target ~pending ~free =
       if position_leverage > 0.0
       then position_leverage
       else (
-        match Dio_exchange.Exchange_intf.Registry.get_market_context exchange with
+        match Dio_exchange.Exchange_intf.Registry.get_market_context r.exchange with
         | Some (module Mc : Dio_exchange.Exchange_intf.Market_context.S) ->
           (match Mc.get_risk ~coin:r.coin with
            | Some { Dio_exchange.Exchange_intf.Market_context.max_leverage = Some l; _ }
@@ -144,7 +150,7 @@ let compute_reservation r ~target ~pending ~free =
         | None -> 0.0)
     in
     if leverage <= 0.0
-    then publish_zero ()
+    then None
     else (
       let target_leg : Overlay_reserve.leg =
         { qty = -.total_qty
@@ -152,6 +158,26 @@ let compute_reservation r ~target ~pending ~free =
         ; mark
         ; maintenance = r.maintenance
         }
+      in
+      (* Mirrors [compute_requirement]'s prices at a zero trail: top is max(mark, entry)
+         and stress is that lifted by [stress] percent. Sells below each fund the matching
+         leg. *)
+      let p_top = if mark > target_leg.entry then mark else target_leg.entry in
+      let stress_price = (1.0 +. (r.stress /. 100.0)) *. p_top in
+      let sells_top, sells_stress =
+        match r.sells with
+        | None -> 0.0, 0.0
+        | Some (sell_symbol, _) ->
+          (try
+             Overlay_inventory.open_sell_proceeds_below2
+               ?cache:sells_cache
+               ~exchange:r.exchange
+               ~symbol:sell_symbol
+               ~price_a:p_top
+               ~price_b:stress_price
+               ()
+           with
+           | _ -> 0.0, 0.0)
       in
       let req =
         Overlay_reserve.compute_requirement
@@ -164,14 +190,8 @@ let compute_reservation r ~target ~pending ~free =
           ~next_add:0.0
           ~rungs:0
           ~add_growth:1.0
-          ~sells_top:0.0
-          ~sells_stress:0.0
-      in
-      let margin = Dio_exchange.Market_context.get_margin ~exchange in
-      let account_margin_used =
-        match margin with
-        | Some m -> m.margin_used
-        | None -> nan
+          ~sells_top
+          ~sells_stress
       in
       let position_margin_used =
         match position with
@@ -181,39 +201,66 @@ let compute_reservation r ~target ~pending ~free =
       if not
            (Float.is_finite req.Overlay_reserve.rq_gross
             && Float.is_finite req.Overlay_reserve.rq_required)
-      then publish_zero ()
-      else (
-        Overlay_reserve.update_diag
-          { Overlay_reserve.dg_key = r.diag_key
-          ; dg_exchange = exchange
-          ; dg_at = Overlay_reserve.live_at
-          ; dg_gross = req.Overlay_reserve.rq_gross
-          ; dg_sells = 0.0
-          ; dg_required = req.Overlay_reserve.rq_required
-          ; dg_margin = position_margin_used
-          };
-        if not (Float.is_finite free)
-        then 0.0
-        else (
-          let own_share =
-            if Float.is_finite req.Overlay_reserve.rq_required
-            then
-              Float.min
-                free
-                (Float.max 0.0 (req.Overlay_reserve.rq_required -. position_margin_used))
-            else 0.0
-          in
-          let pool =
-            Overlay_reserve.pool_for
-              ~exchange
-              ~now
-              ~max_age:180.0
-              ~margin_used:account_margin_used
-              ~free
-          in
-          if pool.Overlay_reserve.pl_count >= r.expected
-          then Overlay_reserve.allocation pool ~gross:req.Overlay_reserve.rq_gross
-          else own_share))))
+      then None
+      else
+        Some
+          ( req.Overlay_reserve.rq_required
+          , req.Overlay_reserve.rq_gross
+          , position_margin_used
+          , live_mark
+          , req.Overlay_reserve.rq_sells_applied )))
+;;
+
+let compute_reservation r ~target ~pending ~free =
+  let now = Unix.gettimeofday () in
+  let exchange = r.exchange in
+  let publish_zero () =
+    Overlay_reserve.update_diag
+      { Overlay_reserve.dg_key = r.diag_key
+      ; dg_exchange = exchange
+      ; dg_at = Overlay_reserve.live_at
+      ; dg_gross = 0.0
+      ; dg_sells = 0.0
+      ; dg_required = 0.0
+      ; dg_margin = 0.0
+      };
+    0.0
+  in
+  match requirement_at r ~target ~pending ~mark_override:None with
+  | None -> publish_zero ()
+  | Some (required, gross, position_margin_used, _mark, sells_applied) ->
+    Overlay_reserve.update_diag
+      { Overlay_reserve.dg_key = r.diag_key
+      ; dg_exchange = exchange
+      ; dg_at = Overlay_reserve.live_at
+      ; dg_gross = gross
+      ; dg_sells = sells_applied
+      ; dg_required = required
+      ; dg_margin = position_margin_used
+      };
+    if not (Float.is_finite free)
+    then 0.0
+    else (
+      let own_share = Float.min free (Float.max 0.0 (required -. position_margin_used)) in
+      let account_margin_used =
+        match Dio_exchange.Market_context.get_margin ~exchange with
+        | Some m -> m.margin_used
+        | None -> nan
+      in
+      let pool =
+        Overlay_reserve.pool_for
+          ~exchange
+          ~now
+          ~max_age:180.0
+          ~margin_used:account_margin_used
+          ~free
+      in
+      (* The pool splits by [gross], but a book whose resting sells already pay for its
+         loss has a [required] well under its gross. Never hold more than the net need:
+         the surplus stays with the grids instead of being claimed by a covered book. *)
+      if pool.Overlay_reserve.pl_count >= r.expected
+      then Float.min own_share (Overlay_reserve.allocation pool ~gross)
+      else own_share)
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -308,6 +355,27 @@ let controller_sells r (i : controller_input) =
     r.ctl_legs
 ;;
 
+(** Same sum without touching the shared cache: the release forecast runs on a trading
+    domain, and refreshing that cache here would race the reserve worker's own reads. *)
+let controller_sells_uncached r (i : controller_input) =
+  List.fold_left
+    (fun (a, b) (l : Config.overlay_leg) ->
+      if Config.is_hyperliquid l.ol_exchange
+      then (
+        let x, y =
+          Overlay_inventory.open_sell_proceeds_below2
+            ~exchange:l.ol_exchange
+            ~symbol:l.ol_symbol
+            ~price_a:i.p_top_guess
+            ~price_b:i.stress_price
+            ()
+        in
+        a +. x, b +. y)
+      else a, b)
+    (0.0, 0.0)
+    r.ctl_legs
+;;
+
 let share_of_input r (i : controller_input) =
   let sells_top, sells_stress = controller_sells r i in
   let free =
@@ -357,8 +425,13 @@ let share_of_input r (i : controller_input) =
         ~margin_used:i.account_margin
         ~free
     in
+    (* Split by [gross], then capped at the book's own net need: a controller whose
+       resting sells already cover its loss must not claim a gross-sized share. *)
     if pool.Overlay_reserve.pl_count >= r.ctl_expected
-    then Overlay_reserve.allocation pool ~gross:req.Overlay_reserve.rq_gross
+    then
+      Float.min
+        own_share
+        (Overlay_reserve.allocation pool ~gross:req.Overlay_reserve.rq_gross)
     else own_share)
 ;;
 
@@ -442,6 +515,185 @@ let publish_controller
     Atomic.set r.ctl_share share;
     share)
   else Atomic.get r.ctl_share
+;;
+
+(** One overlay book's requirement as a function of its coin's mark. [rb_now] is the
+    requirement at the live mark. *)
+type release_book =
+  { rb_coin : string
+  ; rb_mark : float
+  ; rb_now : float
+  ; rb_required_at : float -> float
+  }
+
+let reservation_release_book r =
+  (* One order-book walk for the whole solve: [required_at] runs ~40 times. *)
+  let sells_cache = Overlay_inventory.create_open_sell_cache () in
+  match
+    requirement_at
+      ~sells_cache
+      r
+      ~target:r.input.target
+      ~pending:r.input.pending
+      ~mark_override:None
+  with
+  | Some (required, _, _, mark, _) when mark > 0.0 && Float.is_finite required ->
+    let required_at p =
+      match
+        requirement_at
+          ~sells_cache
+          r
+          ~target:r.input.target
+          ~pending:r.input.pending
+          ~mark_override:(Some p)
+      with
+      | Some (q, _, _, _, _) -> q
+      | None -> required
+    in
+    Some
+      { rb_coin = r.coin
+      ; rb_mark = mark
+      ; rb_now = required
+      ; rb_required_at = required_at
+      }
+  | _ -> None
+;;
+
+let controller_release_book r =
+  let i = r.ctl_input in
+  if i.target_mark <= 0.0
+  then None
+  else (
+    let coin =
+      match String.rindex_opt r.ctl_diag_key '|' with
+      | Some k ->
+        Overlay_reserve.base_coin_of_symbol
+          (String.sub r.ctl_diag_key (k + 1) (String.length r.ctl_diag_key - k - 1))
+      | None -> r.ctl_diag_key
+    in
+    let sells_top, sells_stress = controller_sells_uncached r i in
+    let required_at p =
+      if p <= 0.0
+      then 0.0
+      else (
+        let scale = p /. i.target_mark in
+        let i' =
+          { i with
+            target_mark = p
+          ; stress_price = i.stress_price *. scale
+          ; p_top_guess = i.p_top_guess *. scale
+          }
+        in
+        let req = requirement_of_input i' ~sells_top ~sells_stress in
+        if Float.is_finite req.Overlay_reserve.rq_required
+        then req.Overlay_reserve.rq_required
+        else 0.0)
+    in
+    let now = required_at i.target_mark in
+    if Float.is_finite now && now > 1e-9
+    then
+      Some
+        { rb_coin = coin
+        ; rb_mark = i.target_mark
+        ; rb_now = now
+        ; rb_required_at = required_at
+        }
+    else None)
+;;
+
+(** Mark at which each coin's overlay requirement falls to [budget], so grids see capital
+    again. Other coins held at live marks: an estimate. [None] when no decline suffices. *)
+let overlay_release_price ~exchange ~budget =
+  if budget <= 0.0 || not (Float.is_finite budget)
+  then None
+  else (
+    let live =
+      Atomic.get reservations
+      |> List.filter (fun r -> String.equal r.exchange exchange)
+      |> List.filter_map reservation_release_book
+    in
+    let controlled =
+      Atomic.get controller_reservations
+      |> List.filter (fun r -> String.equal r.ctl_exchange exchange)
+      |> List.filter_map controller_release_book
+    in
+    let books = live @ controlled in
+    if books = []
+    then None
+    else (
+      let diags =
+        Overlay_reserve.diag_snapshot ~exchange ~now:(Unix.gettimeofday ()) ~max_age:180.0
+      in
+      let total_now =
+        let computed =
+          List.fold_left (fun acc b -> acc +. Float.max 0.0 b.rb_now) 0.0 books
+        in
+        let diag_total =
+          List.fold_left (fun acc d -> acc +. d.Overlay_reserve.dg_required) 0.0 diags
+        in
+        if Float.is_finite diag_total && diag_total > computed
+        then diag_total
+        else computed
+      in
+      let margin_used =
+        match Dio_exchange.Market_context.get_margin ~exchange with
+        | Some m when Float.is_finite m.margin_used -> m.margin_used
+        | _ -> List.fold_left (fun acc d -> acc +. d.Overlay_reserve.dg_margin) 0.0 diags
+      in
+      let groups : (string, float * float * (float -> float) list) Hashtbl.t =
+        Hashtbl.create 8
+      in
+      List.iter
+        (fun b ->
+          let k = String.uppercase_ascii b.rb_coin in
+          match Hashtbl.find_opt groups k with
+          | Some (mark, now, fns) ->
+            Hashtbl.replace
+              groups
+              k
+              (mark, now +. Float.max 0.0 b.rb_now, b.rb_required_at :: fns)
+          | None ->
+            Hashtbl.replace
+              groups
+              k
+              (b.rb_mark, Float.max 0.0 b.rb_now, [ b.rb_required_at ]))
+        books;
+      let candidates =
+        Hashtbl.fold
+          (fun coin (mark, now, fns) acc -> (coin, mark, now, fns) :: acc)
+          groups
+          []
+        |> List.sort (fun (_, _, a, _) (_, _, b, _) -> compare b a)
+      in
+      let solve (coin, mark, now, fns) =
+        if now <= 1e-9 || mark <= 0.0
+        then None
+        else (
+          let others = Float.max 0.0 (total_now -. now) in
+          let cap = budget +. margin_used -. others in
+          let required_at p = List.fold_left (fun acc f -> acc +. f p) 0.0 fns in
+          (* Next to zero, the ladder entry keeps the requirement at its floor; a floor
+             above [cap] means no price decline can release enough. *)
+          let floor_price = 1e-6 in
+          if now <= cap +. 1e-9 || required_at floor_price > cap +. 1e-9
+          then None
+          else (
+            let lo = ref floor_price in
+            let hi = ref mark in
+            for _ = 1 to 40 do
+              let mid = 0.5 *. (!lo +. !hi) in
+              if required_at mid <= cap +. 1e-9 then lo := mid else hi := mid
+            done;
+            Some (coin, !lo)))
+      in
+      let rec first = function
+        | [] -> None
+        | g :: rest ->
+          (match solve g with
+           | Some hit -> Some hit
+           | None -> first rest)
+      in
+      first candidates))
 ;;
 
 (** Sleeps until an input moves. A pass that changes the pool recomputes every book once
@@ -529,6 +781,7 @@ let register_reservation
   ~free
   ~target
   ~pending
+  ~sells
   =
   let r =
     { exchange
@@ -538,8 +791,10 @@ let register_reservation
     ; expected
     ; stress
     ; maintenance
-    ; input = { target; pending; free; positions_at = -1.0; margin_at = -1.0 }
+    ; input =
+        { target; pending; free; positions_at = -1.0; margin_at = -1.0; sells_at = -2 }
     ; share = Atomic.make 0.0
+    ; sells
     }
   in
   (* One inline pass so a restart with a live short does not open its first cycle with a

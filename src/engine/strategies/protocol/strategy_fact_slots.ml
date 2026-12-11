@@ -107,6 +107,10 @@ let reserve_share = platform "reserve_share"
     is that buy's base size, which the fallback holds as a short. *)
 let parent_unfunded = platform "parent_unfunded"
 
+(** Fresh (unlatched) affordability of the parent grid's next buy. True means the stand-in
+    short must yield. *)
+let parent_fundable = platform "parent_fundable"
+
 let parent_order_qty = platform "parent_order_qty"
 
 (** The owner grid's configured [strategy.qty] in base units, fixed at spawn. The paused

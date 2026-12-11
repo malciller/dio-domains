@@ -145,8 +145,8 @@ let param_kind = function
 
 (** Event fields whose runtime value is a string. The emitters in Domain_spawner build
     every lifecycle event from this set; typing any of them as a float made
-    [fill_env_resolved] coerce a [V_string] to 0.0, so a file reading
-    [\$event.order_id] always saw zero. *)
+    [fill_env_resolved] coerce a [V_string] to 0.0, so a file reading [\$event.order_id]
+    always saw zero. *)
 let event_string_keys =
   [ "order_id"; "new_order_id"; "side"; "market"; "reason"; "cl_ord_id"; "kind" ]
 ;;
@@ -163,6 +163,7 @@ let platform_string_keys = [ "symbol"; "base_coin" ]
 
 let platform_bool_keys =
   [ "parent_unfunded"
+  ; "parent_fundable"
   ; "perp_valid"
   ; "funding_valid"
   ; "buy_capital_low"
@@ -330,7 +331,11 @@ let compile_action ?locals layout ~kind_of ~state_kinds (a : Strategy_file.actio
        defaults there, so a minimal valid file must compile too; [find_arg] on an optional
        argument rejected it. A zero compiled price means "market" to the executor. *)
     let opt name = List.assoc_opt name a.a_args in
-    let market = match opt "market" with Some j -> json_string j | None -> "spot" in
+    let market =
+      match opt "market" with
+      | Some j -> json_string j
+      | None -> "spot"
+    in
     let side = json_string (find_arg a.a_args "side") in
     let qty = compile_num ?locals layout ~kind_of (find_arg a.a_args "qty") in
     let price =
@@ -338,9 +343,15 @@ let compile_action ?locals layout ~kind_of ~state_kinds (a : Strategy_file.actio
       | Some j -> compile_num ?locals layout ~kind_of j
       | None -> Strategy_ir.Float (fun _ -> 0.0)
     in
-    let tif = match opt "tif" with Some j -> json_string j | None -> "GTC" in
+    let tif =
+      match opt "tif" with
+      | Some j -> json_string j
+      | None -> "GTC"
+    in
     let reduce_only =
-      match opt "reduce_only" with Some j -> json_bool j | None -> false
+      match opt "reduce_only" with
+      | Some j -> json_bool j
+      | None -> false
     in
     (* Evaluated per pass: a reference like \$platform.symbol must interpolate, and a
        literal must not be stored with its reference text. *)
@@ -698,8 +709,8 @@ let resolve program =
 (** Pull the runtime's state back into the compiled env. An engine phase writes state
     through the runtime, so the compiled pass must read it back or a later guard would
     decide on the value from before the phase. Walks only the program's state slots: the
-    previous version walked every resolved slot (params, facts, event fields) and filtered,
-    on every phase boundary. *)
+    previous version walked every resolved slot (params, facts, event fields) and
+    filtered, on every phase boundary. *)
 let fill_state_slots program rt env =
   Array.iter
     (fun (slot, kind, index) ->

@@ -33,6 +33,11 @@
  (libraries dio.strategies alcotest))
 
 (test
+ (name test_capital_plan)
+ (modules test_capital_plan)
+ (libraries dio.strategies alcotest))
+
+(test
  (name test_hot_path_invariants)
  (modules test_hot_path_invariants)
  (libraries dio.strategies dio.engine alcotest))

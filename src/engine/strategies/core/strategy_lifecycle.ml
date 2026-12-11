@@ -693,6 +693,90 @@ let capital_low_venue_figures ~(asset : trading_config) =
   , overlay_reserved_quote ~exchange:asset.exchange )
 ;;
 
+(** Priority threshold and break-even for a capital-low log. [overlay_required] is the
+    uncapped requirement: the pool is capped at free quote, so the visible reservation
+    understates what must be released. [own_need]/[lot_qty] add the price at which the buy
+    fits. Empty when the oracle has published no fresh plan. *)
+let capital_resume_note
+  ~(asset : trading_config)
+  ~own_need
+  ~lot_qty
+  ~venue_quote
+  ~overlay_reserved
+  ~grid_reserved
+  =
+  match
+    Strategy_capital_plan.resume ~exchange:asset.exchange ~symbol:asset.symbol ~own_need
+  with
+  | None -> ""
+  | Some r ->
+    let ahead =
+      List.filter (fun (s : Strategy_capital_plan.slot) -> not s.resting_buy) r.ahead
+      |> List.map (fun (s : Strategy_capital_plan.slot) ->
+        Printf.sprintf "%s %.2f" s.symbol s.need_quote)
+    in
+    let composition =
+      match ahead with
+      | [] -> Printf.sprintf "this %.2f" own_need
+      | l -> Printf.sprintf "%s + this %.2f" (String.concat " + " l) own_need
+    in
+    let overlay_required =
+      Strategy_capital_plan.overlay_required ~exchange:asset.exchange
+    in
+    let absorbed =
+      if Float.is_finite overlay_required && overlay_required > overlay_reserved
+      then overlay_required
+      else overlay_reserved
+    in
+    let break_even =
+      if not (Float.is_finite venue_quote)
+      then ""
+      else (
+        let venue_needed = r.threshold +. absorbed +. grid_reserved in
+        let shortfall = venue_needed -. venue_quote in
+        if shortfall <= 1e-9
+        then ""
+        else
+          Printf.sprintf
+            "; needs venue quote +%.2f (to %.2f; overlay absorbs %.2f)"
+            shortfall
+            venue_needed
+            absorbed)
+    in
+    (* Cheaper asset, smaller lot cost; the overlay claim is spent first. *)
+    let senior_need = r.threshold -. own_need in
+    let price_note =
+      if lot_qty <= 0.0 || not (Float.is_finite venue_quote)
+      then ""
+      else (
+        let headroom = venue_quote -. absorbed -. grid_reserved -. senior_need in
+        if headroom > 1e-9
+        then Printf.sprintf "; or price <= %.6g" (headroom /. lot_qty)
+        else "")
+    in
+    (* Requirement the pool may keep while still leaving this buy funded. Held against
+       live marks of the other books, so an estimate. *)
+    let release_note =
+      let budget = venue_quote -. r.threshold -. grid_reserved in
+      if (not (Float.is_finite budget)) || budget <= 0.0
+      then ""
+      else (
+        match Strategy_capital_plan.overlay_release ~exchange:asset.exchange ~budget with
+        | Some (release_coin, price) when Float.is_finite price && price > 0.0 ->
+          Printf.sprintf "; or overlay short %s <= %.6g" release_coin price
+        | _ -> "")
+    in
+    Printf.sprintf
+      "; resume at %.2f free quote (priority %d/%d: %s%s%s%s)"
+      r.threshold
+      r.rank
+      r.total
+      composition
+      break_even
+      price_note
+      release_note
+;;
+
 (** Evaluates capital (quote) balance recovery and clears capital_low flag. *)
 let evaluate_capital_low_recovery
   ~state
@@ -710,6 +794,23 @@ let evaluate_capital_low_recovery
     let quote_needed_fast = if price_known then current_price *. qty_f else 0.0 in
     let total_reserved = get_total_reserved_quote state in
     let available_quote = quote_bal -. total_reserved in
+    (* The overlay's own claim is added back: its release can land after this cycle, and
+       the stand-in must not re-seed against a grid that is one release from trading. *)
+    let funded =
+      price_known
+      && available_quote +. overlay_reserved_quote ~exchange:asset.exchange
+         >= quote_needed_fast
+    in
+    (match state.funding_atomic with
+     | Some atomic -> Strategy_capital_plan.publish_funded atomic funded
+     | None ->
+       let atomic =
+         Strategy_capital_plan.funding_atomic
+           ~exchange:asset.exchange
+           ~symbol:asset.symbol
+       in
+       state.funding_atomic <- Some atomic;
+       Strategy_capital_plan.publish_funded atomic funded);
     if state.capital_low && state.capital_low_at_balance < 0.0
     then state.capital_low_at_balance <- quote_bal;
     (* Recovery is affordability-based, matching the replay model (Grid_core clears once
@@ -730,12 +831,19 @@ let evaluate_capital_low_recovery
         let venue_quote, overlay_reserved = capital_low_venue_figures ~asset in
         Logging.info_f
           ~section
-          "Capital still low for %s (available %.2f, need %.2f; venue quote %.2f, \
+          "Capital still low for %s (available %.2f, need %.2f%s; venue quote %.2f, \
            overlays reserved %.2f, grids reserved %.2f, at_balance %.2f) - buy placement \
            paused"
           asset.symbol
           available_quote
           quote_needed_fast
+          (capital_resume_note
+             ~asset
+             ~own_need:quote_needed_fast
+             ~lot_qty
+             ~venue_quote
+             ~overlay_reserved
+             ~grid_reserved:total_reserved)
           venue_quote
           overlay_reserved
           total_reserved
@@ -776,11 +884,18 @@ let evaluate_capital_low_recovery
       let venue_quote, overlay_reserved = capital_low_venue_figures ~asset in
       Logging.warn_f
         ~section
-        "Capital low for %s (available %.2f, need %.2f; venue quote %.2f, overlays \
+        "Capital low for %s (available %.2f, need %.2f%s; venue quote %.2f, overlays \
          reserved %.2f, grids reserved %.2f) - buy placement paused"
         asset.symbol
         available_quote
         quote_needed_fast
+        (capital_resume_note
+           ~asset
+           ~own_need:quote_needed_fast
+           ~lot_qty
+           ~venue_quote
+           ~overlay_reserved
+           ~grid_reserved:total_reserved)
         venue_quote
         overlay_reserved
         total_reserved))

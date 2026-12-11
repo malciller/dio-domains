@@ -520,6 +520,9 @@ type strategy_state =
          not floored at [cached_venue_min_qty] (accrual sells sell_mult x qty and residual
          inventory size below it legitimately). *)
   ; mutable exchange_reserved_atomic : float Atomic.t option
+  (** Fresh, unlatched affordability of this grid's next buy, for its short overlay.
+      Resolved once from {!Strategy_capital_plan.funding_atomic}. *)
+  ; mutable funding_atomic : bool Atomic.t option
   ; processed_fills : (string, unit) Hashtbl.t
   ; processed_fills_queue : string Queue.t
   ; mutable applied_fill_ids : string list
@@ -876,6 +879,7 @@ let rec get_strategy_state asset_symbol =
       ; cached_venue_min_qty = 1.0
       ; cached_venue_min_notional = 0.0
       ; exchange_reserved_atomic = None
+      ; funding_atomic = None
       ; processed_fills
       ; processed_fills_queue
       ; applied_fill_ids = persisted_applied_fill_ids

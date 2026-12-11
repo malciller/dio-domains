@@ -321,6 +321,21 @@ let pool_of ~margin_used ~free diags =
   }
 ;;
 
+(** Account overlay requirement net of posted margin: the free quote the pool absorbs
+    before a grid sees any capital. Uncapped by the current balance, unlike
+    [pool_of.pl_reserve], so a caller can forecast the quote level at which grids resume. *)
+let required_net ~exchange =
+  let now = Unix.gettimeofday () in
+  let diags = diag_snapshot ~exchange ~now ~max_age:180.0 in
+  let required = List.fold_left (fun acc d -> acc +. d.dg_required) 0.0 diags in
+  let margin_used =
+    match Dio_exchange.Market_context.get_margin ~exchange with
+    | Some m when Float.is_finite m.margin_used -> m.margin_used
+    | _ -> List.fold_left (fun acc d -> acc +. d.dg_margin) 0.0 diags
+  in
+  Float.max 0.0 (required -. margin_used)
+;;
+
 (** Split the account reserve in proportion to gross requirement; shares sum to
     [pl_reserve]. *)
 let allocation (p : pool) ~gross =

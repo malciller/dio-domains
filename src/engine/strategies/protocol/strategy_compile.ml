@@ -95,6 +95,7 @@ let known_platform_caps =
   ; "min_order_base"
   ; "reserve_share"
   ; "parent_unfunded"
+  ; "parent_fundable"
   ; "parent_order_qty"
   ; "parent_config_qty"
   ; "parent_config_min_mult"

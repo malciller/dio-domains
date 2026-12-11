@@ -36,6 +36,9 @@ type ctx =
   (** Parent grid cannot place its next buy. Oracle INACTIVE, the parent's local
       capital_low latch, and the parent's max-exposure halt all feed the same fallback. *)
   ; mutable cg_parent_unfunded : bool
+  (** Fresh (unlatched) affordability of the parent's next buy; the stand-in short is
+      gated on it, so a released margin goes back to the grid. *)
+  ; mutable cg_parent_fundable : bool
   (** Oracle verdict cached per publish generation; local parent flags are read every
       overlay pass because they can change without an oracle pass. *)
   ; mutable cg_parent_oracle_active : bool
@@ -190,6 +193,7 @@ let create () =
   ; cg_inventory_override = -1.0
   ; cg_parent_gen = -1
   ; cg_parent_unfunded = false
+  ; cg_parent_fundable = false
   ; cg_parent_oracle_active = true
   ; cg_parent_order_qty = 0.0
   ; cg_parent_config_qty = 0.0
@@ -952,6 +956,7 @@ let market_facts_io (io : Strategy_runtime.facts_io) c =
   mark 7;
   setf Slots.reserve_share c.cg_reserve_share;
   setb Slots.parent_unfunded c.cg_parent_unfunded;
+  setb Slots.parent_fundable c.cg_parent_fundable;
   setf Slots.parent_order_qty c.cg_parent_order_qty;
   setf Slots.parent_config_qty c.cg_parent_config_qty;
   setf Slots.parent_config_min_mult c.cg_parent_config_min_mult;

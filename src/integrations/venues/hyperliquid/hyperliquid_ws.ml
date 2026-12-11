@@ -868,85 +868,104 @@ let connect_and_monitor ~on_failure ~on_connected ~on_heartbeat ~testnet =
           then Lwt.async (fun () -> Lwt_mvar.put connected_wakeup ()));
         Lwt.return current)
       >>= fun current ->
-      (if current
-       then (
-         (* Awaited: the caller's readiness signal must not claim Connected while its
-            subscriptions are still being installed (or have failed). *)
-         on_connected ()
-         >>= fun () ->
-         reset_ping_failures ();
-         Lwt.return_unit)
-       else (
-         (* Superseded while the handshake was in flight: publish nothing and close the
-            socket so it cannot keep a second session alive on the venue. *)
-         Logging.debug_f
-           ~section
-           "WebSocket handshake superseded (gen %d); closing the new socket"
-           my_gen;
-         Lwt.catch (fun () -> Ws_lwt.abort_transport conn) (fun _ -> Lwt.return_unit)))
-      >>= fun () ->
-      let stream =
-        Lwt_stream.from (fun () ->
-          if not (Atomic.get is_connected_ref)
-          then Lwt.return_none
-          else
-            Lwt.catch
-              (fun () -> Ws_lwt.read conn >>= fun frame -> Lwt.return_some frame)
-              (function
-                | End_of_file -> Lwt.return_none
-                | exn -> Lwt.fail exn))
-      in
-      (* Awaited, not detached: book frames must stay in wire order, and a full parse
-         queue must stall the read loop rather than drop or decode a frame from here. *)
-      let process_frame frame =
-        Lwt.catch
-          (fun () -> handle_frame ~generation:my_gen ~on_heartbeat frame)
-          (fun exn ->
-            Logging.error_f
-              ~section
-              "Error handling Hyperliquid frame: %s"
-              (Printexc.to_string exn);
-            Lwt.return_unit)
-      in
-      let done_p =
-        Lwt.catch
-          (fun () -> Concurrency.Lwt_util.consume_stream_s process_frame stream)
-          (fun _exn -> Lwt.return_unit)
-      in
-      Lwt.catch
-        (fun () -> done_p)
-        (function
-          | End_of_file ->
-            Logging.debug_f
-              ~section
-              "WebSocket connection closed unexpectedly (End_of_file)";
-            release_if_current my_gen
-            >>= fun current ->
-            if not current
-            then Lwt.return_unit
-            else (
-              fail_all_pending "Connection closed unexpectedly (End_of_file)";
-              close_all_subscribers ();
-              Lwt.fail_with "Connection closed unexpectedly (End_of_file)")
-          | exn ->
-            Logging.debug_f ~section "WebSocket read error: %s" (Printexc.to_string exn);
-            release_if_current my_gen
-            >>= fun current ->
-            if not current
-            then Lwt.return_unit
-            else (
-              fail_all_pending (Printexc.to_string exn);
-              close_all_subscribers ();
-              Lwt.fail exn))
-      >>= fun () ->
-      release_if_current my_gen
-      >>= fun current ->
       if not current
-      then Lwt.return_unit
+      then (
+        (* Superseded while the handshake was in flight: publish nothing and close the
+           socket so it cannot keep a second session alive on the venue. *)
+        Logging.debug_f
+          ~section
+          "WebSocket handshake superseded (gen %d); closing the new socket"
+          my_gen;
+        Lwt.catch (fun () -> Ws_lwt.abort_transport conn) (fun _ -> Lwt.return_unit))
       else (
-        fail_all_pending "WebSocket closed by server";
-        close_all_subscribers ();
-        Lwt.fail_with "WebSocket closed by server"))
+        let stream =
+          Lwt_stream.from (fun () ->
+            if not (Atomic.get is_connected_ref)
+            then Lwt.return_none
+            else
+              Lwt.catch
+                (fun () -> Ws_lwt.read conn >>= fun frame -> Lwt.return_some frame)
+                (function
+                  | End_of_file -> Lwt.return_none
+                  | exn -> Lwt.fail exn))
+        in
+        (* Awaited, not detached: book frames must stay in wire order, and a full parse
+           queue must stall the read loop rather than drop or decode a frame from here. *)
+        let process_frame frame =
+          Lwt.catch
+            (fun () -> handle_frame ~generation:my_gen ~on_heartbeat frame)
+            (fun exn ->
+              Logging.error_f
+                ~section
+                "Error handling Hyperliquid frame: %s"
+                (Printexc.to_string exn);
+              Lwt.return_unit)
+        in
+        let done_p =
+          Lwt.catch
+            (fun () -> Concurrency.Lwt_util.consume_stream_s process_frame stream)
+            (fun _exn -> Lwt.return_unit)
+        in
+        let reader =
+          Lwt.catch
+            (fun () -> done_p)
+            (function
+              | End_of_file ->
+                Logging.debug_f
+                  ~section
+                  "WebSocket connection closed unexpectedly (End_of_file)";
+                release_if_current my_gen
+                >>= fun current ->
+                if not current
+                then Lwt.return_unit
+                else (
+                  fail_all_pending "Connection closed unexpectedly (End_of_file)";
+                  close_all_subscribers ();
+                  Lwt.fail_with "Connection closed unexpectedly (End_of_file)")
+              | exn ->
+                Logging.debug_f
+                  ~section
+                  "WebSocket read error: %s"
+                  (Printexc.to_string exn);
+                release_if_current my_gen
+                >>= fun current ->
+                if not current
+                then Lwt.return_unit
+                else (
+                  fail_all_pending (Printexc.to_string exn);
+                  close_all_subscribers ();
+                  Lwt.fail exn))
+          >>= fun () ->
+          release_if_current my_gen
+          >>= fun current ->
+          if not current
+          then Lwt.return_unit
+          else (
+            fail_all_pending "WebSocket closed by server";
+            close_all_subscribers ();
+            Lwt.fail_with "WebSocket closed by server")
+        in
+        (* [on_connected] awaits request/response round trips whose replies only arrive
+           through the reader; run it concurrently or it stalls until every timeout.
+           Failure aborts the transport so the read loop reports the connection dead.
+           [still_current] lets the callback withhold readiness when a replacement has
+           taken over while it was waiting. *)
+        let still_current () = !conn_generation = my_gen in
+        Lwt.async (fun () ->
+          Lwt.catch
+            (fun () ->
+              on_connected ~still_current ()
+              >>= fun () ->
+              (* A superseded wave must not reset the replacement's ping counters. *)
+              if still_current () then reset_ping_failures ();
+              Lwt.return_unit)
+            (fun exn ->
+              Logging.error_f
+                ~section
+                "Connection setup failed, closing socket: %s"
+                (Printexc.to_string exn);
+              Lwt.catch (fun () -> Ws_lwt.abort_transport conn) (fun _ -> Lwt.return_unit)));
+        reader))
     (fun exn ->
       let error_msg = Printexc.to_string exn in
       Logging.debug_f ~section "WebSocket connection error: %s" error_msg;

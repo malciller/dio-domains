@@ -279,7 +279,11 @@ let current () = Atomic.get snapshot_atomic
 let enabled () = Atomic.get started
 
 (** The short overlay's fallback trigger. The three causes stay separate inputs (so logs
-    can name them) but produce one outcome. *)
+    can name them) but produce one outcome.
+
+    [capital_low] stays a cause: a grid that cannot fund its next buy never opens the spot
+    that backs a new hedge. The deadlock it used to create is broken above, by the
+    overlay's [parent_fundable] gate. *)
 let parent_unfunded ~oracle_active ~capital_low ~exposure_high =
   (not oracle_active) || capital_low || exposure_high
 ;;

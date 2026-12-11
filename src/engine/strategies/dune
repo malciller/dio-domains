@@ -45,6 +45,7 @@
   Accum_credit
   Exchange_capabilities
   Fee_cache
+  Strategy_capital_plan
   ; actions/ — registry + grid bridge
   Strategy_actions
   Strategy_actions_builtin
