@@ -65,6 +65,113 @@ let perp_close_dist_pct (p : Snapshot.perp) =
   | None -> None
 ;;
 
+(** Resting buy price: the strategy's tracked price (follows amendments), else the
+    lowest open exchange buy order. Keeps a committed buy visible when the domain is
+    halted by an oracle INACTIVE decision and its state goes stale. *)
+let strategy_buy_price (s : Snapshot.strategy) =
+  if s.buy_price > 0.0
+  then s.buy_price
+  else (
+    match List.filter Snapshot.is_grid_order s.market.buy_orders with
+    | [] -> 0.0
+    | o :: rest ->
+      List.fold_left (fun acc (o : Snapshot.order) -> min acc o.price) o.price rest)
+;;
+
+let strategy_sell_orders (s : Snapshot.strategy) =
+  if s.sell_orders <> []
+  then s.sell_orders
+  else List.filter Snapshot.is_grid_order s.market.sell_orders
+;;
+
+let strategy_long_positions (s : Snapshot.strategy) =
+  List.filter (fun (l : Snapshot.long_position) -> l.long_has_position) s.longs
+;;
+
+let nearest_long_position (positions : Snapshot.long_position list) =
+  List.fold_left
+    (fun (best : Snapshot.long_position option) (l : Snapshot.long_position) ->
+      match best with
+      | None -> Some l
+      | Some b ->
+        (match b.long_close_distance_pct, l.long_close_distance_pct with
+         | Some bd, Some ld -> if abs_float ld < abs_float bd then Some l else best
+         | None, Some _ -> Some l
+         | _ -> best))
+    None
+    positions
+;;
+
+let closest_sell_price_opt_of (orders : Snapshot.order list) =
+  let sell_prices =
+    List.filter_map
+      (fun (o : Snapshot.order) -> if o.price > 0.0 then Some o.price else None)
+      orders
+  in
+  match sell_prices with
+  | [] -> None
+  | prices -> Some (List.fold_left min (List.hd prices) prices)
+;;
+
+let closest_sell_dist_pct_of ~mid (orders : Snapshot.order list) =
+  let sell_prices =
+    List.filter_map
+      (fun (o : Snapshot.order) ->
+        if o.price > 0.0 && mid > 0.0
+        then Some ((o.price -. mid) /. mid *. 100.0)
+        else None)
+      orders
+  in
+  match sell_prices with
+  | [] -> None
+  | prices ->
+    Some
+      (List.fold_left
+         (fun acc p -> if abs_float p < abs_float acc then p else acc)
+         (List.hd prices)
+         prices)
+;;
+
+type flex_column =
+  | Col_symbol
+  | Col_price
+  | Col_s_qty
+  | Col_s_close
+  | Col_d_s
+  | Col_d_l
+  | Col_l_close
+  | Col_l_qty
+  | Col_buy
+  | Col_d_buy
+  | Col_d_sell
+  | Col_sell
+  | Col_sells
+  | Col_hold_qty
+  | Col_hold_val
+  | Col_accum_qty
+  | Col_accum_val
+;;
+
+let flex_base_width ~compact = function
+  | Col_symbol -> if compact then 14 else 15
+  | Col_price -> 13
+  | Col_s_qty -> 8
+  | Col_s_close -> if compact then 12 else 11
+  | Col_d_s -> if compact then 6 else 7
+  | Col_d_l -> if compact then 6 else 7
+  | Col_l_close -> if compact then 12 else 11
+  | Col_l_qty -> 8
+  | Col_buy -> 11
+  | Col_d_buy -> 8
+  | Col_d_sell -> 8
+  | Col_sell -> 11
+  | Col_sells -> 6
+  | Col_hold_qty -> if compact then 10 else 12
+  | Col_hold_val -> 10
+  | Col_accum_qty -> if compact then 10 else 12
+  | Col_accum_val -> 10
+;;
+
 let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
   let t = Theme.current () in
   let a_border = t.a_border in
@@ -81,100 +188,245 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
   let c_near_sell = t.c_near_sell in
   let strats = snapshot.strategies in
   let all_balances = snapshot.balances in
+  let active_rows_data, paused_rows_data =
+    List.partition (fun (_symbol, s) -> not (strategy_paused s)) strats
+  in
+  let strat_keys =
+    List.map
+      (fun (sym, (s : Snapshot.strategy)) ->
+        let base = if s.market.base_asset = "" then sym else s.market.base_asset in
+        (s.exchange, sym), (s.exchange, base))
+      strats
+  in
+  let valid_balances =
+    List.filter
+      (fun (b : Snapshot.balance) ->
+        let is_strat_asset =
+          List.exists
+            (fun ((ex1, s1), (ex2, b2)) ->
+              (ex1 = b.exchange && (s1 = b.symbol || s1 = b.asset))
+              || (ex2 = b.exchange && b2 = b.asset))
+            strat_keys
+        in
+        (* A synthesized row has no spot balance; its perp leg is the whole row. *)
+        (b.balance > 0.0 || Option.is_some b.perp) && not is_strat_asset)
+      all_balances
+  in
+  let inactive_rows_data =
+    List.filter
+      (fun (b : Snapshot.balance) -> not (Snapshot.is_quote_asset b.asset))
+      valid_balances
+  in
+  let quote_rows_data =
+    List.filter
+      (fun (b : Snapshot.balance) -> b.balance > 0.0 && Snapshot.is_quote_asset b.asset)
+      all_balances
+  in
+  let displayed_balances = inactive_rows_data @ quote_rows_data in
+  (* Hide optional columns whose cells are all empty across every row before width
+     pressure hides any column that still carries real data. A long overlay that is not
+     live leaves its three columns as "--"; removing them can keep the full spot layout
+     visible on a narrower terminal instead of dropping Δ BUY / Δ SELL. *)
+  let show_s_qty =
+    List.exists
+      (fun (_, (s : Snapshot.strategy)) ->
+        match s.perp with
+        | Some p -> p.has_position
+        | None -> false)
+      strats
+    || List.exists
+         (fun (b : Snapshot.balance) ->
+           match b.perp with
+           | Some p -> p.has_position
+           | None -> false)
+         displayed_balances
+  in
+  let show_s_close =
+    List.exists
+      (fun (_, (s : Snapshot.strategy)) ->
+        match s.perp with
+        | Some p -> Option.is_some (perp_close_price p)
+        | None -> false)
+      strats
+    || List.exists
+         (fun (b : Snapshot.balance) ->
+           match b.perp with
+           | Some p -> Option.is_some (perp_close_price p)
+           | None -> false)
+         displayed_balances
+  in
+  let show_d_s =
+    List.exists
+      (fun (_, (s : Snapshot.strategy)) ->
+        match s.perp with
+        | Some p -> Option.is_some (perp_close_dist_pct p)
+        | None -> false)
+      strats
+    || List.exists
+         (fun (b : Snapshot.balance) ->
+           match b.perp with
+           | Some p -> Option.is_some (perp_close_dist_pct p)
+           | None -> false)
+         displayed_balances
+  in
+  let strategy_rows = List.map snd strats in
+  let long_positions_by_row = List.map strategy_long_positions strategy_rows in
+  let nearest_longs = List.map nearest_long_position long_positions_by_row in
+  let show_l_qty = List.exists (fun positions -> positions <> []) long_positions_by_row in
+  let show_l_close =
+    List.exists
+      (function
+        | Some (l : Snapshot.long_position) -> Option.is_some l.long_close_price
+        | None -> false)
+      nearest_longs
+  in
+  let show_d_l =
+    List.exists
+      (function
+        | Some (l : Snapshot.long_position) ->
+          Option.is_some l.long_close_distance_pct
+        | None -> false)
+      nearest_longs
+  in
+  let show_buy =
+    List.exists (fun (s : Snapshot.strategy) -> strategy_buy_price s > 0.0) strategy_rows
+  in
+  let show_d_buy =
+    List.exists
+      (fun (s : Snapshot.strategy) ->
+        strategy_buy_price s > 0.0 && s.market.mid > 0.0)
+      strategy_rows
+  in
+  let show_sell =
+    List.exists
+      (fun (s : Snapshot.strategy) ->
+        Option.is_some (closest_sell_price_opt_of (strategy_sell_orders s)))
+      strategy_rows
+    || List.exists
+         (fun (b : Snapshot.balance) ->
+           Option.is_some (closest_sell_price_opt_of b.sell_orders))
+         displayed_balances
+  in
+  let show_d_sell =
+    List.exists
+      (fun (s : Snapshot.strategy) ->
+        Option.is_some
+          (closest_sell_dist_pct_of ~mid:s.market.mid (strategy_sell_orders s)))
+      strategy_rows
+    || List.exists
+         (fun (b : Snapshot.balance) ->
+           Option.is_some (closest_sell_dist_pct_of ~mid:b.mid b.sell_orders))
+         displayed_balances
+  in
+  let show_sells = strats <> [] || inactive_rows_data <> [] in
   (* Fixed column widths total [base_w]; compact drops the spot deltas and narrows the
-     perp cells. The compact threshold is the full layout's width: below it, the full row
-     would be cropped. Spare viewport width is shared evenly across the flexible columns
-     so the table reaches the right edge without opening a gulf in one block: dumping it
-     all into HOLD/ACCUM left those cells far apart while the spot cells stayed cramped. *)
-  let full_base_w = 197 in
+     perp cells. The compact threshold is the full layout's width after empty columns are
+     removed: below it, the full row would be cropped. Spare viewport width is shared
+     evenly across the flexible columns so the table reaches the right edge without
+     opening a gulf in one block. *)
+  let flex_columns ~compact =
+    [ Col_symbol; Col_price ]
+    @ (if show_s_qty then [ Col_s_qty ] else [])
+    @ (if show_s_close then [ Col_s_close ] else [])
+    @ (if show_d_s then [ Col_d_s ] else [])
+    @ (if show_d_l then [ Col_d_l ] else [])
+    @ (if show_l_close then [ Col_l_close ] else [])
+    @ (if show_l_qty then [ Col_l_qty ] else [])
+    @ (if show_buy then [ Col_buy ] else [])
+    @ (if (not compact) && show_d_buy then [ Col_d_buy ] else [])
+    @ (if (not compact) && show_d_sell then [ Col_d_sell ] else [])
+    @ (if show_sell then [ Col_sell ] else [])
+    @ (if show_sells then [ Col_sells ] else [])
+    @ [ Col_hold_qty; Col_hold_val; Col_accum_qty; Col_accum_val ]
+  in
+  let spacer_count =
+    (if show_s_qty && show_s_close then 1 else 0)
+    + if show_l_qty && (show_d_l || show_l_close) then 1 else 0
+  in
+  let base_width ~compact =
+    let cols = flex_columns ~compact in
+    (* 3 cursor/prefix + 3 status + 2 left border + 17 spot gauge + 2 right border. *)
+    27 + spacer_count
+    + List.fold_left
+        (fun acc col -> acc + flex_base_width ~compact col)
+        0
+        cols
+  in
+  let full_base_w = base_width ~compact:false in
   let is_compact = w - 2 < full_base_w in
-  let base_w = if is_compact then 176 else full_base_w in
+  let cols = flex_columns ~compact:is_compact in
+  let base_w = base_width ~compact:is_compact in
   let extra = max 0 (w - 2 - base_w) in
-  let n_flex = if is_compact then 15 else 17 in
+  let n_flex = max 1 (List.length cols) in
   let widen i =
     let share = extra / n_flex in
     share + if i < extra mod n_flex then 1 else 0
   in
-  let w_symbol = (if is_compact then 14 else 15) + widen 0 in
-  let w_price = 13 + widen 1 in
-  let w_sqty = 8 + widen 2 in
-  let w_sclose = (if is_compact then 12 else 11) + widen 3 in
-  let w_ds = (if is_compact then 6 else 7) + widen 4 in
-  let w_dl = (if is_compact then 6 else 7) + widen 5 in
-  let w_lclose = (if is_compact then 12 else 11) + widen 6 in
-  let w_lqty = 8 + widen 7 in
-  let w_buy = 11 + widen 8 in
-  let w_sell = 11 + widen (if is_compact then 9 else 11) in
-  let w_sells = 6 + widen (if is_compact then 10 else 12) in
-  let w_hold_qty =
-    (if is_compact then 10 else 12) + widen (if is_compact then 11 else 13)
+  let widths =
+    List.mapi
+      (fun i col -> col, flex_base_width ~compact:is_compact col + widen i)
+      cols
   in
-  let w_hold_val = 10 + widen (if is_compact then 12 else 14) in
-  let w_accum_qty =
-    (if is_compact then 10 else 12) + widen (if is_compact then 13 else 15)
+  let width_of col =
+    match List.assoc_opt col widths with
+    | Some width -> width
+    | None -> flex_base_width ~compact:is_compact col
   in
-  let w_accum_val = 10 + widen (if is_compact then 14 else 16) in
-  (* Full-only spot delta columns. *)
-  let w_dbuy = 8 + widen 9 in
-  let w_dsell = 8 + widen 10 in
-  (* Column header row; compact layout omits the spot deltas and narrows the perp cells. *)
-  let header =
-    close_row
-      w
-      (if is_compact
-       then
-         I.hcat
-           [ I.string a_border " │ "
-           ; col w_symbol a_label "SYMBOL"
-           ; col 3 a_label "ST"
-           ; col_right w_price a_label "PRICE"
-           ; I.string a_border "│ "
-           ; col w_sqty a_label "S QTY"
-           ; I.string a_border " "
-           ; col_right w_sclose a_label "S CLOSE @"
-           ; col_right w_ds a_label "Δ S"
-           ; col_right w_dl a_label "Δ L"
-           ; col_right w_lclose a_label "L CLOSE @"
-           ; I.string a_border " "
-           ; col w_lqty a_label "L QTY"
-           ; col_right w_buy a_label "BUY @"
-           ; col 17 a_label "SPOT DIST"
-           ; col_right w_sell a_label "SELL @"
-           ; col_right w_sells a_label "SELLS"
-           ; I.string a_border "│ "
-           ; col_right w_hold_qty a_label "HOLD QTY"
-           ; col_right w_hold_val a_label "HOLD VAL"
-           ; col_right w_accum_qty a_label "ACCUM QTY"
-           ; col_right w_accum_val a_label "ACCUM VAL"
-           ]
-       else
-         I.hcat
-           [ I.string a_border " │ "
-           ; col w_symbol a_label "SYMBOL"
-           ; col 3 a_label "ST"
-           ; col_right w_price a_label "PRICE"
-           ; I.string a_border "│ "
-           ; col w_sqty a_label "S QTY"
-           ; I.string a_border " "
-           ; col_right w_sclose a_label "S CLOSE @"
-           ; col_right w_ds a_label "Δ S"
-           ; col_right w_dl a_label "Δ L"
-           ; col_right w_lclose a_label "L CLOSE @"
-           ; I.string a_border " "
-           ; col w_lqty a_label "L QTY"
-           ; col_right w_buy a_label "BUY @"
-           ; col_right w_dbuy a_label "Δ BUY"
-           ; col 17 a_label "SPOT DIST"
-           ; col_right w_dsell a_label "Δ SELL"
-           ; col_right w_sell a_label "SELL @"
-           ; col_right w_sells a_label "SELLS"
-           ; I.string a_border "│ "
-           ; col_right w_hold_qty a_label "HOLD QTY"
-           ; col_right w_hold_val a_label "HOLD VAL"
-           ; col_right w_accum_qty a_label "ACCUM QTY"
-           ; col_right w_accum_val a_label "ACCUM VAL"
-           ])
+  let w_symbol = width_of Col_symbol in
+  let w_price = width_of Col_price in
+  let w_sqty = width_of Col_s_qty in
+  let w_sclose = width_of Col_s_close in
+  let w_ds = width_of Col_d_s in
+  let w_dl = width_of Col_d_l in
+  let w_lclose = width_of Col_l_close in
+  let w_lqty = width_of Col_l_qty in
+  let w_buy = width_of Col_buy in
+  let w_sell = width_of Col_sell in
+  let w_sells = width_of Col_sells in
+  let w_hold_qty = width_of Col_hold_qty in
+  let w_hold_val = width_of Col_hold_val in
+  let w_accum_qty = width_of Col_accum_qty in
+  let w_accum_val = width_of Col_accum_val in
+  let w_dbuy = width_of Col_d_buy in
+  let w_dsell = width_of Col_d_sell in
+  let sym_width = if is_compact then 8 else 10 in
+  (* Column header row; compact layout omits the spot deltas and narrows the perp cells.
+     Columns with no data in any row are omitted from both layouts. *)
+  let header_parts =
+    [ I.string a_border " │ "
+    ; col w_symbol a_label "SYMBOL"
+    ; col 3 a_label "ST"
+    ; col_right w_price a_label "PRICE"
+    ; I.string a_border "│ "
+    ]
+    @ (if show_s_qty then [ col w_sqty a_label "S QTY" ] else [])
+    @ (if show_s_qty && show_s_close then [ I.string a_border " " ] else [])
+    @ (if show_s_close then [ col_right w_sclose a_label "S CLOSE @" ] else [])
+    @ (if show_d_s then [ col_right w_ds a_label "Δ S" ] else [])
+    @ (if show_d_l then [ col_right w_dl a_label "Δ L" ] else [])
+    @ (if show_l_close then [ col_right w_lclose a_label "L CLOSE @" ] else [])
+    @ (if show_l_qty && (show_d_l || show_l_close)
+       then [ I.string a_border " " ]
+       else [])
+    @ (if show_l_qty then [ col w_lqty a_label "L QTY" ] else [])
+    @ (if show_buy then [ col_right w_buy a_label "BUY @" ] else [])
+    @ (if (not is_compact) && show_d_buy
+       then [ col_right w_dbuy a_label "Δ BUY" ]
+       else [])
+    @ [ col 17 a_label "SPOT DIST" ]
+    @ (if (not is_compact) && show_d_sell
+       then [ col_right w_dsell a_label "Δ SELL" ]
+       else [])
+    @ (if show_sell then [ col_right w_sell a_label "SELL @" ] else [])
+    @ (if show_sells then [ col_right w_sells a_label "SELLS" ] else [])
+    @ [ I.string a_border "│ "
+      ; col_right w_hold_qty a_label "HOLD QTY"
+      ; col_right w_hold_val a_label "HOLD VAL"
+      ; col_right w_accum_qty a_label "ACCUM QTY"
+      ; col_right w_accum_val a_label "ACCUM VAL"
+      ]
   in
+  let header = close_row w (I.hcat header_parts) in
   let build_strategy_row ?(is_selected = false) is_even (symbol, (s : Snapshot.strategy)) =
     let exchange = s.exchange in
     let cap_low = s.capital_low in
@@ -183,23 +435,8 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
     let base_bal = s.market.base_balance in
     let staked_bal = s.market.staked_balance in
     let hold_value = base_bal *. mid in
-    (* Resting buy price: the strategy's tracked price (follows amendments), else the
-       lowest open exchange buy order. Keeps a committed buy visible when the domain is
-       halted by an oracle INACTIVE decision and its state goes stale. *)
-    let buy_price =
-      if s.buy_price > 0.0
-      then s.buy_price
-      else (
-        match List.filter Snapshot.is_grid_order s.market.buy_orders with
-        | [] -> 0.0
-        | o :: rest ->
-          List.fold_left (fun acc (o : Snapshot.order) -> min acc o.price) o.price rest)
-    in
-    let sell_orders =
-      if s.sell_orders <> []
-      then s.sell_orders
-      else List.filter Snapshot.is_grid_order s.market.sell_orders
-    in
+    let buy_price = strategy_buy_price s in
+    let sell_orders = strategy_sell_orders s in
     let pending_sell_qty =
       List.fold_left
         (fun qty_acc (o : Snapshot.order) ->
@@ -223,38 +460,12 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
       then Some ((buy_price -. mid) /. mid *. 100.0)
       else None
     in
-    let closest_sell_dist_pct =
-      let sell_prices =
-        List.filter_map
-          (fun (o : Snapshot.order) ->
-            if o.price > 0.0 && mid > 0.0
-            then Some ((o.price -. mid) /. mid *. 100.0)
-            else None)
-          sell_orders
-      in
-      match sell_prices with
-      | [] -> None
-      | prices ->
-        Some
-          (List.fold_left
-             (fun acc p -> if abs_float p < abs_float acc then p else acc)
-             (List.hd prices)
-             prices)
-    in
+    let closest_sell_dist_pct = closest_sell_dist_pct_of ~mid sell_orders in
     let grid_interval_lo = s.grid_interval_lo in
     let grid_interval = if grid_interval_lo > 0.0 then grid_interval_lo else 1.0 in
     let close_thresh = 0.5 *. grid_interval in
     let far_thresh = 2.0 *. grid_interval in
-    let closest_sell_price_opt =
-      let sell_prices =
-        List.filter_map
-          (fun (o : Snapshot.order) -> if o.price > 0.0 then Some o.price else None)
-          sell_orders
-      in
-      match sell_prices with
-      | [] -> None
-      | prices -> Some (List.fold_left min (List.hd prices) prices)
-    in
+    let closest_sell_price_opt = closest_sell_price_opt_of sell_orders in
     let has_buy = (not cap_low) && (not expo_high) && buy_price > 0.0 && mid > 0.0 in
     let has_sell = closest_sell_price_opt <> None in
     let execution_proximity_opt =
@@ -276,9 +487,7 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
       | Some p -> perp_close_dist_pct p
       | None -> None
     in
-    let long_positions =
-      List.filter (fun (l : Snapshot.long_position) -> l.long_has_position) s.longs
-    in
+    let long_positions = strategy_long_positions s in
     let long_qty =
       List.fold_left
         (fun acc (l : Snapshot.long_position) -> acc +. abs_float l.long_qty)
@@ -286,19 +495,7 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
         long_positions
     in
     (* The displayed long close is the one nearest the mark, matching its distance. *)
-    let nearest_long =
-      List.fold_left
-        (fun (best : Snapshot.long_position option) (l : Snapshot.long_position) ->
-          match best with
-          | None -> Some l
-          | Some b ->
-            (match b.long_close_distance_pct, l.long_close_distance_pct with
-             | Some bd, Some ld -> if abs_float ld < abs_float bd then Some l else best
-             | None, Some _ -> Some l
-             | _ -> best))
-        None
-        long_positions
-    in
+    let nearest_long = nearest_long_position long_positions in
     let long_dist_pct =
       match nearest_long with
       | Some l -> l.long_close_distance_pct
@@ -502,29 +699,34 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
         ; I.string p_border_attr "]"
         ]
     in
-    if is_compact
-    then
-      close_row
-        w
-        (I.hcat
-           [ cursor_img
-           ; I.string A.(bg bg_color) " "
-           ; col
-               w_symbol
-               sym_attr
-               (Printf.sprintf "%s(%s)" (truncate_string 8 symbol) exch_tag)
-           ; I.hcat [ I.string status_attr status_str; I.string a_text "  " ]
-           ; price_cell
-           ; I.string a_border "│ "
-           ; col w_sqty short_qty_attr short_qty_str
-           ; I.string a_border " "
-           ; col_right w_sclose short_close_attr short_close_str
-           ; col_right w_ds short_dist_attr short_dist_str
-           ; col_right w_dl long_dist_attr long_dist_str
-           ; col_right w_lclose long_close_attr long_close_str
-           ; I.string a_border " "
-           ; col w_lqty long_qty_attr long_qty_str
-           ; col_right
+    let row_parts =
+      [ cursor_img
+      ; I.string A.(bg bg_color) " "
+      ; col
+          w_symbol
+          sym_attr
+          (Printf.sprintf "%s(%s)" (truncate_string sym_width symbol) exch_tag)
+      ; I.hcat [ I.string status_attr status_str; I.string a_text "  " ]
+      ; price_cell
+      ; I.string a_border "│ "
+      ]
+      @ (if show_s_qty then [ col w_sqty short_qty_attr short_qty_str ] else [])
+      @ (if show_s_qty && show_s_close then [ I.string a_border " " ] else [])
+      @ (if show_s_close
+         then [ col_right w_sclose short_close_attr short_close_str ]
+         else [])
+      @ (if show_d_s then [ col_right w_ds short_dist_attr short_dist_str ] else [])
+      @ (if show_d_l then [ col_right w_dl long_dist_attr long_dist_str ] else [])
+      @ (if show_l_close
+         then [ col_right w_lclose long_close_attr long_close_str ]
+         else [])
+      @ (if show_l_qty && (show_d_l || show_l_close)
+         then [ I.string a_border " " ]
+         else [])
+      @ (if show_l_qty then [ col w_lqty long_qty_attr long_qty_str ] else [])
+      @ (if show_buy
+         then
+           [ col_right
                w_buy
                (if flash_grid_buy
                 then a_near_fill_green
@@ -532,82 +734,41 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
                 then a_green
                 else a_dim)
                (if buy_price > 0.0 then format_price buy_price else "--")
-           ; gauge_img
-           ; col_right w_sell sell_price_attr sell_price_str
-           ; col_right w_sells sell_count_attr sell_count_str
-           ; I.string a_border "│ "
-           ; col_right
-               w_hold_qty
-               row_text
-               (if base_bal > 0.0 then format_qty base_bal else "0")
-           ; col_right
-               w_hold_val
-               row_text
-               (if hold_value > 0.01 then format_usd hold_value else "--")
-           ; col_right
-               w_accum_qty
-               row_text
-               (if accum_holding > 0.0001 then format_qty accum_holding else "0")
-           ; col_right
-               w_accum_val
-               row_text
-               (if accum_hold_value > 0.01 then format_usd accum_hold_value else "--")
-           ])
-    else
-      close_row
-        w
-        (I.hcat
-           [ cursor_img
-           ; I.string A.(bg bg_color) " "
-           ; col
-               w_symbol
-               sym_attr
-               (Printf.sprintf "%s(%s)" (truncate_string 10 symbol) exch_tag)
-           ; I.hcat [ I.string status_attr status_str; I.string a_text "  " ]
-           ; price_cell
-           ; I.string a_border "│ "
-           ; col w_sqty short_qty_attr short_qty_str
-           ; I.string a_border " "
-           ; col_right w_sclose short_close_attr short_close_str
-           ; col_right w_ds short_dist_attr short_dist_str
-           ; col_right w_dl long_dist_attr long_dist_str
-           ; col_right w_lclose long_close_attr long_close_str
-           ; I.string a_border " "
-           ; col w_lqty long_qty_attr long_qty_str
-           ; col_right
-               w_buy
-               (if flash_grid_buy
-                then a_near_fill_green
-                else if buy_price > 0.0
-                then a_green
-                else a_dim)
-               (if buy_price > 0.0 then format_price buy_price else "--")
-           ; col_right w_dbuy buy_dist_attr buy_dist_str
-           ; gauge_img
-           ; col_right w_dsell sell_dist_attr sell_dist_str
-           ; col_right w_sell sell_price_attr sell_price_str
-           ; col_right w_sells sell_count_attr sell_count_str
-           ; I.string a_border "│ "
-           ; col_right
-               w_hold_qty
-               row_text
-               (if base_bal > 0.0 then format_qty base_bal else "0")
-           ; col_right
-               w_hold_val
-               row_text
-               (if hold_value > 0.01 then format_usd hold_value else "--")
-           ; col_right
-               w_accum_qty
-               row_text
-               (if accum_holding > 0.0001 then format_qty accum_holding else "0")
-           ; col_right
-               w_accum_val
-               row_text
-               (if accum_hold_value > 0.01 then format_usd accum_hold_value else "--")
-           ])
-  in
-  let active_rows_data, paused_rows_data =
-    List.partition (fun (_symbol, s) -> not (strategy_paused s)) strats
+           ]
+         else [])
+      @ (if (not is_compact) && show_d_buy
+         then [ col_right w_dbuy buy_dist_attr buy_dist_str ]
+         else [])
+      @ [ gauge_img ]
+      @ (if (not is_compact) && show_d_sell
+         then [ col_right w_dsell sell_dist_attr sell_dist_str ]
+         else [])
+      @ (if show_sell
+         then [ col_right w_sell sell_price_attr sell_price_str ]
+         else [])
+      @ (if show_sells
+         then [ col_right w_sells sell_count_attr sell_count_str ]
+         else [])
+      @ [ I.string a_border "│ "
+        ; col_right
+            w_hold_qty
+            row_text
+            (if base_bal > 0.0 then format_qty base_bal else "0")
+        ; col_right
+            w_hold_val
+            row_text
+            (if hold_value > 0.01 then format_usd hold_value else "--")
+        ; col_right
+            w_accum_qty
+            row_text
+            (if accum_holding > 0.0001 then format_qty accum_holding else "0")
+        ; col_right
+            w_accum_val
+            row_text
+            (if accum_hold_value > 0.01 then format_usd accum_hold_value else "--")
+        ]
+    in
+    close_row w (I.hcat row_parts)
   in
   let build_balance_row ?(is_selected = false) is_even (b : Snapshot.balance) img_is_quote
     =
@@ -638,34 +799,8 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
           balance
     in
     let accum_hold_value = accum_holding *. mid in
-    let closest_sell_dist_pct =
-      let sell_prices =
-        List.filter_map
-          (fun (o : Snapshot.order) ->
-            if o.price > 0.0 && mid > 0.0
-            then Some ((o.price -. mid) /. mid *. 100.0)
-            else None)
-          sell_orders
-      in
-      match sell_prices with
-      | [] -> None
-      | prices ->
-        Some
-          (List.fold_left
-             (fun acc p -> if abs_float p < abs_float acc then p else acc)
-             (List.hd prices)
-             prices)
-    in
-    let closest_sell_price_opt =
-      let sell_prices =
-        List.filter_map
-          (fun (o : Snapshot.order) -> if o.price > 0.0 then Some o.price else None)
-          sell_orders
-      in
-      match sell_prices with
-      | [] -> None
-      | prices -> Some (List.fold_left min (List.hd prices) prices)
-    in
+    let closest_sell_dist_pct = closest_sell_dist_pct_of ~mid sell_orders in
+    let closest_sell_price_opt = closest_sell_price_opt_of sell_orders in
     let near_sell =
       match closest_sell_dist_pct with
       | Some d -> abs_float d <= 0.25
@@ -812,120 +947,60 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
         ; I.string p_border_attr "]"
         ]
     in
-    if is_compact
-    then
-      close_row
-        w
-        (I.hcat
-           [ cursor_img
-           ; I.string A.(bg bg_color) " "
-           ; col
-               w_symbol
-               sym_attr
-               (Printf.sprintf "%s(%s)" (truncate_string 8 asset) exch_tag)
-           ; I.hcat [ I.string status_attr status_str; I.string row_text "  " ]
-           ; price_cell
-           ; I.string a_border "│ "
-           ; col w_sqty perp_qty_attr perp_qty_str
-           ; I.string a_border " "
-           ; col_right w_sclose perp_close_attr perp_close_str
-           ; col_right w_ds perp_dist_attr perp_dist_str
-           ; col_right w_dl a_dim "--"
-           ; col_right w_lclose a_dim "--"
-           ; I.string a_border " "
-           ; col w_lqty a_dim "--"
-           ; col_right w_buy a_dim "--"
-           ; gauge_img
-           ; col_right w_sell sell_price_attr sell_price_str
-           ; col_right w_sells sell_count_attr sell_count_str
-           ; I.string a_border "│ "
-           ; col_right w_hold_qty row_text (format_qty balance)
-           ; col_right
-               w_hold_val
-               row_text
-               (if hold_value > 0.01 then format_usd hold_value else "--")
-           ; col_right
-               w_accum_qty
-               row_text
-               (if accum_holding > 0.0001 then format_qty accum_holding else "0")
-           ; col_right
-               w_accum_val
-               row_text
-               (if accum_hold_value > 0.01 then format_usd accum_hold_value else "--")
-           ])
-    else
-      close_row
-        w
-        (I.hcat
-           [ cursor_img
-           ; I.string A.(bg bg_color) " "
-           ; col
-               w_symbol
-               sym_attr
-               (Printf.sprintf "%s(%s)" (truncate_string 10 asset) exch_tag)
-           ; I.hcat [ I.string status_attr status_str; I.string row_text "  " ]
-           ; price_cell
-           ; I.string a_border "│ "
-           ; col w_sqty perp_qty_attr perp_qty_str
-           ; I.string a_border " "
-           ; col_right w_sclose perp_close_attr perp_close_str
-           ; col_right w_ds perp_dist_attr perp_dist_str
-           ; col_right w_dl a_dim "--"
-           ; col_right w_lclose a_dim "--"
-           ; I.string a_border " "
-           ; col w_lqty a_dim "--"
-           ; col_right w_buy a_dim "--"
-           ; col_right w_dbuy a_dim "--"
-           ; gauge_img
-           ; col_right w_dsell sell_dist_attr sell_dist_str
-           ; col_right w_sell sell_price_attr sell_price_str
-           ; col_right w_sells sell_count_attr sell_count_str
-           ; I.string a_border "│ "
-           ; col_right w_hold_qty row_text (format_qty balance)
-           ; col_right
-               w_hold_val
-               row_text
-               (if hold_value > 0.01 then format_usd hold_value else "--")
-           ; col_right
-               w_accum_qty
-               row_text
-               (if accum_holding > 0.0001 then format_qty accum_holding else "0")
-           ; col_right
-               w_accum_val
-               row_text
-               (if accum_hold_value > 0.01 then format_usd accum_hold_value else "--")
-           ])
-  in
-  let strat_keys =
-    List.map
-      (fun (sym, (s : Snapshot.strategy)) ->
-        let base = if s.market.base_asset = "" then sym else s.market.base_asset in
-        (s.exchange, sym), (s.exchange, base))
-      strats
-  in
-  let valid_balances =
-    List.filter
-      (fun (b : Snapshot.balance) ->
-        let is_strat_asset =
-          List.exists
-            (fun ((ex1, s1), (ex2, b2)) ->
-              (ex1 = b.exchange && (s1 = b.symbol || s1 = b.asset))
-              || (ex2 = b.exchange && b2 = b.asset))
-            strat_keys
-        in
-        (* A synthesized row has no spot balance; its perp leg is the whole row. *)
-        (b.balance > 0.0 || Option.is_some b.perp) && not is_strat_asset)
-      all_balances
-  in
-  let inactive_rows_data =
-    List.filter
-      (fun (b : Snapshot.balance) -> not (Snapshot.is_quote_asset b.asset))
-      valid_balances
-  in
-  let quote_rows_data =
-    List.filter
-      (fun (b : Snapshot.balance) -> b.balance > 0.0 && Snapshot.is_quote_asset b.asset)
-      all_balances
+    let row_parts =
+      [ cursor_img
+      ; I.string A.(bg bg_color) " "
+      ; col
+          w_symbol
+          sym_attr
+          (Printf.sprintf "%s(%s)" (truncate_string sym_width asset) exch_tag)
+      ; I.hcat [ I.string status_attr status_str; I.string row_text "  " ]
+      ; price_cell
+      ; I.string a_border "│ "
+      ]
+      @ (if show_s_qty then [ col w_sqty perp_qty_attr perp_qty_str ] else [])
+      @ (if show_s_qty && show_s_close then [ I.string a_border " " ] else [])
+      @ (if show_s_close
+         then [ col_right w_sclose perp_close_attr perp_close_str ]
+         else [])
+      @ (if show_d_s then [ col_right w_ds perp_dist_attr perp_dist_str ] else [])
+      @ (if show_d_l then [ col_right w_dl a_dim "--" ] else [])
+      @ (if show_l_close then [ col_right w_lclose a_dim "--" ] else [])
+      @ (if show_l_qty && (show_d_l || show_l_close)
+         then [ I.string a_border " " ]
+         else [])
+      @ (if show_l_qty then [ col w_lqty a_dim "--" ] else [])
+      @ (if show_buy then [ col_right w_buy a_dim "--" ] else [])
+      @ (if (not is_compact) && show_d_buy
+         then [ col_right w_dbuy a_dim "--" ]
+         else [])
+      @ [ gauge_img ]
+      @ (if (not is_compact) && show_d_sell
+         then [ col_right w_dsell sell_dist_attr sell_dist_str ]
+         else [])
+      @ (if show_sell
+         then [ col_right w_sell sell_price_attr sell_price_str ]
+         else [])
+      @ (if show_sells
+         then [ col_right w_sells sell_count_attr sell_count_str ]
+         else [])
+      @ [ I.string a_border "│ "
+        ; col_right w_hold_qty row_text (format_qty balance)
+        ; col_right
+            w_hold_val
+            row_text
+            (if hold_value > 0.01 then format_usd hold_value else "--")
+        ; col_right
+            w_accum_qty
+            row_text
+            (if accum_holding > 0.0001 then format_qty accum_holding else "0")
+        ; col_right
+            w_accum_val
+            row_text
+            (if accum_hold_value > 0.01 then format_usd accum_hold_value else "--")
+        ]
+    in
+    close_row w (I.hcat row_parts)
   in
   let curr_row_idx = ref 0 in
   let active_images =

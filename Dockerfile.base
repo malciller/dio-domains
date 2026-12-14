@@ -1,28 +1,19 @@
-# ────────────────────────────────────────────────────────────────────────────────
-# Dio – OxCaml base image
+# OxCaml base image
 #
-# Builds the OxCaml (flambda2) toolchain and installs all opam dependencies.
-# This is the slow part of the build (compiling the OxCaml compiler alone takes
-# on the order of ten minutes). It changes rarely, so it is built and tagged
-# separately from the application image. Dockerfile (the app image) starts FROM
-# this and only compiles the engine, so day-to-day deploys never rebuild the
-# compiler.
+# Builds the OxCaml compiler and installs the opam dependencies. The application
+# image builds on top of this image and compiles only the project sources.
 #
 # Build:
 #   docker build -f Dockerfile.base -t dio-oxcaml-base:5.2.0minus40 .
 #
-# Rebuild only when a dependency changes: dio.opam/dune-project or the compiler
-# version below. The application's OCaml libraries are built from src/foundation/ by
-# the app image, not by this base image.
-# ────────────────────────────────────────────────────────────────────────────────
+# Rebuild when dio.opam, dune-project, or the pinned compiler changes.
+
 FROM ocaml/opam:ubuntu-22.04-ocaml-5.2@sha256:a7c27c2aace22d97190092a4c3810b665c9c6a9bc420f202e65ac706932f034d
 ENV QEMU_CPU=host
 
 USER root
 
-# 1. System dependencies (build-time C header libraries & tools)
-#    libssl is for the in-tree ssl binding; the rest are for building
-#    libsecp256k1 and native OCaml stubs.
+# System dependencies for libsecp256k1 and native OCaml stubs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     m4 \
@@ -34,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libtool \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Compile libsecp256k1 from source (pinned to v0.7.1, fast parallel build without test suite)
+# Build libsecp256k1 from source, pinned to v0.7.1.
 RUN git clone --depth 1 --branch v0.7.1 \
         https://github.com/bitcoin-core/secp256k1.git /tmp/secp256k1 \
     && cd /tmp/secp256k1 \
@@ -46,47 +37,40 @@ RUN git clone --depth 1 --branch v0.7.1 \
     && ldconfig \
     && rm -rf /tmp/secp256k1
 
-# 3. Setup workdir owned by opam
+# Setup workdir owned by opam.
 WORKDIR /app
 RUN chown opam:opam /app
 
 USER opam
 
-# 3a. Create the OxCaml switch from the OxCaml opam repository.
-#     The compiler version is pinned explicitly at switch creation. Without a
-#     floor the solver can backtrack to an older OxCaml (e.g. 5.2.0minus25)
-#     whose flambda2 register allocator fails on the large asset_domain_worker
-#     function ("register allocation was not successful after 50 rounds").
-#     Pinning it here (rather than upgrading after) means it is compiled once.
-#     The OxCaml repository itself is pinned to a commit, so the package index
-#     cannot move under the build.
+# Parallel opam jobs. Override on build hosts with different CPU/memory limits:
+#   docker build --build-arg DIO_BASE_BUILD_JOBS=<n> ...
+ARG DIO_BASE_BUILD_JOBS=4
+ENV OPAMJOBS=$DIO_BASE_BUILD_JOBS
+
+# Create the OxCaml switch from the OxCaml opam repository. The compiler
+# version is pinned at switch creation so the solver cannot select an older
+# OxCaml release. The repository itself is pinned to a commit so the package
+# index cannot move under the build.
 RUN --mount=type=cache,target=/home/opam/.opam/download-cache,uid=1000,gid=1000 \
     opam update -y \
-    && opam switch create 5.2.0+ox \
+    && opam switch create -j "$DIO_BASE_BUILD_JOBS" 5.2.0+ox \
          ocaml-variants.5.2.0+ox \
          oxcaml-compiler.5.2.0minus40 \
          --repos ox=git+https://github.com/oxcaml/opam-repository.git#bb4555262936283daf5cbc82423509d4e7069b15,default
 
-# 3b. Select the OxCaml switch for every subsequent layer and fail the build
-#     immediately if the resulting compiler is not OxCaml.
+# Select the OxCaml switch for every subsequent layer and fail the build if the
+# resulting compiler is not OxCaml.
 ENV OPAMSWITCH=5.2.0+ox
 RUN eval $(opam env) \
     && opam list --installed --short | grep -qi 'oxcaml' \
     && ocamlopt -config-var version
 
-# 3c. The in-tree OCaml libraries under src/foundation/ replaced the patched opam
-#     overlay. No local opam repository is needed; the switch's `ox` and
-#     `default` repositories are sufficient for the remaining native
-#     dependency (secp256k1).
-
-# 4. Copy project descriptors (needed for dependency resolution)
+# Copy project descriptors needed for dependency resolution.
 COPY --chown=opam:opam dio.opam dune-project ./
 
-# 5. Install the build toolchain.
-#    Every application OCaml library now lives under src/foundation/ and is built by
-#    dune from this source tree. The only remaining native dependency,
-#    libsecp256k1, is built in step 2. No application OCaml library comes from
-#    opam.
+# Install build dependencies. Application OCaml libraries live under
+# src/foundation/ and are built by dune from the application image.
 RUN --mount=type=cache,target=/home/opam/.opam/download-cache,uid=1000,gid=1000 \
     eval $(opam env) \
-    && opam install -y -j $(nproc) . --deps-only --with-test --no-depexts
+    && opam install -y -j "$DIO_BASE_BUILD_JOBS" . --deps-only --with-test --no-depexts

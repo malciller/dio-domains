@@ -425,9 +425,9 @@ let ping_json symbol ~fresh =
     ]
 ;;
 
-let render_to_text img =
+let render_to_text ?(width = 180) ?(height = 20) img =
   let buf = Buffer.create 65536 in
-  Notty.Render.to_buffer buf Notty.Cap.ansi (0, 0) (180, 20) img;
+  Notty.Render.to_buffer buf Notty.Cap.ansi (0, 0) (width, height) img;
   Buffer.contents buf
 ;;
 
@@ -810,6 +810,116 @@ let test_parse_long () =
   | _ -> Alcotest.fail "expected one parsed long"
 ;;
 
+let long_position_json () =
+  `Assoc
+    [ "exchange", `String "lighter"
+    ; "coin", `String "TEST"
+    ; "has_position", `Bool true
+    ; "qty", `Float 0.6
+    ; "entry", `Float 78.0
+    ; "mark", `Float 78.3
+    ; "unrealized_pnl", `Float 0.18
+    ; "close_price", `Float 78.5
+    ; "close_distance_pct", `Float 0.255
+    ]
+;;
+
+let holdings_json ?(with_long = false) ?(with_short = false) () =
+  let strategy =
+    `Assoc
+      [ "type", `String "Ladder"
+      ; "buy_price", `Float 99.0
+      ; "sell_orders", `List [ order_json "s1" 101.0 1.0 ]
+      ; "sell_count", `Int 1
+      ]
+  in
+  let market =
+    `Assoc
+      [ "bid", `Float 99.0
+      ; "ask", `Float 101.0
+      ; "base_asset", `String "TEST"
+      ; "base_balance", `Float 1.0
+      ; "buy_orders", `List [ order_json "b1" 99.0 1.0 ]
+      ]
+  in
+  let perp_fields =
+    if with_short
+    then
+      [ "perp", perp_json ~qty:(-0.5) ~buys:[ order_json "close" 98.0 0.5 ] () ]
+    else []
+  in
+  `Assoc
+    [ ( "strategies"
+      , `Assoc
+          [ ( "TEST/USDC"
+            , `Assoc
+                ( [ "exchange", `String "hyperliquid"
+                  ; "strategy", strategy
+                  ; "market", market
+                  ; "grid_interval_lo", `Float 1.0
+                  ; "longs"
+                  , `List (if with_long then [ long_position_json () ] else [])
+                  ]
+                @ perp_fields ) )
+          ] )
+    ]
+;;
+
+let render_holdings ?(width = 180) ?with_long ?with_short () =
+  render_to_text
+    ~width
+    (Dashboard_ui.Holdings.render_strategies
+       ~selected_index:None
+       width
+       (Dashboard_ui.Snapshot.of_json (holdings_json ?with_long ?with_short ())))
+;;
+
+let test_empty_columns_hide_before_width_compaction () =
+  (* At 180 columns the old compact layout dropped Δ BUY / Δ SELL even though the long
+     columns were all "--". Hide the three empty long columns first: the full spot
+     layout then fits and no real data is lost. *)
+  let text = render_holdings ~width:180 () in
+  Alcotest.(check bool) "empty Δ L hidden" (contains_sub text "Δ L") false;
+  Alcotest.(check bool) "empty L CLOSE @ hidden" (contains_sub text "L CLOSE @") false;
+  Alcotest.(check bool) "empty L QTY hidden" (contains_sub text "L QTY") false;
+  Alcotest.(check bool) "real Δ BUY kept" (contains_sub text "Δ BUY") true;
+  Alcotest.(check bool) "real Δ SELL kept" (contains_sub text "Δ SELL") true;
+  Alcotest.(check bool) "accounting columns kept" (contains_sub text "HOLD QTY") true
+;;
+
+let test_empty_columns_hide_at_full_width () =
+  let text = render_holdings ~width:220 () in
+  Alcotest.(check bool)
+    "empty long columns hidden on wide terminal"
+    (contains_sub text "Δ L")
+    false;
+  Alcotest.(check bool) "real spot columns kept" (contains_sub text "Δ BUY") true
+;;
+
+let test_long_columns_shown_with_data () =
+  let compact = render_holdings ~width:180 ~with_long:true ~with_short:true () in
+  Alcotest.(check bool) "populated Δ L shown" (contains_sub compact "Δ L") true;
+  Alcotest.(check bool) "populated L CLOSE shown" (contains_sub compact "L CLOSE @") true;
+  Alcotest.(check bool) "populated L QTY shown" (contains_sub compact "L QTY") true;
+  Alcotest.(check bool)
+    "width pressure still drops spot deltas in compact"
+    (contains_sub compact "Δ BUY")
+    false;
+  let full = render_holdings ~width:220 ~with_long:true () in
+  Alcotest.(check bool) "full width keeps spot deltas" (contains_sub full "Δ BUY") true
+;;
+
+let test_short_columns_hidden_without_positions () =
+  let flat = render_holdings ~width:220 () in
+  Alcotest.(check bool) "empty S QTY hidden" (contains_sub flat "S QTY") false;
+  Alcotest.(check bool) "empty S CLOSE hidden" (contains_sub flat "S CLOSE @") false;
+  Alcotest.(check bool) "empty Δ S hidden" (contains_sub flat "Δ S ") false;
+  let short = render_holdings ~width:220 ~with_short:true () in
+  Alcotest.(check bool) "populated S QTY shown" (contains_sub short "S QTY") true;
+  Alcotest.(check bool) "populated S CLOSE shown" (contains_sub short "S CLOSE @") true;
+  Alcotest.(check bool) "populated Δ S shown" (contains_sub short "Δ S ") true
+;;
+
 let () =
   Alcotest.run
     "dashboard_holdings"
@@ -846,6 +956,24 @@ let () =
             "balance row carries a disabled ladder's perp"
             `Quick
             test_balance_carries_perp
+        ] )
+    ; ( "holdings columns"
+      , [ Alcotest.test_case
+            "empty columns hide before width compaction"
+            `Quick
+            test_empty_columns_hide_before_width_compaction
+        ; Alcotest.test_case
+            "empty columns hide at full width"
+            `Quick
+            test_empty_columns_hide_at_full_width
+        ; Alcotest.test_case
+            "populated long columns stay visible"
+            `Quick
+            test_long_columns_shown_with_data
+        ; Alcotest.test_case
+            "empty short columns hide without perp positions"
+            `Quick
+            test_short_columns_hidden_without_positions
         ] )
     ; ( "latency formatting"
       , [ Alcotest.test_case
