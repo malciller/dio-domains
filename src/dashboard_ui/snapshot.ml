@@ -221,6 +221,13 @@ type selectable_asset =
   ; kind : asset_kind
   }
 
+(** Asset-level concentration. [portfolio_pct] is cross-venue and shared by every pair
+    view of the asset; [venue_pcts] is per trading venue, keyed by lowercase exchange. *)
+type asset_exposure =
+  { portfolio_pct : float option
+  ; venue_pcts : (string * float option) list
+  }
+
 type t =
   { timestamp : float
   ; uptime_s : float
@@ -232,6 +239,7 @@ type t =
   ; latencies : (string * (string * latency_metric) list) list
   ; oracle_latency : (string * latency_metric) list
   ; assets : selectable_asset list
+  ; exposure : (string * asset_exposure) list
   ; logs : log_entry list
   }
 
@@ -503,6 +511,36 @@ let parse_latency_map j =
   | _ -> []
 ;;
 
+let base_asset_key s =
+  let base =
+    match String.index_opt s '/' with
+    | Some i -> String.sub s 0 i
+    | None -> s
+  in
+  String.uppercase_ascii (String.trim base)
+;;
+
+let parse_asset_exposure j =
+  let portfolio_pct = j |?> "portfolio_pct" |> to_float_opt in
+  let venue_pcts =
+    match j |?> "venues" with
+    | `Assoc l ->
+      List.map
+        (fun (exchange, pct) ->
+          String.lowercase_ascii (String.trim exchange), to_float_opt pct)
+        l
+    | _ -> []
+  in
+  { portfolio_pct; venue_pcts }
+;;
+
+let parse_exposure_map j =
+  match j with
+  | `Assoc l ->
+    List.map (fun (asset, e) -> base_asset_key asset, parse_asset_exposure e) l
+  | _ -> []
+;;
+
 let parse_memory j =
   { heap_mb = j |?> "heap_mb" |> to_int_d 0
   ; live_kb = j |?> "live_kb" |> to_int_d 0
@@ -625,6 +663,7 @@ let of_json json =
     | _ -> None
   in
   let assets = selectable_assets ~strategies ~balances in
+  let exposure = parse_exposure_map (json |?> "exposure") in
   { timestamp
   ; uptime_s
   ; fear_and_greed
@@ -635,6 +674,23 @@ let of_json json =
   ; latencies
   ; oracle_latency
   ; assets
+  ; exposure
   ; logs
   }
+;;
+
+(** Current (venue %, portfolio %) for the asset shown on a view. The portfolio leg is
+    looked up by base asset (shared across BTC/* pairs and venues); the venue leg is
+    looked up by trading venue, so a Hyperliquid/Kraken split keeps its own numbers. *)
+let exposure_for (s : t) ~asset ~exchange =
+  match List.assoc_opt (base_asset_key asset) s.exposure with
+  | None -> None, None
+  | Some e ->
+    let key = String.lowercase_ascii (String.trim exchange) in
+    let venue_pct =
+      match List.assoc_opt key e.venue_pcts with
+      | Some pct -> pct
+      | None -> None
+    in
+    venue_pct, e.portfolio_pct
 ;;

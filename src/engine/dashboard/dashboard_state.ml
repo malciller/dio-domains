@@ -1032,6 +1032,55 @@ let json_of_overlay_long (oi : Dio_engine.Config.overlay_instance) =
         ])
 ;;
 
+(** Current per-asset concentration for the asset detail view. Keyed by base asset (not
+    pair): a BTC/USDC and BTC/USD view share the cross-venue portfolio percentage, while
+    [venues] carries each trading venue's own holding percentage. *)
+let json_of_exposures () =
+  let snapshot = Dio_engine.Exposure.current () in
+  let by_asset : (string, (string * float) list * float) Hashtbl.t = Hashtbl.create 16 in
+  Array.iter
+    (fun (e : Dio_engine.Exposure.asset_exposure) ->
+      let key = String.uppercase_ascii e.asset in
+      let venues = Array.to_list e.venues in
+      match Hashtbl.find_opt by_asset key with
+      | None -> Hashtbl.replace by_asset key (venues, e.portfolio_pct)
+      | Some (existing_venues, existing_portfolio) ->
+        let merged =
+          List.fold_left
+            (fun acc (exchange, pct) ->
+              if List.mem_assoc exchange acc then acc else acc @ [ exchange, pct ])
+            existing_venues
+            venues
+        in
+        let portfolio =
+          if Float.is_finite existing_portfolio then existing_portfolio else e.portfolio_pct
+        in
+        Hashtbl.replace by_asset key (merged, portfolio))
+    snapshot.asset_exposures;
+  let entries =
+    Hashtbl.fold
+      (fun key (venues, portfolio) acc ->
+        let venue_json =
+          `Assoc
+            (List.map
+               (fun (exchange, pct) ->
+                 exchange, if Float.is_finite pct then `Float pct else `Null)
+               venues)
+        in
+        ( key
+        , `Assoc
+            [ ( "portfolio_pct"
+              , if Float.is_finite portfolio then `Float portfolio else `Null )
+            ; "venues", venue_json
+            ] )
+        :: acc)
+      by_asset
+      []
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  in
+  `Assoc entries
+;;
+
 let build_snapshot () =
   let now = Unix.gettimeofday () in
   let uptime = now -. !engine_start_time in
@@ -1536,6 +1585,7 @@ let build_snapshot () =
     ; "domains", json_of_domains ()
     ; "strategies", `Assoc strategies
     ; "oracle", `Assoc oracle_by_symbol
+    ; "exposure", json_of_exposures ()
     ; "all_balances", `List all_balances
     ; "recent_fills", json_of_recent_fills ()
     ; "latencies", json_of_domain_latencies ()

@@ -6,6 +6,16 @@ let section = "exposure"
 
 module Exchange = Dio_exchange.Exchange_intf
 
+(** Current venue and portfolio concentration for one asset, keyed by its base coin
+    rather than the pair that registered it. [portfolio_pct] is the cross-venue holding
+    against the whole portfolio; [venues] holds one percentage per trading venue the
+    asset is held on, each against that venue's total value. Unknown ratios are [nan]. *)
+type asset_exposure =
+  { asset : string
+  ; portfolio_pct : float
+  ; venues : (string * float) array
+  }
+
 type snapshot =
   { generation : int
   ; computed_at : float
@@ -14,6 +24,7 @@ type snapshot =
   ; asset_quantities : float array
   (** Total base held across the primary leg and its configured inventory legs. *)
   ; venue_asset_quantities : float array (** Primary leg only, for the venue cap. *)
+  ; asset_exposures : asset_exposure array
   }
 
 let empty_snapshot =
@@ -23,6 +34,7 @@ let empty_snapshot =
   ; venue_values = [||]
   ; asset_quantities = [||]
   ; venue_asset_quantities = [||]
+  ; asset_exposures = [||]
   }
 ;;
 
@@ -37,10 +49,14 @@ let venue_mutex = Mutex.create ()
 let venue_table : string array option ref = ref None
 let venue_index_cache : (string, int) Hashtbl.t = Hashtbl.create 8
 
-(** One capped strategy's holdings: primary venue leg first, then the overlay inventory
-    legs attached to it. Registered once at domain spawn; the maintenance worker reads the
+(** One asset's holdings: primary venue leg first, then the overlay inventory legs
+    attached to it. Registered once at domain spawn; the maintenance worker reads the
     array lock-free. *)
-type asset_spec = { as_legs : (string * string) array }
+type asset_spec =
+  { as_exchange : string
+  ; as_asset : string
+  ; as_legs : (string * string) array
+  }
 
 let asset_specs : asset_spec array Atomic.t = Atomic.make [||]
 let asset_mutex = Mutex.create ()
@@ -195,6 +211,12 @@ let asset_quantities (spec : asset_spec) =
   total, if Float.is_nan venue then 0.0 else venue
 ;;
 
+let pct_ratio value denominator =
+  if denominator > 0.0 && Float.is_finite denominator && Float.is_finite value
+  then value /. denominator *. 100.0
+  else Float.nan
+;;
+
 (** Rebuild and publish the immutable snapshot. Only the maintenance worker calls this. *)
 let compute () =
   let names = ensure_venues () in
@@ -209,6 +231,46 @@ let compute () =
       totals.(idx) <- total;
       venue_totals.(idx) <- venue)
     specs;
+  let venue_value_of exchange =
+    let venue_idx = venue_index ~exchange in
+    if venue_idx >= 0 && venue_idx < Array.length values then values.(venue_idx) else 0.0
+  in
+  let exposures =
+    Array.mapi
+      (fun idx (spec : asset_spec) ->
+        let price =
+          match price_of ~exchange:spec.as_exchange ~asset:spec.as_asset with
+          | Some price when price > 0.0 && Float.is_finite price -> price
+          | _ -> Float.nan
+        in
+        let seen = Hashtbl.create 4 in
+        let venues =
+          Array.mapi
+            (fun leg_idx (leg_exchange, leg_symbol) ->
+              let exchange = String.lowercase_ascii (String.trim leg_exchange) in
+              if Hashtbl.mem seen exchange
+              then None
+              else (
+                Hashtbl.replace seen exchange ();
+                let qty =
+                  if leg_idx = 0
+                  then venue_totals.(idx)
+                  else leg_qty ~exchange ~symbol:leg_symbol
+                in
+                Some
+                  ( exchange
+                  , pct_ratio (qty *. price) (venue_value_of exchange) )))
+            spec.as_legs
+          |> Array.to_list
+          |> List.filter_map (fun x -> x)
+          |> Array.of_list
+        in
+        { asset = spec.as_asset
+        ; portfolio_pct = pct_ratio (totals.(idx) *. price) portfolio_value
+        ; venues
+        })
+      specs
+  in
   let generation = Atomic.fetch_and_add generation 1 + 1 in
   Atomic.set
     snapshot_atomic
@@ -218,6 +280,7 @@ let compute () =
     ; venue_values = values
     ; asset_quantities = totals
     ; venue_asset_quantities = venue_totals
+    ; asset_exposures = exposures
     }
 ;;
 
@@ -249,11 +312,12 @@ let start () =
     Aux_services.register_maintenance ~name:"exposure" ~run)
 ;;
 
-(** Register a capped strategy's holding legs once at spawn. The primary leg must be
-    first; [Config.inventory_legs_for] guarantees that order. Returns the snapshot slot. *)
+(** Register an asset's holding legs once at spawn. The primary leg must be first;
+    [Config.inventory_legs_for] guarantees that order. Returns the snapshot slot. *)
 let register_asset ~exchange ~symbol ~legs =
   start ();
-  let key = String.lowercase_ascii (String.trim exchange) ^ "|" ^ symbol in
+  let exchange = String.lowercase_ascii (String.trim exchange) in
+  let key = exchange ^ "|" ^ symbol in
   Mutex.lock asset_mutex;
   let idx, added =
     match Hashtbl.find_opt asset_index_cache key with
@@ -266,7 +330,19 @@ let register_asset ~exchange ~symbol ~legs =
         | [] -> [ exchange, symbol ]
         | _ -> legs
       in
-      Atomic.set asset_specs (Array.append specs [| { as_legs = Array.of_list legs } |]);
+      let legs =
+        List.map
+          (fun (leg_exchange, leg_symbol) ->
+            String.lowercase_ascii (String.trim leg_exchange), leg_symbol)
+          legs
+      in
+      let spec =
+        { as_exchange = exchange
+        ; as_asset = Config.base_coin_of_symbol symbol
+        ; as_legs = Array.of_list legs
+        }
+      in
+      Atomic.set asset_specs (Array.append specs [| spec |]);
       Hashtbl.replace asset_index_cache key idx;
       idx, true
   in
@@ -286,12 +362,6 @@ let enabled () = Atomic.get started
     overlay's [parent_fundable] gate. *)
 let parent_unfunded ~oracle_active ~capital_low ~exposure_high =
   (not oracle_active) || capital_low || exposure_high
-;;
-
-let pct_ratio value denominator =
-  if denominator > 0.0 && Float.is_finite denominator && Float.is_finite value
-  then value /. denominator *. 100.0
-  else Float.nan
 ;;
 
 (** Clear band for the exposure latch: once breached, the ratio must fall this fraction
@@ -330,7 +400,7 @@ let breached
     portfolio_hit || venue_hit
 ;;
 
-(** Percentages for transition logs only; not on the steady-state path. *)
+(** Percentages for transition logs and dashboard detail; not on the steady-state path. *)
 let ratios ~venue_position_value ~portfolio_position_value ~portfolio_value ~venue_value =
   ( pct_ratio portfolio_position_value portfolio_value
   , pct_ratio venue_position_value venue_value )

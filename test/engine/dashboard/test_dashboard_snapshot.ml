@@ -246,6 +246,96 @@ let test_asset_chart_renders_perp_orders () =
   Alcotest.(check int) "chart height matches the viewport" 50 (Notty.I.height img)
 ;;
 
+let render_text ?(width = 160) ?(height = 50) img =
+  let buf = Buffer.create 65536 in
+  Notty.Render.to_buffer buf Notty.Cap.ansi (0, 0) (width, height) img;
+  Buffer.contents buf
+;;
+
+let contains_sub str sub =
+  let len_s = String.length str in
+  let len_sub = String.length sub in
+  let rec loop i =
+    if i + len_sub > len_s
+    then false
+    else if String.sub str i len_sub = sub
+    then true
+    else loop (i + 1)
+  in
+  len_sub = 0 || loop 0
+;;
+
+let test_asset_exposure_by_asset_and_venue () =
+  let json =
+    `Assoc
+      [ ( "strategies"
+        , `Assoc
+            [ ( "BTC/USDC"
+              , strategy_json ~exchange:"hyperliquid" ~base_asset:"BTC" () )
+            ; ( "BTC/USD"
+              , strategy_json ~exchange:"kraken" ~base_asset:"BTC" () )
+            ] )
+      ; ( "exposure"
+        , `Assoc
+            [ ( "BTC"
+              , `Assoc
+                  [ "portfolio_pct", `Float 5.0
+                  ; ( "venues"
+                    , `Assoc
+                        [ "hyperliquid", `Float 12.5; "kraken", `Float 3.25 ] )
+                  ] )
+            ] )
+      ]
+  in
+  let s = Snapshot.of_json json in
+  (* Portfolio % is cross-venue and shared by both BTC/* pair views; venue % stays
+     specific to each trading venue. *)
+  let hl_venue, hl_portfolio =
+    Snapshot.exposure_for s ~asset:"BTC" ~exchange:"hyperliquid"
+  in
+  Alcotest.(check (option (float 1e-9))) "HL venue pct" (Some 12.5) hl_venue;
+  Alcotest.(check (option (float 1e-9))) "HL portfolio pct" (Some 5.0) hl_portfolio;
+  let kr_venue, kr_portfolio =
+    Snapshot.exposure_for s ~asset:"BTC" ~exchange:"kraken"
+  in
+  Alcotest.(check (option (float 1e-9))) "Kraken venue pct" (Some 3.25) kr_venue;
+  Alcotest.(check (option (float 1e-9))) "Kraken portfolio pct" (Some 5.0) kr_portfolio;
+  let missing_venue, missing_portfolio =
+    Snapshot.exposure_for s ~asset:"ETH" ~exchange:"hyperliquid"
+  in
+  Alcotest.(check bool) "missing asset has no venue pct" true (missing_venue = None);
+  Alcotest.(check bool)
+    "missing asset has no portfolio pct"
+    true
+    (missing_portfolio = None);
+  let hl_text =
+    render_text (Asset_graph.render_asset_detail 160 50 "strat:hyperliquid:BTC/USDC" s)
+  in
+  let kr_text =
+    render_text (Asset_graph.render_asset_detail 160 50 "strat:kraken:BTC/USD" s)
+  in
+  Alcotest.(check bool)
+    "HL detail shows venue %"
+    (contains_sub hl_text "12.5%")
+    true;
+  Alcotest.(check bool)
+    "HL detail shows portfolio %"
+    (contains_sub hl_text "5.00%")
+    true;
+  Alcotest.(check bool)
+    "Kraken detail shows its own venue %"
+    (contains_sub kr_text "3.25%")
+    true;
+  Alcotest.(check bool)
+    "Kraken detail shows the shared portfolio %"
+    (contains_sub kr_text "5.00%")
+    true;
+  Alcotest.(check bool)
+    "Kraken detail does not borrow HL's venue %"
+    (contains_sub kr_text "12.5%")
+    false
+;;
+
 let test_latency_and_oracle_parsing () =
   let metric =
     `Assoc
@@ -416,6 +506,10 @@ let () =
             "zoom clamp anchors the deepest order"
             `Quick
             test_zoom_clamps_to_deepest_order
+        ; Alcotest.test_case
+            "asset exposure is per-asset and per-venue"
+            `Quick
+            test_asset_exposure_by_asset_and_venue
         ; Alcotest.test_case
             "latency and oracle parsing"
             `Quick

@@ -473,6 +473,24 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
           ; I.string a_text (format_usd quote_bal)
           ]
     in
+    (* Concentration row. Portfolio % is the cross-venue asset holding (shared by every
+       BTC/* view); venue % is this trading venue's own holding against its total value. *)
+    let exposure_row =
+      let venue_pct, portfolio_pct =
+        Snapshot.exposure_for snapshot ~asset:a.asset ~exchange:a.exchange
+      in
+      let pct_str = function
+        | Some v when Float.is_finite v -> format_pct v
+        | _ -> "--"
+      in
+      I.hcat
+        [ I.string a_label " Venue %: "
+        ; I.string a_cyan (pct_str venue_pct)
+        ; I.string a_dim " │ "
+        ; I.string a_label "Portfolio %: "
+        ; I.string a_cyan (pct_str portfolio_pct)
+        ]
+    in
     (* Latency row: the asset's own INTERNAL (in-process) and EXTERNAL (venue) windows,
        keyed per-symbol in the snapshot's [latencies]. Shows the p99 of the headline
        metrics with the same warn/crit coloring as the ENGINE LATENCY table
@@ -723,6 +741,7 @@ let render_asset_detail w h asset_key (snapshot : Snapshot.t) =
         I.vcat
           ([ close_row w (I.hcat [ I.string a_border " │"; r1 ])
            ; close_row w (I.hcat [ I.string a_border " │"; r2 ])
+           ; close_row w (I.hcat [ I.string a_border " │"; exposure_row ])
            ]
            @ (match ladder_line with
               | Some l -> [ close_row w l ]

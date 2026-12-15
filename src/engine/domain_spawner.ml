@@ -2026,8 +2026,9 @@ let asset_domain_worker
       else None
     in
     (* Cold-path exposure wiring: limits and the venue's snapshot slot are fixed at spawn.
-       A domain with no cap pays one [None] match per cycle and never touches the
-       valuation snapshot. *)
+       Every primary asset registers its holding legs so the dashboard can show the
+       asset-level venue/portfolio concentration even without a max_exposure cap; a domain
+       with no cap only pays one [None] match per cycle on the hot path. *)
     let exposure_limits = asset_with_fees.max_exposure in
     let exposure_venue_idx =
       match exposure_limits with
@@ -2035,9 +2036,9 @@ let asset_domain_worker
       | Some _ -> Exposure.venue_index ~exchange:asset_with_fees.exchange
     in
     let exposure_asset_idx =
-      match exposure_limits with
-      | None -> -1
-      | Some _ ->
+      if String.equal asset_with_fees.strategy ""
+      then -1
+      else (
         let legs =
           Config.inventory_legs_for
             ~exchange:asset_with_fees.exchange
@@ -2046,7 +2047,7 @@ let asset_domain_worker
         Exposure.register_asset
           ~exchange:asset_with_fees.exchange
           ~symbol:asset_with_fees.symbol
-          ~legs
+          ~legs)
     in
     let cached_fng_check_threshold = config.fng_check_threshold in
     let wakeup_sync =
@@ -6203,8 +6204,7 @@ let spawn_supervised_domains_for_assets
   (* Start the off-cycle workers here, on the main domain, before any trading domain is
      pinned or promoted: a domain spawned from a trading domain inherits its CPU pin and
      scheduling policy for the window before it re-pins itself. *)
-  if List.exists (fun (t : Config.trading_config) -> t.max_exposure <> None) assets
-  then Exposure.start ();
+  if assets <> [] then Exposure.start ();
   if Config.get_overlay_instances () <> []
      || get_overlay_controllers () <> []
      || config.strategy_trace
