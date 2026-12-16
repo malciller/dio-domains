@@ -204,11 +204,45 @@ let parse_cpu_list s =
       | _ -> None))
 ;;
 
-(** The trading CPU list to hand out round-robin: [DIO_TRADING_CPUS] if set, else the
-    detected P-cores, else [[]] (no pinning). *)
+(** Parse an operator CPU list and keep only CPUs that exist on this host (and are in
+    the container's cpuset). A deploy can be replicated to a host with a different CPU
+    topology, so an out-of-range pin must fall back to topology detection instead of
+    silently disabling affinity. Returns [None] when the variable is unset or names no
+    CPU available here. *)
+let configured_cpus name =
+  match Sys.getenv_opt name with
+  | None -> None
+  | Some s ->
+    let requested = parse_cpu_list s in
+    let available = online_cpus () in
+    let valid = List.filter (fun cpu -> List.mem cpu available) requested in
+    if valid = []
+    then (
+      Logging.warn_f
+        ~section:"affinity"
+        "%s=%s names no CPUs available on this host (available: %s); auto-detecting"
+        name
+        s
+        (String.concat "," (List.map string_of_int available));
+      None)
+    else (
+      if List.length valid <> List.length requested
+      then
+        Logging.warn_f
+          ~section:"affinity"
+          "%s=%s names CPUs outside this host's available set (%s); using %s"
+          name
+          s
+          (String.concat "," (List.map string_of_int available))
+          (String.concat "," (List.map string_of_int valid));
+      Some valid)
+;;
+
+(** The trading CPU list to hand out round-robin: [DIO_TRADING_CPUS] if set and valid on
+    this host, else the detected P-cores, else [[]] (no pinning). *)
 let trading_cpus () =
-  match Sys.getenv_opt "DIO_TRADING_CPUS" with
-  | Some s -> parse_cpu_list s
+  match configured_cpus "DIO_TRADING_CPUS" with
+  | Some cpus -> cpus
   | None -> detect_p_core_cpus ()
 ;;
 
@@ -288,8 +322,8 @@ let make_allocator () =
     siblings come last: an idle-priority spinner or a parse worker on a sibling still
     competes for the trading core's execution ports, so E-cores are the better default. *)
 let background_cpus () =
-  match Sys.getenv_opt "DIO_BACKGROUND_CPUS" with
-  | Some s -> parse_cpu_list s
+  match configured_cpus "DIO_BACKGROUND_CPUS" with
+  | Some cpus -> cpus
   | None ->
     let trading = trading_cpus () in
     let trading_cores = List.filter_map core_key trading |> List.sort_uniq compare in
@@ -362,11 +396,7 @@ let pin_self_background () = pin_self (next_background_cpu ())
 (** Dedicated parse CPUs: [DIO_PARSE_CPUS]. Parsing is on the feed critical path, so an
     operator who supplies P-cores here gets one shard per core. Unset leaves the scheduler
     in charge. Read at spawn, after dotenv. *)
-let parse_cpus () =
-  match Sys.getenv_opt "DIO_PARSE_CPUS" with
-  | Some s -> parse_cpu_list s
-  | None -> []
-;;
+let parse_cpus () = Option.value ~default:[] (configured_cpus "DIO_PARSE_CPUS")
 
 let parse_cursor = Atomic.make 0
 

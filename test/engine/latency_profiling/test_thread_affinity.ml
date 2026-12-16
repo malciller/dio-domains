@@ -22,6 +22,21 @@ let test_configure_rebuilds () =
   check_cpu "reconfigured" 4 (Thread_affinity.next_background_cpu ())
 ;;
 
+let test_invalid_cpus_fall_back () =
+  Unix.putenv "DIO_BACKGROUND_CPUS" "999,1000";
+  Thread_affinity.configure ();
+  let cpus = Thread_affinity.background_cpus () in
+  Alcotest.(check bool)
+    "invalid background list falls back to available CPUs"
+    true
+    (cpus <> [] && not (List.exists (fun c -> c = 999 || c = 1000) cpus));
+  Unix.putenv "DIO_PARSE_CPUS" "999";
+  Alcotest.(check (list int))
+    "invalid parse list is ignored"
+    []
+    (Thread_affinity.parse_cpus ())
+;;
+
 let () =
   Alcotest.run
     "thread_affinity"
@@ -34,6 +49,10 @@ let () =
             "configure rebuilds the allocator"
             `Quick
             test_configure_rebuilds
+        ; Alcotest.test_case
+            "out-of-range cpu pins fall back to detected topology"
+            `Quick
+            test_invalid_cpus_fall_back
         ] )
     ]
 ;;
