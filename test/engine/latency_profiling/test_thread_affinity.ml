@@ -6,31 +6,45 @@
 
 [@@@alert "-unsafe_multidomain"]
 
+let available_cpus () =
+  match Thread_affinity.online_cpus () with
+  | [] -> [ 0 ]
+  | cpus -> cpus
+;;
+
 let check_cpu = Alcotest.(check int)
 
 let test_configure_after_env () =
-  Unix.putenv "DIO_BACKGROUND_CPUS" "2,3";
+  let cpus = available_cpus () in
+  let first = List.hd cpus in
+  let second = List.nth cpus (1 mod List.length cpus) in
+  Unix.putenv "DIO_BACKGROUND_CPUS" (Printf.sprintf "%d,%d" first second);
   Thread_affinity.configure ();
-  check_cpu "first" 2 (Thread_affinity.next_background_cpu ());
-  check_cpu "second" 3 (Thread_affinity.next_background_cpu ());
-  check_cpu "wraps" 2 (Thread_affinity.next_background_cpu ())
+  check_cpu "first" first (Thread_affinity.next_background_cpu ());
+  check_cpu "second" second (Thread_affinity.next_background_cpu ());
+  check_cpu "wraps" first (Thread_affinity.next_background_cpu ())
 ;;
 
 let test_configure_rebuilds () =
-  Unix.putenv "DIO_BACKGROUND_CPUS" "4";
+  let cpus = available_cpus () in
+  let expected = List.nth cpus (List.length cpus - 1) in
+  Unix.putenv "DIO_BACKGROUND_CPUS" (string_of_int expected);
   Thread_affinity.configure ();
-  check_cpu "reconfigured" 4 (Thread_affinity.next_background_cpu ())
+  check_cpu "reconfigured" expected (Thread_affinity.next_background_cpu ())
 ;;
 
 let test_invalid_cpus_fall_back () =
-  Unix.putenv "DIO_BACKGROUND_CPUS" "999,1000";
+  let cpus = available_cpus () in
+  let invalid = List.fold_left max 0 cpus + 1000 in
+  Unix.putenv "DIO_BACKGROUND_CPUS" (Printf.sprintf "%d,%d" invalid (invalid + 1));
   Thread_affinity.configure ();
-  let cpus = Thread_affinity.background_cpus () in
+  let background = Thread_affinity.background_cpus () in
   Alcotest.(check bool)
     "invalid background list falls back to available CPUs"
     true
-    (cpus <> [] && not (List.exists (fun c -> c = 999 || c = 1000) cpus));
-  Unix.putenv "DIO_PARSE_CPUS" "999";
+    (background <> []
+     && not (List.exists (fun c -> c = invalid || c = invalid + 1) background));
+  Unix.putenv "DIO_PARSE_CPUS" (string_of_int invalid);
   Alcotest.(check (list int))
     "invalid parse list is ignored"
     []
