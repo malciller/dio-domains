@@ -290,7 +290,6 @@ let test_accumulation_round_trip () =
       ; last_fill_oid = Some "abc"
       ; last_buy_fill_price = Some 100.0
       ; last_buy_fill_qty = Some 0.5
-      ; last_buy_sellable_qty = 0.45
       ; last_sell_fill_price = None
       ; last_sell_fill_qty = None
       ; buy_lots = [ 100.0, 0.5; 99.0, 0.25 ]
@@ -317,10 +316,6 @@ let test_accumulation_round_trip () =
       "round-trip buy price"
       (Some 100.0)
       loaded.A.last_buy_fill_price;
-    Alcotest.(check (float 1e-12))
-      "round-trip sellable qty"
-      0.45
-      loaded.A.last_buy_sellable_qty;
     Alcotest.(check (option (float 1e-12)))
       "round-trip sell price"
       None

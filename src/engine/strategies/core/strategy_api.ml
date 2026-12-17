@@ -365,7 +365,6 @@ module Strategy = struct
             ; last_fill_oid = state.last_fill_oid
             ; last_buy_fill_price = state.last_buy_fill_price
             ; last_buy_fill_qty = state.last_buy_fill_qty
-            ; last_buy_sellable_qty = state.last_buy_sellable_qty
             ; last_sell_fill_price = state.last_sell_fill_price
             ; last_sell_fill_qty = state.last_sell_fill_qty
             ; buy_lots = state.buy_lots

@@ -49,6 +49,13 @@ let balance_delta_epsilon = 1e-9
     snapshot past this bound and the balance-dependent paths wait it out. *)
 let sweep_max_balance_age_s = 10.0
 
+(** Balance-snapshot age bound for sell sizing. None (direct callers) is fresh. *)
+let balance_fresh ~base_balance_age =
+  match base_balance_age with
+  | Some age -> age <= sweep_max_balance_age_s
+  | None -> true
+;;
+
 (** Sell-hold overlays, parameterized over the hold list and the last balance delta so
     this module stays independent of strategy state. [holds] is oldest-first:
     [(placed_at, qty)]. Callers persist the returned list; these are pure transformations. *)
@@ -83,6 +90,7 @@ let no_unnetted_hold = [], 0.0
 let no_unreflected_credit = [], 0.0
 
 let unnetted_sell_hold
+  ~pin_holds
   ~use_unnetted
   ~allow_message_certify
   ~holds
@@ -115,7 +123,9 @@ let unnetted_sell_hold
       let rec go unnetted acc = function
         | [] -> List.rev acc, unnetted
         | (placed_at, qty) :: rest ->
-          let grace_expired = placed_at < grace_cutoff in
+          (* Pending credits can mask fills behind flat frames; pin holds so credits and
+             holds cancel instead of expiring into an over-reported available. *)
+          let grace_expired = (placed_at < grace_cutoff) && not pin_holds in
           let released_by_message = message_may_certify && placed_at < cutoff in
           if grace_expired || released_by_message
           then go unnetted acc rest

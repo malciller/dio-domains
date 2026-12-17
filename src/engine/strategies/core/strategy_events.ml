@@ -127,7 +127,6 @@ let flush_persistence asset_symbol =
           , state.last_buy_fill_price
           , state.last_sell_fill_price
           , state.last_buy_fill_qty
-          , state.last_buy_sellable_qty
           , state.last_sell_fill_qty
           , state.buy_lots
           , state.applied_fill_ids
@@ -144,7 +143,6 @@ let flush_persistence asset_symbol =
         , last_buy_fill_price
         , last_sell_fill_price
         , last_buy_fill_qty
-        , last_buy_sellable_qty
         , last_sell_fill_qty
         , buy_lots
         , applied_fill_ids
@@ -172,7 +170,6 @@ let flush_persistence asset_symbol =
           ; last_fill_oid
           ; last_buy_fill_price
           ; last_buy_fill_qty
-          ; last_buy_sellable_qty
           ; last_sell_fill_price
           ; last_sell_fill_qty
           ; buy_lots
@@ -708,7 +705,6 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
           ; last_fill_oid = state.last_fill_oid
           ; last_buy_fill_price = state.last_buy_fill_price
           ; last_buy_fill_qty = state.last_buy_fill_qty
-          ; last_buy_sellable_qty = state.last_buy_sellable_qty
           ; last_sell_fill_price = state.last_sell_fill_price
           ; last_sell_fill_qty = state.last_sell_fill_qty
           ; buy_lots = state.buy_lots
@@ -722,7 +718,6 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
       <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_price;
       state.last_buy_fill_qty
       <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_qty;
-      state.last_buy_sellable_qty <- net_qty;
       state.buy_lots <- updated.Dio_persistence.Base_accumulation_store.buy_lots;
       state.applied_fill_ids
       <- updated.Dio_persistence.Base_accumulation_store.applied_fill_ids;
@@ -788,7 +783,6 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
           <- (match state.buy_lots with
               | (lot_price, _) :: rest -> (lot_price, net_qty -. skim) :: rest
               | [] -> []);
-          state.last_buy_sellable_qty <- Float.max 0.0 (net_qty -. skim);
           state.persistence_dirty <- true;
           Logging.info_f
             ~section
@@ -975,10 +969,19 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
                netting. Gross-balance venues fall by the sold qty at fill. *)
             not state.cached_ecfg.use_accumulation_sells
          then state.position_base <- Float.max 0.0 (state.position_base -. acc_qty));
-       (* Base that just sold may have been riding the unreflected-buy bridge: retire it
-          FIFO so the overlay cannot keep offering base that has already left the account. *)
+       (* Retire sold base from the unreflected-buy overlay FIFO. On hold-netted venues,
+          retire sell holds by the same amount so flat frames cannot strand a phantom hold
+          that pins available to zero. *)
        if acc_qty > 0.0 && not state.startup_replay
-       then ignore (Strategy_lifecycle.consume_buy_credits ~state ~qty:acc_qty);
+       then (
+         let credit_consumed =
+           Strategy_lifecycle.consume_buy_credits ~state ~qty:acc_qty
+         in
+         if credit_consumed > 1e-12 && state.cached_ecfg.hold_netted_from_venue_state
+         then
+           Strategy_lifecycle.consume_sell_hold_netting
+             ~state
+             ~amount:credit_consumed);
        state.last_sell_fill_qty <- Some acc_qty;
        (* A sell lets the ladder re-enter above the last buy fill. *)
        state.buy_rung_owed <- false;
@@ -993,7 +996,6 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
          ; last_fill_oid = state.last_fill_oid
          ; last_buy_fill_price = state.last_buy_fill_price
          ; last_buy_fill_qty = state.last_buy_fill_qty
-         ; last_buy_sellable_qty = state.last_buy_sellable_qty
          ; last_sell_fill_price = state.last_sell_fill_price
          ; last_sell_fill_qty = state.last_sell_fill_qty
          ; buy_lots = state.buy_lots

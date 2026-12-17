@@ -1399,6 +1399,7 @@ let sell_leg_prepare
 let sell_place_should ~state ~asset_balance ~pre =
   pre.sp_should_trigger_sell
   && (not (Float.is_nan asset_balance))
+  && Platform_accounting.balance_fresh ~base_balance_age:pre.sp_base_balance_age
   && (not (has_active_sell state))
   && ((not state.asset_low) || pre.sp_asset_low_residual_ok)
   && not pre.sp_is_sell_on_cooldown
@@ -1447,11 +1448,46 @@ let prune_persisted_sell_level ~(state : strategy_state) price =
     true)
 ;;
 
+(** Distinguishes ledger lag from dust below the venue floor. Top-level: no per-call
+    closure on the hot path. *)
+let shortfall_is_bookkeeping
+  ~available
+  ~venue_balance
+  ~reserved_tradeable
+  ~venue_min_qty
+  ~min_notional
+  ~sell_price
+  =
+  let min_placeable_base =
+    if min_notional > 0.0 && sell_price > 0.0
+    then Float.max venue_min_qty (min_notional /. sell_price)
+    else venue_min_qty
+  in
+  if available <= 1e-12
+  then venue_balance >= reserved_tradeable -. 1e-9
+  else Float.max 0.0 (venue_balance -. reserved_tradeable) >= min_placeable_base -. 1e-9
+;;
+
 (** Branch: place the owed or restored sell. The owed/restore choice is decided in
     [sell_leg_prepare_into] ([pre.sp_sell_owed]) so a fresh fill's rung always wins over a
     restore in the same cycle. *)
 let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price ~ecfg ~pre
   =
+  if not (Platform_accounting.balance_fresh ~base_balance_age:pre.sp_base_balance_age)
+  then
+    log_sell_block
+      ~state
+      ~now
+      ~symbol:asset.symbol
+      ~kind:"balance snapshot stale"
+      (fun () ->
+         Printf.sprintf
+           "base balance snapshot stale (age %s) - waiting for a fresh balance before \
+            sizing a sell"
+           (match pre.sp_base_balance_age with
+            | Some a -> Printf.sprintf "%.2fs" a
+            | None -> "unknown"))
+  else (
   let is_alpaca = pre.sp_is_alpaca in
   (* The grid's own instrument class, printed on every placement so a spot rung can never
      be mistaken for a carry perp order in the log. *)
@@ -1471,19 +1507,9 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   (* One sizing basis on every venue: computed once in prepare from the venue's available
      figure (see [sellable_available]). *)
   let available = pre.sp_available_base in
-  (* Sell sizing ownership. An owed sell (a buy fill's 1:1 sell, a buy placement
-     companion, inventory recovery after a balance/oracle event, the uncommitted-inventory
-     fallback) is strategy-sized on every venue: price anchored on the last buy fill +
-     grid interval, qty 1:1 with the fill plus the sub-lot floor residual carried from the
-     previous sell, clamped to sellable inventory. Without the carry, every rung leaves
-     its own floor residual behind and the account accumulates them. The persisted level
-     file never dictates the price or sizing of a new sell. Its only role is restoration:
-     re-placing a rung the venue dropped (Alpaca fractional orders are [day] during
-     regular hours, and its fractional GTC is cancelled at 8 PM ET, so resting rungs still
-     die at a session boundary) at its recorded price/qty. Restoration is selected only
-     when no new sell is owed, so the two obligations cannot hijack each other; a
-     restoration level below the venue's real minimum is pruned at the venue-minimum gate
-     below instead of wedging the maintenance path. *)
+  (* Owed sells are sized from safe available; persisted levels only restore dropped
+     rungs at their recorded price/qty. A restore below the venue minimum is pruned
+     below, never wedges maintenance. *)
   let new_sell_owed = pre.sp_sell_owed in
   let target_sell_price_opt, target_sell_qty_override =
     if ecfg.remaintain_expired_sells
@@ -1519,24 +1545,13 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
       | _ -> None, None)
     else None, None
   in
-  (* Normal sells clear the newest fill plus the previous rung's sub-lot floor residual;
-     only a restore keeps its own recorded size. *)
+  (* New sells use safe available: venue base plus un-netted buy credits, minus
+     reserved_base, committed sells, and un-netted holds. Sub-lot remainder stays in
+     balance for the next evaluation. Only restore keeps its recorded size. *)
   let qty =
     match target_sell_qty_override with
     | Some tq -> tq
-    | None ->
-      if pre.sp_inventory_owed
-      then available
-      else (
-        let base =
-          if state.last_buy_sellable_qty > 0.0
-          then state.last_buy_sellable_qty
-          else (
-            match state.last_buy_fill_qty with
-            | Some q when q > 0.0 -> q
-            | _ -> venue_lot_qty state.grid_qty asset.exchange state)
-        in
-        base +. state.sell_floor_carry)
+    | None -> available
   in
   let sell_price =
     match target_sell_price_opt with
@@ -1560,6 +1575,16 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
     then Float.max min_order_size state.cached_venue_min_qty
     else min_order_size
   in
+  let min_notional =
+    if state.cached_venue_min_notional > 0.0
+    then state.cached_venue_min_notional
+    else if is_alpaca
+    then 1.0
+    else 0.0
+  in
+  let reserved_tradeable =
+    Float.max 0.0 (state.reserved_base -. Float.max 0.0 state.staked_base)
+  in
   let sell_mult = Float.min 1.0 (Float.max 0.0 state.cached_sell_mult) in
   (* Sell sizing. Kraken's lot size and grid interval are large enough to withhold the
      [(1 - sell_mult)] slice inside the order itself, so the sell is [qty * sell_mult].
@@ -1576,72 +1601,15 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
      so it can never be offered again - not even when the venue reports a gross figure or
      its open-order feed momentarily drops a live order. *)
   let target_q = round_qty sell_qty asset.symbol asset.exchange in
-  (* Keep only the sub-lot floor remainder. It is added to the next owed sell, so the
-     account holds at most one lot of floor dust instead of one lot per cycle. The carry
-     is committed only once the sell is actually pushed: writing it before the placement
-     gates let a blocked rung compound its carry on every retry, so the next attempt was
-     sized larger than the inventory it was owed. *)
-  let sell_floor_carry_next =
-    if target_sell_qty_override = None
-    then Float.max 0.0 (sell_qty -. target_q)
-    else state.sell_floor_carry
-  in
   let effective_sell_qty, balance_ok =
     if ecfg.use_reserved_base_guard
     then (
-      let rounded_avail = round_qty available asset.symbol asset.exchange in
-      (* The surplus sweep sizes a triggered sell to the WHOLE non-reserved balance. Its
-         basis ([available]) is the venue figure overlaid by the un-netted buy credits,
-         and on a hold-netted venue [committed_sell] collapses to the short
-         [unnetted_hold] overlay. Under a burst the figure momentarily over-reports (a buy
-         is credited before the feed nets it, and a sell fill does not decrement the
-         ledger on accumulation venues), so sweeping the full available can offer base
-         that already left - dipping into reserved_base. The sweep therefore runs only
-         while both feed-lag overlays are clear; with an un-netted sell hold or buy credit
-         outstanding the owed 1:1 lot is placed and the hold guard re-armed. It also
-         cannot run where the order withholds the retention slice ([sell_uses_mult]):
-         selling the whole float would sell that slice back and leave the accrual
-         unbacked. *)
-      let sweep_eligible =
-        (not is_alpaca)
-        && (not ecfg.sell_uses_mult)
-        && target_sell_qty_override = None
-        && not ecfg.remaintain_expired_sells
-      in
-      let sizing_basis_clean = unnetted_hold <= 1e-12 && unreflected_credit <= 1e-12 in
+      (* New sells already equal safe available; restore and sell_uses_mult keep their
+         explicit size. *)
       if available >= target_q -. 1e-6 && target_q > 0.0
       then
-        if sweep_eligible
-           && sizing_basis_clean
-           && rounded_avail >= target_q
-           && rounded_avail >= min_order_size -. 1e-9
-        then (
-          Logging.debug_f
-            ~section
-            "Sell order sized for %s: target_q %.8f + non-reserved surplus (available \
-             %.8f) -> sized to %.8f (min_order_size %.8f)"
-            asset.symbol
-            target_q
-            available
-            rounded_avail
-            min_order_size;
-          rounded_avail, true)
-        else if target_q >= min_order_size -. 1e-9
-        then (
-          if sweep_eligible
-             && (not sizing_basis_clean)
-             && rounded_avail > target_q +. 1e-9
-          then
-            Logging.debug_f
-              ~section
-              "Sell order capped for %s at the owed qty %.8f (surplus %.8f withheld): \
-               sizing basis un-netted (hold %.8f, credit %.8f)"
-              asset.symbol
-              target_q
-              rounded_avail
-              unnetted_hold
-              unreflected_credit;
-          target_q, true)
+        if target_q >= min_order_size -. 1e-9
+        then target_q, true
         else (
           log_sell_block
             ~state
@@ -1656,6 +1624,7 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
           0.0, false)
       else if available >= venue_min_qty -. 1e-9
       then
+        let rounded_avail = round_qty available asset.symbol asset.exchange in
         if rounded_avail >= venue_min_qty -. 1e-9 && rounded_avail > 0.0
         then (
           Logging.debug_f
@@ -1671,10 +1640,16 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
             min_order_size;
           rounded_avail, true)
         else (
-          (* The venue still holds at least the owed qty: the shortfall is bookkeeping
-             (the reserved skim + resting-sell commitments consume the whole ledger), not
-             a dust balance. Keep the owed rung; it places once the figures settle. *)
-          if venue_balance >= target_q -. 1e-9 then sell_transient := true;
+          (* Venue still covers the floor: ledger lag, not dust; keep the rung owed. *)
+          if
+            shortfall_is_bookkeeping
+              ~available
+              ~venue_balance
+              ~reserved_tradeable
+              ~venue_min_qty
+              ~min_notional
+              ~sell_price
+          then sell_transient := true;
           log_sell_block
             ~state
             ~now
@@ -1699,7 +1674,15 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
                  min_order_size);
           0.0, false)
       else (
-        if venue_balance >= target_q -. 1e-9 then sell_transient := true;
+        if
+          shortfall_is_bookkeeping
+            ~available
+            ~venue_balance
+            ~reserved_tradeable
+            ~venue_min_qty
+            ~min_notional
+            ~sell_price
+        then sell_transient := true;
         log_sell_block
           ~state
           ~now
@@ -1742,13 +1725,6 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   then (
     (* The NOTIONAL gate: enforce both venue minimum quantity / increment floor and venue
        quote-notional minimum floor. *)
-    let min_notional =
-      if state.cached_venue_min_notional > 0.0
-      then state.cached_venue_min_notional
-      else if is_alpaca
-      then 1.0
-      else 0.0
-    in
     let venue_min_ok q =
       q > 0.0
       && q >= venue_min_qty -. 1e-9
@@ -1801,7 +1777,6 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
       if push_order ~now ~state sell_order
       then (
         sell_pushed := true;
-        state.sell_floor_carry <- sell_floor_carry_next;
         state.asset_low <- false;
         state.last_sell_block_reason <- "";
         (* Arm the unnetted-hold guard for venues that opt in: until a value-changing
@@ -1903,7 +1878,7 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
                 effective_sell_qty));
       nothing_placeable := true))
   else if not !sell_transient
-  then nothing_placeable := true
+  then nothing_placeable := true)
 ;;
 
 (** Sell leg phase 2: place the owed or restored sell. Reference recombination. *)

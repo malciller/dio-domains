@@ -2511,11 +2511,7 @@ let sell_finalize_facts c (t : Strategy_runtime.t) =
         st.just_filled_buy, st.resuming_after_balance_flag, Jac.has_active_sell st
       | None -> false, false, false
     in
-    let balance_fresh =
-      match c.cg_base_age with
-      | Some age -> age <= Platform_accounting.sweep_max_balance_age_s
-      | None -> true
-    in
+    let balance_fresh = Platform_accounting.balance_fresh ~base_balance_age:c.cg_base_age in
     Strategy_runtime.set_platform_bool t Slots.remaintain_expired_sells remaintain;
     Strategy_runtime.set_platform_bool
       t

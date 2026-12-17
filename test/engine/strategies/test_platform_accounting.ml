@@ -12,6 +12,7 @@ let test_arm_then_outstanding () =
   let holds = Platform_accounting.arm_sell_hold ~holds:[] ~qty:2.0 ~now:100.0 in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:true
       ~holds
@@ -28,6 +29,7 @@ let test_released_by_flat_message () =
   let holds = [ 100.0, 2.0 ] in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:true
       ~holds
@@ -46,6 +48,7 @@ let test_no_certify_on_flat () =
   let holds = [ 100.0, 2.0 ] in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~pin_holds:false
       ~allow_message_certify:false
       ~use_unnetted:true
       ~holds
@@ -62,6 +65,7 @@ let test_released_by_grace () =
   let holds = [ 100.0, 2.0 ] in
   let _, unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:true
       ~holds
@@ -76,6 +80,7 @@ let test_disabled () =
   let holds = [ 100.0, 2.0 ] in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:false
       ~holds

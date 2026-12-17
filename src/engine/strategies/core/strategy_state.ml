@@ -293,15 +293,8 @@ type strategy_state =
       (* fill price of most recent sell; cost basis for consecutive sells *)
   ; mutable last_buy_fill_qty : float option
       (* full received qty of the most recent buy; not reduced by a skim (cost basis) *)
-  ; mutable last_buy_sellable_qty : float
-      (* most recent buy minus its skimmed slice: what the owed 1:1 sell may offer. 0 =
-         unknown (restart); callers fall back to [last_buy_fill_qty]. *)
-  ; mutable sell_floor_carry : float
-      (* sub-lot remainder of the previous owed sell (less than one venue lot). Added to
-         the next sell so a base-fee-sized fill that floors down does not leave one lot
-         behind every cycle. *)
   ; mutable last_sell_fill_qty : float option
-      (* filled qty of most recent sell; sizes consecutive sells *)
+      (* filled qty of most recent sell; accounting/diagnostics *)
   ; mutable buy_lots : (float * float) list
       (* unspent buy fills, newest first; one consumed per credited sell so a run of buys
          cannot be re-anchored to its deepest fill *)
@@ -685,11 +678,6 @@ let rec get_strategy_state asset_symbol =
     let persisted_last_sell_fill_qty =
       opt (fun a -> a.Dio_persistence.Base_accumulation_store.last_sell_fill_qty)
     in
-    let persisted_last_buy_sellable_qty =
-      match persisted_accumulation with
-      | Some a -> a.Dio_persistence.Base_accumulation_store.last_buy_sellable_qty
-      | None -> 0.0
-    in
     let persisted_buy_lots =
       match persisted_accumulation with
       | Some a -> a.Dio_persistence.Base_accumulation_store.buy_lots
@@ -777,8 +765,6 @@ let rec get_strategy_state asset_symbol =
       ; last_buy_fill_price = persisted_last_buy_fill_price
       ; last_sell_fill_price = persisted_last_sell_fill_price
       ; last_buy_fill_qty = persisted_last_buy_fill_qty
-      ; last_buy_sellable_qty = persisted_last_buy_sellable_qty
-      ; sell_floor_carry = 0.0
       ; last_sell_fill_qty = persisted_last_sell_fill_qty
       ; buy_lots = persisted_buy_lots
       ; grid_qty = 0.0

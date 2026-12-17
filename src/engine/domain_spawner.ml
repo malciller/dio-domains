@@ -2190,8 +2190,6 @@ let asset_domain_worker
            <- a.Dio_persistence.Base_accumulation_store.accumulated_profit;
            st.profit_since_skim
            <- a.Dio_persistence.Base_accumulation_store.profit_since_skim;
-           st.last_buy_sellable_qty
-           <- a.Dio_persistence.Base_accumulation_store.last_buy_sellable_qty;
            st.buy_lots <- a.Dio_persistence.Base_accumulation_store.buy_lots;
            st.applied_fill_ids
            <- a.Dio_persistence.Base_accumulation_store.applied_fill_ids;

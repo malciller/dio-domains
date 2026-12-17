@@ -1187,15 +1187,8 @@ let test_unnetted_sell_hold_ignores_buy_increase () =
   drain ()
 ;;
 
-let test_surplus_sweep_capped_under_buy_burst () =
-  (* REGRESSION (reserved_base oversell, BTC/USDC 1% wick): within one balance-feed lag
-     window a buy fill is credited to the sizing overlay before the feed nets it, while a
-     sell fill does not decrement the ledger on an accumulation venue. The surplus sweep
-     then sized a triggered sell to the WHOLE non-reserved float - base that had already
-     left - and the sell dipped into reserved_base (the third sell was 2x the 1:1 lot).
-     The sweep now runs only on a caught-up basis: with a buy credit outstanding (or a
-     fresh buy), the owed 1:1 lot is placed and the hold guard re-armed. A caught-up basis
-     still sweeps, so the feature is preserved. *)
+let test_buy_burst_sells_safe_available () =
+  (* Two settled fills behind pending credits: sell offers both, reserve untouched. *)
   let symbol = "BURST_CAP/BTC/USDC" in
   Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:5;
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
@@ -1302,11 +1295,11 @@ let test_surplus_sweep_capped_under_buy_burst () =
   check bool "a sell is placed on the burst tick" true (burst_qty > 0.0);
   check
     bool
-    "the burst sell is capped at the owed 1:1 lot (no sweep into reserved_base)"
+    "the burst sells the whole safe available float (both fill credits, no reserve dip)"
     true
-    (abs_float (burst_qty -. lot) < 1e-9);
+    (abs_float (burst_qty -. (2.0 *. lot)) < 1e-9);
   drain ();
-  (* Caught-up basis (feed reflects the buys, no pending credit): the sweep still runs. *)
+  (* Feed reflects the buys: whole safe available still sells. *)
   state.just_filled_buy <- false;
   state.buy_credits_since_balance <- [];
   state.attributed_balance_increase <- 0.0;
@@ -1323,7 +1316,7 @@ let test_surplus_sweep_capped_under_buy_burst () =
   let swept_qty = placed_sell_qty () in
   check
     bool
-    "a caught-up basis still sweeps the non-reserved surplus"
+    "a caught-up basis sells the whole safe available balance"
     true
     (swept_qty > lot +. 1e-9);
   drain ()
@@ -5638,11 +5631,8 @@ let test_nothing_placeable_clears_latch () =
     state.just_filled_buy
 ;;
 
-let test_skimmed_fill_sell_uses_sellable_qty () =
-  (* The owed 1:1 sell offers the fill minus the skimmed slice. Sizing it from the whole
-     fill sells base the skim just moved into reserved_base, leaving the reserve unbacked;
-     repeated often enough it consumes the float and the ledger blocks every sell. Alpaca
-     has no surplus sweep, so the owed qty is what the order offers. *)
+let test_skimmed_fill_sell_uses_safe_available () =
+  (* Skim reserve is excluded; sell offers all non-reserved available balance (0.8). *)
   let symbol = "SKIM_SELLABLE_ANT" in
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
   state.exchange_id <- "alpaca";
@@ -5665,7 +5655,6 @@ let test_skimmed_fill_sell_uses_sellable_qty () =
   state.just_filled_buy_at <- 100.0;
   state.last_buy_fill_price <- Some 100.0;
   state.last_buy_fill_qty <- Some 0.1;
-  state.last_buy_sellable_qty <- 0.09;
   let asset =
     { Dio_strategies.Strategy_api.exchange = "alpaca"
     ; symbol
@@ -5704,22 +5693,20 @@ let test_skimmed_fill_sell_uses_sellable_qty () =
     ~oracle_halted:false;
   check
     bool
-    "the owed sell offers the fill minus the skim, not the whole fill"
+    "the owed sell offers the whole non-reserved available balance"
     true
     (List.exists
        (fun (o : Dio_strategies.Strategy_common.strategy_order) ->
          o.operation = Dio_strategies.Strategy_common.Place
          && o.side = Dio_strategies.Strategy_common.Sell
          && o.symbol = symbol
-         && abs_float (o.qty -. 0.09) < 1e-9)
+         && abs_float (o.qty -. 0.8) < 1e-9)
        (Dio_strategies.Strategy_api.get_pending_orders 101))
 ;;
 
-let test_floor_residual_carries_to_next_sell () =
-  (* A base-fee-sized fill can land just under a lot boundary. The sell floors down and
-     would leave one lot behind every cycle; the next sell must include that remainder so
-     only the final sub-lot is ever held. *)
-  let symbol = "FLOOR_CARRY_HL/BTC/USDC" in
+let test_sell_floors_safe_available () =
+  (* Below-lot fill remainder stays in the account and is included in next available. *)
+  let symbol = "FLOOR_SELL_HL/BTC/USDC" in
   Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:5;
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
   state.exchange_id <- "hyperliquid";
@@ -5729,24 +5716,20 @@ let test_floor_residual_carries_to_next_sell () =
   state.cached_qty_increment <- 0.00001;
   state.cached_venue_min_qty <- 0.0;
   state.cached_venue_min_notional <- 0.0;
-  state.position_base <- 0.001;
+  state.position_base <- 0.000209912;
   state.position_initialized <- true;
   state.position_venue_ts <- 99.0;
   state.reserved_base <- 0.0;
   state.attributed_balance_increase <- 0.0;
-  (* Keep the sizing basis un-netted so the surplus sweep does not replace the owed qty
-     with the whole venue float; this exercises the normal sell path. *)
-  state.buy_credits_since_balance <- [ 100.0, 0.0000001 ];
+  state.buy_credits_since_balance <- [];
   state.asset_low <- false;
   state.inflight_sell <- false;
   Sell_orders.clear state.open_sell_orders;
   state.pending_orders <- [];
-  state.sell_floor_carry <- 0.0;
   state.just_filled_buy <- true;
   state.just_filled_buy_at <- 100.0;
   state.last_buy_fill_price <- Some 50000.0;
   state.last_buy_fill_qty <- Some 0.000219912;
-  state.last_buy_sellable_qty <- 0.000209912;
   let asset =
     { Dio_strategies.Strategy_api.exchange = "hyperliquid"
     ; symbol
@@ -5777,7 +5760,7 @@ let test_floor_residual_carries_to_next_sell () =
       0.0
       (Dio_strategies.Strategy_api.get_pending_orders 100)
   in
-  let evaluate () =
+  let evaluate ~balance =
     Dio_strategies.Strategy_api.evaluate_sell_leg
       ~persisted_reconcile:
         (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
@@ -5786,7 +5769,7 @@ let test_floor_residual_carries_to_next_sell () =
       ~asset
       ~bid_price:50000.0
       ~ask_price:50001.0
-      ~asset_balance:0.001
+      ~asset_balance:balance
       ~buy_attempted:false
       ~ecfg
       ~locked_in_sells:0.0
@@ -5794,10 +5777,9 @@ let test_floor_residual_carries_to_next_sell () =
       ~oracle_halted:false
   in
   drain ();
-  evaluate ();
+  evaluate ~balance:0.000209912;
   check (float 1e-12) "first sell floors to the lot" 0.0002 (placed_sell_qty ());
-  check (float 1e-12) "floor remainder is carried" 0.000009912 state.sell_floor_carry;
-  (* A second fill starts a new cycle. Clear the just-dispatched order bookkeeping. *)
+  (* Next fill leaves 0.000219912 available; sell floors to 0.00021. *)
   drain ();
   state.pending_orders <- [];
   Sell_orders.clear state.open_sell_orders;
@@ -5809,11 +5791,12 @@ let test_floor_residual_carries_to_next_sell () =
     (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
        state.duplicate_key_sell);
   state.sell_holds_since_balance <- [];
+  state.position_base <- 0.000219912;
   state.just_filled_buy <- true;
-  evaluate ();
+  evaluate ~balance:0.000219912;
   check
     (float 1e-12)
-    "next sell clears the carried remainder"
+    "next sell floors the combined available balance"
     0.00021
     (placed_sell_qty ())
 ;;
@@ -5843,7 +5826,6 @@ let test_uncommitted_inventory_triggers_a_sell () =
   state.just_filled_buy <- false;
   state.last_buy_fill_price <- Some 110.0;
   state.last_buy_fill_qty <- Some 0.037;
-  state.last_buy_sellable_qty <- 0.037;
   state.persisted_sell_levels <- [ 115.0, 0.1 ];
   Sell_orders.clear state.open_sell_orders;
   Sell_orders.push state.open_sell_orders "resting-1" 115.0 0.1;
@@ -5899,8 +5881,8 @@ let test_uncommitted_inventory_triggers_a_sell () =
 let test_hl_empty_book_rearms_the_sell_leg () =
   (* Alpaca re-triggers itself through the persisted-level restore once its book empties;
      every other venue only woke on a fill, placement or a resting sell. An empty book
-     with a last buy fill now re-triggers the leg everywhere and the surplus sweep offers
-     the float above reserved_base. *)
+     with a last buy fill now re-triggers the leg everywhere and offers the whole safe
+     available balance above reserved_base. *)
   let symbol = "HL_EMPTY_BOOK/USDC" in
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
   state.exchange_id <- "hyperliquid";
@@ -5927,7 +5909,6 @@ let test_hl_empty_book_rearms_the_sell_leg () =
   state.resuming_after_balance_flag <- false;
   state.last_buy_fill_price <- Some 100.0;
   state.last_buy_fill_qty <- Some 1.0;
-  state.last_buy_sellable_qty <- 1.0;
   state.last_buy_order_price <- None;
   state.persisted_sell_levels <- [];
   Sell_orders.clear state.open_sell_orders;
@@ -6342,7 +6323,7 @@ let test_alpaca_verified_nothing_to_sell_consumes_latch () =
   evaluate ~now:102.0 ~balance:0.5 ~buy_attempted:false;
   match pushed_sell () with
   | Some o ->
-    check (float 1e-8) "recovered inventory sells the fill qty 1:1" 0.26 o.qty;
+    check (float 1e-8) "recovered inventory sells the whole available balance" 0.5 o.qty;
     check bool "sell re-anchors above the fill price" (Option.get o.price > 73.95) true
   | None -> failwith "expected the grid-maintenance sell after inventory recovery"
 ;;
@@ -6392,7 +6373,7 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
     | Some _ -> drain ()
     | None -> ()
   in
-  let evaluate ~now =
+  let evaluate ~now ~balance =
     drain ();
     Dio_strategies.Strategy_api.evaluate_sell_leg
       ~persisted_reconcile:
@@ -6402,7 +6383,7 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
       ~asset
       ~bid_price:76.9
       ~ask_price:77.0
-      ~asset_balance:23.4
+      ~asset_balance:balance
       ~buy_attempted:false
       ~ecfg
       ~locked_in_sells:0.0
@@ -6419,7 +6400,7 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
   in
   (* 1. The buy fill's owed sell is strategy-sized (fill + gi = 77.25, 1:1 qty) even
         though a dust level sits in the file. *)
-  evaluate ~now:100.0;
+  evaluate ~now:100.0 ~balance:0.26;
   (match pushed_sell () with
    | Some o ->
      check (float 1e-6) "owed sell keeps strategy qty" 0.26 o.qty;
@@ -6444,12 +6425,13 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
     (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
        state.duplicate_key_sell);
   state.open_sell_orders <- Sell_orders.of_list [ "rest1", 77.25, 0.26 ];
-  evaluate ~now:160.0;
+  evaluate ~now:160.0 ~balance:0.26;
   let pending2 = Dio_strategies.Strategy_api.get_pending_orders 100 in
   check bool "nothing pushed while pruning the dust level" true (pending2 = []);
-  (* 3. A real dropped rung is restored at its recorded price/qty. *)
+  (* 3. A real dropped rung is restored at its recorded price/qty. The resting sell
+        holds 0.26, so fresh inventory supplies another 0.26 to fund the restore. *)
   state.persisted_sell_levels <- [ 80.0, 0.26 ];
-  evaluate ~now:220.0;
+  evaluate ~now:220.0 ~balance:0.52;
   match pushed_sell () with
   | Some o ->
     check
@@ -10359,13 +10341,13 @@ let () =
             `Quick
             test_owed_sell_survives_bookkeeping_zero
         ; test_case
-            "a skimmed fill's sell offers the sellable remainder"
+            "a skimmed fill's sell offers safe available"
             `Quick
-            test_skimmed_fill_sell_uses_sellable_qty
+            test_skimmed_fill_sell_uses_safe_available
         ; test_case
-            "floor residual carries to the next sell"
+            "sell floors safe available"
             `Quick
-            test_floor_residual_carries_to_next_sell
+            test_sell_floors_safe_available
         ; test_case
             "phantom reserve is clamped to the held base"
             `Quick
@@ -10435,9 +10417,9 @@ let () =
             `Quick
             test_unnetted_sell_hold_ignores_buy_increase
         ; test_case
-            "surplus sweep is capped at the owed lot during a buy burst"
+            "buy burst sells safe available"
             `Quick
-            test_surplus_sweep_capped_under_buy_burst
+            test_buy_burst_sells_safe_available
         ; test_case
             "freshly acked buy is not purged as a ghost within the grace"
             `Quick

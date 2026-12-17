@@ -116,10 +116,15 @@ let ghost_buy_evict_ttl_s = Platform_accounting.ghost_buy_evict_ttl_s
 (* Moved to Platform_accounting (milestone 2). Thin adapter keeps the grid's state field
    as the store; behavior is unchanged. *)
 let unnetted_sell_hold ~state ~ecfg ~now ~base_balance_age =
+  (* Pending buy credits can mask fills behind flat tradeable frames; pin holds so
+     credits and holds cancel and neither lifts early. *)
+  let has_pending_credits = state.buy_credits_since_balance <> [] in
+  let allow_message_certify = (not state.balance_uses_gross) && not has_pending_credits in
   let holds, amount =
     Platform_accounting.unnetted_sell_hold
+      ~pin_holds:has_pending_credits
       ~use_unnetted:ecfg.use_unnetted_sell_hold
-      ~allow_message_certify:(not state.balance_uses_gross)
+      ~allow_message_certify
       ~holds:state.sell_holds_since_balance
       ~last_balance_delta:state.last_balance_delta
       ~now

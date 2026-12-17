@@ -36,10 +36,6 @@ type t =
   ; last_buy_fill_price : float option
   ; last_buy_fill_qty : float option
   (** Full received fill; the skim is a profit debit, not a smaller buy. *)
-  ; last_buy_sellable_qty : float
-  (** Fill minus its skimmed slice: what the owed 1:1 sell may offer. Persisted so a
-      restart between a fill and its sell does not offer the reserved slice. 0 restores
-      the fallback to [last_buy_fill_qty] for pre-field entries. *)
   ; last_sell_fill_price : float option
   ; last_sell_fill_qty : float option
   ; buy_lots : (float * float) list
@@ -64,7 +60,6 @@ let default =
   ; last_fill_oid = None
   ; last_buy_fill_price = None
   ; last_buy_fill_qty = None
-  ; last_buy_sellable_qty = 0.0
   ; last_sell_fill_price = None
   ; last_sell_fill_qty = None
   ; buy_lots = []
@@ -159,7 +154,6 @@ let of_json json =
   ; last_fill_oid = get_string_opt json "last_fill_oid"
   ; last_buy_fill_price = get_float_opt json "last_buy_fill_price"
   ; last_buy_fill_qty = get_float_opt json "last_buy_fill_qty"
-  ; last_buy_sellable_qty = f "last_buy_sellable_qty" 0.0
   ; last_sell_fill_price = get_float_opt json "last_sell_fill_price"
   ; last_sell_fill_qty = get_float_opt json "last_sell_fill_qty"
   ; buy_lots =
@@ -192,7 +186,6 @@ let to_json t =
         | None -> [])
      @ opt_field "last_buy_fill_price" t.last_buy_fill_price
      @ opt_field "last_buy_fill_qty" t.last_buy_fill_qty
-     @ [ "last_buy_sellable_qty", `Float t.last_buy_sellable_qty ]
      @ opt_field "last_sell_fill_price" t.last_sell_fill_price
      @ opt_field "last_sell_fill_qty" t.last_sell_fill_qty)
 ;;
