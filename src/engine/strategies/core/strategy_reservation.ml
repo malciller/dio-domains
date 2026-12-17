@@ -105,13 +105,26 @@ let can_place_buy_order (_qty : float) quote_balance quote_needed =
   quote_balance >= quote_needed
 ;;
 
-(** True if an amendment of [order_id] is permitted. Gated on the event-driven amend
-    lifecycle, plus the venue's own listing of a replacement: a cancel+replace venue
-    returns the new id before its feed carries it, and amending it in that window makes
-    the venue cancel an order it is still accepting. The gate clears on the open-order
-    delta that lists the id - no timer. *)
+(** Alpaca only: a replacement id is listed at submit time but stays [Pending] while
+    routing; amending it parks the cancel in [pending_cancel] and drops the replacement. *)
+let venue_order_amendable ~exchange ~symbol ~order_id =
+  if not (String.equal exchange "alpaca")
+  then true
+  else (
+    match Strategy_venue.get_exchange_module exchange with
+    | None -> true
+    | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
+      (match Ex.get_open_order ~symbol ~order_id with
+       | Some (o : Dio_exchange.Exchange_intf.Types.open_order) ->
+         o.status <> Dio_exchange.Exchange_intf.Types.Pending
+       | None -> true))
+;;
+
+(** True if [order_id] may be amended: not already amending, listed, confirmed by the
+    venue, and moved at least [min_move_threshold]. *)
 let amend_allowed
   ~state
+  ~symbol
   ~order_id
   ~target_price
   ~current_price_rounded
@@ -141,6 +154,7 @@ let amend_allowed
   && (not awaiting_listing)
   && price_diff >= min_move_threshold
   && target_price <> current_price_rounded
+  && venue_order_amendable ~exchange:state.exchange_id ~symbol ~order_id
 ;;
 
 (** True iff [asset_balance] >= [asset_needed]. *)

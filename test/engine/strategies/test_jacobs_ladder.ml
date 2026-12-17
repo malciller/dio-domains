@@ -3540,8 +3540,8 @@ let test_cancel_replace_amend_has_no_timer_gate () =
     "no timer entry for the replacement id"
     false
     (Hashtbl.mem state.amend_cooldowns "new");
-  (* Fully event-driven: the gate is the venue's open-order delta listing the replacement,
-     not a clock. *)
+  (* Fully event-driven: the gate is the venue's open-order delta listing the replacement
+     and the venue confirming its status, not a clock. *)
   Hashtbl.reset state.feed_buy_index;
   state.feed_index_valid <- true;
   check
@@ -3550,24 +3550,59 @@ let test_cancel_replace_amend_has_no_timer_gate () =
     false
     (Dio_strategies.Strategy_api.amend_allowed
        ~state
+       ~symbol
        ~order_id:"new"
        ~target_price:102.0
        ~current_price_rounded:101.0
        ~price_diff:1.0
        ~min_move_threshold:0.01);
-  (* The feed delta that carries the venue's ack adds it; the very next pass can amend. *)
+  (* The feed delta that carries the venue's ack adds it, but Alpaca still has the
+     replacement routing (pending_new): amending now parks the cancel and fails. *)
   Hashtbl.replace state.feed_buy_index "new" (101.0, 0.02);
+  let mk_order status : Alpaca.Executions.open_order_internal =
+    { order_id = "new"
+    ; symbol
+    ; side = Dio_exchange.Exchange_intf.Types.Buy
+    ; qty = 0.02
+    ; cum_qty = 0.0
+    ; remaining_qty = 0.02
+    ; limit_price = Some 101.0
+    ; status
+    ; user_ref = None
+    ; cl_ord_id = None
+    }
+  in
+  Alpaca.Executions.upsert_open_order
+    symbol
+    (mk_order Dio_exchange.Exchange_intf.Types.Pending);
   check
     bool
-    "listed replacement is amendable on the next event"
+    "listed but venue-pending replacement is not amendable"
+    false
+    (Dio_strategies.Strategy_api.amend_allowed
+       ~state
+       ~symbol
+       ~order_id:"new"
+       ~target_price:102.0
+       ~current_price_rounded:101.0
+       ~price_diff:1.0
+       ~min_move_threshold:0.01);
+  Alpaca.Executions.upsert_open_order
+    symbol
+    (mk_order Dio_exchange.Exchange_intf.Types.New);
+  check
+    bool
+    "venue-confirmed replacement is amendable on the next event"
     true
     (Dio_strategies.Strategy_api.amend_allowed
        ~state
+       ~symbol
        ~order_id:"new"
        ~target_price:102.0
        ~current_price_rounded:101.0
        ~price_diff:1.0
        ~min_move_threshold:0.01);
+  Alpaca.Executions.remove_open_order symbol "new";
   Hashtbl.reset state.feed_buy_index;
   ignore (IA.remove_in_flight_amendment "old");
   ignore (IA.remove_in_flight_amendment "new")

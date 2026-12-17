@@ -652,6 +652,7 @@ let buy_amend_with_sell
        let allow =
          amend_allowed
            ~state
+           ~symbol:asset.symbol
            ~order_id:buy_order_id
            ~target_price:effective_amend_price
            ~current_price_rounded:current_buy_price_rounded
@@ -805,6 +806,7 @@ let buy_amend_no_sell
        let allow =
          amend_allowed
            ~state
+           ~symbol:asset.symbol
            ~order_id:buy_order_id
            ~target_price:effective_amend_price
            ~current_price_rounded:current_buy_price_rounded
