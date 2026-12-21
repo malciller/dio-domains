@@ -19,6 +19,10 @@ let section = "alpaca_orderbook"
     book is not replaced by a zero-spread print. *)
 let trade_tob_fallback_s = 60.0
 
+(** Wide-quote last-trade fallback age cap. IEX premarket prints can lag the executable
+    NBBO by minutes. *)
+let last_trade_max_age_s = 60.0
+
 (** A cached top-of-book older than this is not a price (thin name, wedged feed); fall
     back to the position mark. Matches the quiet-market safety tick. *)
 let quote_max_age_s = 300.0
@@ -135,6 +139,7 @@ module SymbolStore = struct
     ; mutable trades_write_pos : int
     ; mutable last_trade_px : float
     ; mutable last_trade_at : float
+    ; mutable last_trade_seen_at : float
     ; mutable session : session option
     (** In-progress session bar from this feed (see [session] above), rolled on date
         change. Guarded by [mutex]. *)
@@ -163,6 +168,7 @@ module SymbolStore = struct
     ; trades_write_pos = 0
     ; last_trade_px = 0.0
     ; last_trade_at = 0.0
+    ; last_trade_seen_at = 0.0
     ; session = None
     ; tob =
         Atomic.make
@@ -232,28 +238,40 @@ module SymbolStore = struct
         && mid > 0.0
         && (q.ask_price -. q.bid_price) /. mid <= max_spread
       in
-      (* A wide/one-sided IEX book is not a price: its mid can sit 5-30% off the last
-         trade. Use the trade until a sane two-sided quote returns. *)
-      let px, bid_px, bid_sz, ask_px, ask_sz =
+      (* Wide/one-sided IEX book is not a price: fall back fresh trade -> position mark
+         -> still-fresh prior touch; never publish the wide raw bid/ask. *)
+      let now = now_s () in
+      let prev = Atomic.get t.tob in
+      let fallback_px =
+        if t.last_trade_px > 0.0 && now -. t.last_trade_seen_at <= last_trade_max_age_s
+        then Some t.last_trade_px
+        else (
+          match Alpaca_balances.get_position_price t.symbol with
+          | Some p when p > 0.0 -> Some p
+          | _ -> None)
+      in
+      let px, bid_px, bid_sz, ask_px, ask_sz, valid =
         if spread_ok
-        then mid, q.bid_price, q.bid_size, q.ask_price, q.ask_size
-        else if t.last_trade_px > 0.0
-        then t.last_trade_px, t.last_trade_px, 0.0, t.last_trade_px, 0.0
-        else mid, q.bid_price, q.bid_size, q.ask_price, q.ask_size
+        then mid, q.bid_price, q.bid_size, q.ask_price, q.ask_size, true
+        else (
+          match fallback_px with
+          | Some p -> p, p, 0.0, p, 0.0, true
+          | None when prev.valid && now -. prev.data_at <= last_trade_max_age_s ->
+            prev.bid_px, prev.bid_px, prev.bid_sz, prev.ask_px, prev.ask_sz, true
+          | None -> mid, 0.0, 0.0, 0.0, 0.0, false)
       in
       t.session <- observe_session t.session ~price:px ~volume:0.0 ~at:q.timestamp;
-      let now = now_s () in
       let cache =
         { pos = 0 (* replaced by the publish CAS below *)
         ; bid_px
         ; bid_sz
         ; ask_px
         ; ask_sz
-        ; valid = q.bid_price > 0.0 || q.ask_price > 0.0
+        ; valid
         ; mark = false
         ; ts = q.timestamp
         ; data_at = now
-        ; quote_at = now
+        ; quote_at = if spread_ok then now else prev.quote_at
         }
       in
       Mutex.unlock t.mutex;
@@ -281,7 +299,8 @@ module SymbolStore = struct
     if tr.price > 0.0 && tr.timestamp >= t.last_trade_at
     then (
       t.last_trade_px <- tr.price;
-      t.last_trade_at <- tr.timestamp);
+      t.last_trade_at <- tr.timestamp;
+      t.last_trade_seen_at <- now_s ());
     t.session
     <- observe_session t.session ~price:tr.price ~volume:tr.size ~at:tr.timestamp;
     Mutex.unlock t.mutex;

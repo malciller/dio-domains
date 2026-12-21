@@ -97,6 +97,14 @@ let get_position_price asset =
   Hashtbl.find_opt t asset
 ;;
 
+(** Test hook: publish one asset's position mark without a network poll. *)
+let set_position_price_for_test asset v =
+  let t = Atomic.get position_marks in
+  let copy = Hashtbl.copy t in
+  Hashtbl.replace copy asset v;
+  Atomic.set position_marks copy
+;;
+
 let get_position_price_fast asset () =
   let t = Atomic.get position_marks in
   Hashtbl.find_opt t asset

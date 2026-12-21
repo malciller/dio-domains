@@ -105,6 +105,24 @@ let test_wide_quote_uses_the_last_trade () =
   check_book sym (Some (110.0, 0.0, 110.0, 0.0))
 ;;
 
+let test_wide_quote_after_stale_trade_uses_fresh_mark () =
+  (* A wide quote must not republish a minutes-old IEX print; the 2-second position mark
+     is the fresher reference. *)
+  let sym = "T_WIDE_STALE" in
+  let clock = ref 1_000.0 in
+  Alpaca.Orderbook.set_arrival_clock_for_test (fun () -> !clock);
+  Alpaca.Balances.set_position_price_for_test sym 104.5;
+  handle (trade_msg sym 110.0 "2026-01-02T15:00:00Z");
+  clock := 1_120.0;
+  handle (quote_msg sym 100.0 120.0 "2026-01-02T15:00:01Z");
+  check_book sym (Some (104.5, 0.0, 104.5, 0.0));
+  (* The wide quote is not a live quote: the next mark still promotes immediately. *)
+  Alpaca.Balances.set_position_price_for_test sym 105.5;
+  Alpaca.Orderbook.push_mark ~symbol:sym ~price:105.5;
+  check_book sym (Some (105.5, 0.0, 105.5, 0.0));
+  Alpaca.Orderbook.set_arrival_clock_for_test Unix.gettimeofday
+;;
+
 let test_grid_spread_cap_governs_the_mid () =
   (* The cap comes from the grid interval: 1% here, so a 1.8% book is rejected even though
      it would pass the 5% default. *)
@@ -242,6 +260,10 @@ let () =
             "a wide quote falls back to the last trade"
             `Quick
             test_wide_quote_uses_the_last_trade
+        ; Alcotest.test_case
+            "a wide quote after a stale trade uses the fresh mark"
+            `Quick
+            test_wide_quote_after_stale_trade_uses_fresh_mark
         ; Alcotest.test_case
             "the grid spread cap governs the mid"
             `Quick

@@ -236,7 +236,9 @@ let handle_order_acknowledged ~now asset_symbol order_id side price =
      Hashtbl.remove state.evicted_orders order_id;
      state.last_buy_order_id <- Some order_id;
      state.last_buy_order_price <- Some price;
-     state.buy_rung_owed <- false;
+     (* [buy_rung_owed] stays armed until a sell fills: acknowledging the replacement
+        buy must not release the one-rung-below-fill cap, or a stale book trails it back
+        up and refills the same rung. *)
      state.inflight_buy <- false;
      state.inflight_amend_buy <- false;
      state.last_buy_attempted_insufficient <- false;

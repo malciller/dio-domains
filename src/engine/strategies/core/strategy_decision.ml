@@ -237,6 +237,19 @@ let closest_sell_price ~(state : strategy_state) ~closest_sell_order_initial =
   !best
 ;;
 
+(** Highest price the buy may rest at after a fill: one grid interval below the fill
+    until a sell fills. [infinity] when no buy rung is owed. *)
+let buy_rung_cap ~state ~(asset : trading_config) =
+  if state.buy_rung_owed
+  then (
+    match state.last_buy_fill_price with
+    | Some fill_p when fill_p > 0.0 ->
+      let step = fill_p *. (asset.grid_interval /. 100.0) in
+      state.cached_round_price (fill_p -. step)
+    | _ -> Float.infinity)
+  else Float.infinity
+;;
+
 (** Computes the fresh-buy price (grid rung clamped to the bid and to the closest or
     prospective sell's 2*gi zone) and the branch facts. *)
 let buy_place_plan
@@ -282,16 +295,7 @@ let buy_place_plan
   in
   (* A filled rung is replaced below its fill: the live book alone can re-arm the same
      price (stale/wide quote) and refill one rung until the exposure cap. *)
-  let buy_price =
-    if state.buy_rung_owed
-    then (
-      match state.last_buy_fill_price with
-      | Some fill_p when fill_p > 0.0 ->
-        let step = fill_p *. (grid_interval /. 100.0) in
-        min buy_price (state.cached_round_price (fill_p -. step))
-      | _ -> buy_price)
-    else buy_price
-  in
+  let buy_price = min buy_price (buy_rung_cap ~state ~asset) in
   Strategy_state.sub_stop state Strategy_state.Bplan_price _bp_price;
   let qty = order_qty ~price:buy_price ~exchange:asset.exchange state in
   let quote_needed = ask_price *. qty in
@@ -606,7 +610,8 @@ let buy_amend_with_sell
      in
      let exact_target = state.cached_round_price (sell_price -. double_grid_interval) in
      let proposed_buy_price = grid_buy_capped in
-     let target_buy_price = min proposed_buy_price exact_target in
+     let rung_cap = buy_rung_cap ~state ~asset in
+     let target_buy_price = min (min proposed_buy_price exact_target) rung_cap in
      let current_buy_price_rounded = state.cached_round_price current_buy_price in
      let min_move_threshold = get_min_move_threshold state.cached_price_increment in
      (* A parked buy stays at its clamp: a republished grid interval must not walk it back
@@ -643,7 +648,7 @@ let buy_amend_with_sell
      if should_amend
      then (
        let effective_amend_price =
-         if zone_violation then exact_target else target_buy_price
+         min (if zone_violation then exact_target else target_buy_price) rung_cap
        in
        let effective_price_diff =
          state.cached_round_price
@@ -738,6 +743,7 @@ let buy_amend_no_sell
      let target_buy_price =
        if bid_price > 0.0 then min raw_target bid_price else raw_target
      in
+     let target_buy_price = min target_buy_price (buy_rung_cap ~state ~asset) in
      let min_move_threshold = get_min_move_threshold state.cached_price_increment in
      let current_buy_price_rounded = state.cached_round_price current_buy_price in
      (* No resting sell on this symbol, so a downwards amendment has no warrant at all:

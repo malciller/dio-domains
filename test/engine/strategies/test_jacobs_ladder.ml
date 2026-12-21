@@ -8386,6 +8386,86 @@ let test_buy_fill_steps_next_rung_below_fill () =
   check (float 1e-6) "without an owed fill the book sets the rung" 99.0 book_only.bp_price
 ;;
 
+let test_filled_buy_rung_not_amended_above_fill () =
+  (* After a buy fill at 154.66, a stale book (155.31) must not trail the replacement buy
+     (154.28) back to the sell clamp (154.92). The cap holds through the venue ack until
+     a sell fills. *)
+  let open Dio_strategies.Strategy_api in
+  let symbol = "FILLED_RUNG/USD" in
+  let st = get_strategy_state symbol in
+  st.exchange_id <- "kraken";
+  st.grid_qty <- 1.0;
+  st.last_buy_fill_price <- Some 154.66;
+  st.last_buy_order_id <- Some "filled-rung-buy";
+  st.last_buy_order_price <- Some 154.28;
+  st.buy_rung_owed <- true;
+  st.cached_round_price <- (fun p -> Float.round (p *. 100.0) /. 100.0);
+  st.cached_price_increment <- 0.01;
+  st.pending_orders <- [];
+  st.inflight_buy <- false;
+  st.inflight_amend_buy <- false;
+  st.inflight_cancel_buy <- false;
+  Hashtbl.reset st.amend_cooldowns;
+  let asset =
+    { Dio_strategies.Strategy_api.exchange = "kraken"
+    ; symbol
+    ; qty = "1.0"
+    ; grid_interval = 0.25
+    ; sell_mult = "1.0"
+    ; strategy = "jacobs_ladder"
+    ; maker_fee = Some 0.0
+    ; taker_fee = None
+    ; accumulation_buffer = 0.0
+    ; base_accumulation = false
+    ; sell_levels_persistence = false
+    }
+  in
+  let drain () = ignore (get_pending_orders 100) in
+  let iter_open_orders _ = () in
+  let run () =
+    ignore
+      (Dio_strategies.Strategy_decision.evaluate_buy_leg
+         ~oracle_halted:false
+         ~state:st
+         ~now:(Unix.gettimeofday ())
+         ~asset
+         ~bid_price:155.31
+         ~ask_price:155.31
+         ~quote_balance:100000.0
+         ~quote_balance_stale:false
+         ~cycle:1
+         ~iter_open_orders
+         ~open_buy_count_from_scan:1
+         ~has_recent_amend_buy:false
+         ~locked_in_buys:0.0
+         ~closest_sell_order_initial:(Some ("sell1", 155.70)));
+    get_pending_orders 10
+  in
+  drain ();
+  check int "owed rung is not trailed above the fill" 0 (List.length (run ()));
+  Dio_strategies.Strategy_api.Strategy.handle_order_acknowledged
+    ~now:(Unix.gettimeofday ())
+    symbol
+    "filled-rung-buy"
+    Dio_strategies.Strategy_common.Buy
+    154.28;
+  check bool "buy ack keeps the rung cap armed" true st.buy_rung_owed;
+  check int "still not trailed after the buy ack" 0 (List.length (run ()));
+  (* Once a sell fills, the ladder may re-enter above the last buy fill. *)
+  st.buy_rung_owed <- false;
+  (match run () with
+   | [ (o : Dio_strategies.Strategy_common.strategy_order) ] ->
+     check
+       bool
+       "sell fill releases the buy to trail up"
+       true
+       (o.operation = Dio_strategies.Strategy_common.Amend
+        && o.side = Dio_strategies.Strategy_common.Buy);
+     check (option (float 1e-6)) "trails to the sell clamp" (Some 154.92) o.price
+   | _ -> Alcotest.fail "expected one buy amend after the sell fill");
+  drain ()
+;;
+
 let test_evicted_buy_does_not_block_fresh_buy () =
   (* A venue-confirmed terminal BUY eviction must not latch the wash-trade buy block: only
      an evicted sell is a crossing hazard. Before this, any eviction deferred the fresh
@@ -10221,6 +10301,10 @@ let () =
             "a buy fill steps the next rung below the fill"
             `Quick
             test_buy_fill_steps_next_rung_below_fill
+        ; test_case
+            "an owed buy rung is not amended above its fill"
+            `Quick
+            test_filled_buy_rung_not_amended_above_fill
         ; test_case
             "evicted buy does not block a fresh buy"
             `Quick
