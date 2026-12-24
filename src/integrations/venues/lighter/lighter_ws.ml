@@ -329,9 +329,20 @@ let replay_private_subscriptions () =
   then Lwt.return_unit
   else (
     let account_index = !subscribed_account_index in
-    let commands =
-      private_subscribe_commands ~account_index ~auth_token:!subscribed_auth_token
+    (* The auth token cache in [Lighter_signer] enforces expiry. Resolve it on every
+       (re)connect: replaying the startup token after a >6.5h reconnect silently loses
+       private subscriptions and all balance/order/position updates. *)
+    let auth_token =
+      let fresh = Lighter_signer.get_auth_token () in
+      if fresh <> ""
+      then (
+        subscribed_auth_token := fresh;
+        fresh)
+      else !subscribed_auth_token
     in
+    if auth_token = ""
+    then Logging.error_f ~section "Private subscription replay has no auth token";
+    let commands = private_subscribe_commands ~account_index ~auth_token in
     Concurrency.Lwt_util.consume_stream_s
       (fun cmd -> send_private_json cmd "Private")
       (Lwt_stream.of_list commands)
@@ -497,27 +508,34 @@ let tx_reply_of_json json =
     with
     | _ -> ""
   in
+  (* Fail closed: a missing/unparseable code is not an acceptance. *)
   { reply_id = id
-  ; reply_code = Option.value (tx_reply_code json) ~default:200
-  ; reply_message = message
+  ; reply_code = Option.value (tx_reply_code json) ~default:(-1)
+  ; reply_message =
+      (if message = "" && Option.is_none (tx_reply_code json)
+       then "tx ack missing or invalid code"
+       else message)
   }
 ;;
 
-(* Ids of the txs in each submitted frame, newest first. Lighter's batch ack reports one
+(* Ids of the txs in each submitted frame, oldest first. Lighter's batch ack reports one
    code per tx positionally and echoes no ids, so a verdict is only attributable through
-   the frame that carried the order. *)
+   the frame that carried the order. Frames are consumed in send order (FIFO). *)
 let pending_ack_ids : string list list ref = ref []
 let pending_ack_mutex = Mutex.create ()
 let pending_ack_cap = 64
 
-let rec take_first n = function
-  | x :: rest when n > 0 -> x :: take_first (n - 1) rest
-  | _ -> []
-;;
-
 let remember_pending_ack ids =
   Mutex.lock pending_ack_mutex;
-  pending_ack_ids := take_first pending_ack_cap (ids :: !pending_ack_ids);
+  let current =
+    if List.length !pending_ack_ids >= pending_ack_cap
+    then
+      match !pending_ack_ids with
+      | _oldest :: rest -> rest
+      | [] -> []
+    else !pending_ack_ids
+  in
+  pending_ack_ids := current @ [ ids ];
   Mutex.unlock pending_ack_mutex
 ;;
 
@@ -542,34 +560,170 @@ let take_pending_ack () =
   ids
 ;;
 
-(** Fills in the ids the venue left out. One ack answers one frame, so the oldest frame is
-    consumed even when the reply echoes its id, or the next id-less verdict is attributed
-    to the wrong order. A single id-less reply is a whole-frame verdict and covers every
-    tx in that frame. *)
+let peek_pending_ack () =
+  Mutex.lock pending_ack_mutex;
+  let ids = match !pending_ack_ids with [] -> [] | ids :: _ -> ids in
+  Mutex.unlock pending_ack_mutex;
+  ids
+;;
+
+(** Consume the oldest pending frame only when a full set of echoed IDs matches it;
+    otherwise leave the FIFO untouched for a later id-less batch verdict. *)
+let consume_ack_matching ids =
+  Mutex.lock pending_ack_mutex;
+  let rec find prefix = function
+    | [] -> false
+    | frame :: rest
+      when List.length frame = List.length ids
+           && List.for_all2 String.equal frame ids ->
+      pending_ack_ids := List.rev_append prefix rest;
+      true
+    | frame :: rest -> find (frame :: prefix) rest
+  in
+  let found = find [] !pending_ack_ids in
+  Mutex.unlock pending_ack_mutex;
+  found
+;;
+
+(* Verdict correlation for cancel submissions. Outbox [submit] resolves when the frame is
+   written, but a cancel is only real once the venue's sendTx ack verdict arrives. Frames
+   sent over WS register a waiter keyed by the namespaced tx id; REST submissions carry
+   their verdict in the HTTP response and never register one. *)
+let verdict_ws_ids : (string, unit) Hashtbl.t = Hashtbl.create 16
+let verdict_waiters : (string, (string, string) result Lwt.u) Hashtbl.t =
+  Hashtbl.create 16
+let verdict_results : (string, (string, string) result) Hashtbl.t = Hashtbl.create 16
+let verdict_result_order : string Queue.t = Queue.create ()
+let verdict_mutex = Mutex.create ()
+let verdict_result_cap = 128
+
+let is_cancel_verdict_id id =
+  let suffix = ":cancel" in
+  let n = String.length id
+  and m = String.length suffix in
+  (n > m && String.equal (String.sub id (n - m) m) suffix)
+  || String.starts_with ~prefix:"cancel_all:" id
+;;
+
+let mark_ws_tx_verdict id =
+  if is_cancel_verdict_id id
+  then (
+    Mutex.lock verdict_mutex;
+    Hashtbl.remove verdict_results id;
+    Hashtbl.replace verdict_ws_ids id ();
+    Mutex.unlock verdict_mutex)
+;;
+
+let forget_ws_tx_verdict id =
+  Mutex.lock verdict_mutex;
+  Hashtbl.remove verdict_ws_ids id;
+  (match Hashtbl.find_opt verdict_waiters id with
+   | Some _ -> Hashtbl.remove verdict_waiters id
+   | None -> ());
+  Mutex.unlock verdict_mutex
+;;
+
+let remember_verdict_result id result =
+  if not (Hashtbl.mem verdict_results id)
+  then Queue.push id verdict_result_order;
+  Hashtbl.replace verdict_results id result;
+  while Queue.length verdict_result_order > verdict_result_cap do
+    let oldest = Queue.pop verdict_result_order in
+    Hashtbl.remove verdict_results oldest
+  done
+;;
+
+(** Record the venue's verdict for a submitted cancel tx, waking a waiting caller or
+    retaining the result for one that has not reached the wait yet. *)
+let resolve_tx_verdict id (result : (string, string) result) =
+  Mutex.lock verdict_mutex;
+  let waiter =
+    if Hashtbl.mem verdict_ws_ids id
+    then (
+      Hashtbl.remove verdict_ws_ids id;
+      let w = Hashtbl.find_opt verdict_waiters id in
+      (match w with
+       | Some _ -> Hashtbl.remove verdict_waiters id
+       | None -> remember_verdict_result id result);
+      w)
+    else None
+  in
+  Mutex.unlock verdict_mutex;
+  match waiter with
+  | Some u -> Lwt.wakeup_later u result
+  | None -> ()
+;;
+
+(** Wait for the WS ack verdict of a cancel tx. Returns [Ok ""] immediately when the
+    submission went over REST (the outbox result already carries the venue verdict) or
+    when the WS verdict arrived before this call. *)
+let await_ws_tx_verdict ~timeout_s id =
+  Mutex.lock verdict_mutex;
+  let immediate =
+    match Hashtbl.find_opt verdict_results id with
+    | Some result ->
+      Hashtbl.remove verdict_results id;
+      `Result result
+    | None ->
+      if Hashtbl.mem verdict_ws_ids id
+      then (
+        let promise, resolver = Lwt.wait () in
+        Hashtbl.replace verdict_waiters id resolver;
+        `Wait promise)
+      else `Result (Ok "")
+  in
+  Mutex.unlock verdict_mutex;
+  match immediate with
+  | `Result r -> Lwt.return r
+  | `Wait promise ->
+    Lwt.catch
+      (fun () -> Lwt_unix.with_timeout timeout_s (fun () -> promise))
+      (fun _ ->
+        Mutex.lock verdict_mutex;
+        (match Hashtbl.find_opt verdict_waiters id with
+         | Some w ->
+           Hashtbl.remove verdict_waiters id;
+           ignore w
+         | None -> ());
+        Hashtbl.remove verdict_ws_ids id;
+        Mutex.unlock verdict_mutex;
+        Lwt.return
+          (Error
+             (Printf.sprintf "cancel acknowledgement timed out after %.1fs" timeout_s)))
+;;
+
+(** Fills in the ids the venue left out. One ack answers one frame, so echo-only replies
+    consume a matching pending frame; an id-less reply consumes the oldest frame, and a
+    single id-less reply is a whole-frame verdict covering every tx in that frame. *)
 let attribute_ack_ids (replies : tx_reply list) =
-  match take_pending_ack () with
-  | [] -> replies
-  | ids ->
-    if not (List.exists (fun (r : tx_reply) -> String.equal r.reply_id "") replies)
-    then replies
-    else (
-      match replies with
-      | [ r ] when String.equal r.reply_id "" && List.length ids > 1 ->
-        List.map (fun id -> { r with reply_id = id }) ids
-      | _ when List.length replies = List.length ids ->
-        List.mapi
-          (fun i (r : tx_reply) ->
-            if not (String.equal r.reply_id "")
-            then r
-            else
-              { r with
-                reply_id =
-                  (match List.nth_opt ids i with
-                   | Some id -> id
-                   | None -> "")
-              })
-          replies
-      | _ -> replies)
+  let oldest = peek_pending_ack () in
+  if oldest = []
+  then replies
+  else if not (List.exists (fun (r : tx_reply) -> String.equal r.reply_id "") replies)
+  then (
+    let echoed = List.map (fun (r : tx_reply) -> r.reply_id) replies in
+    ignore (consume_ack_matching echoed);
+    replies)
+  else
+    match replies with
+    | [ r ] when String.equal r.reply_id "" && List.length oldest > 1 ->
+      let ids = take_pending_ack () in
+      List.map (fun id -> { r with reply_id = id }) ids
+    | _ when List.length replies = List.length oldest ->
+      let ids = take_pending_ack () in
+      List.mapi
+        (fun i (r : tx_reply) ->
+          if not (String.equal r.reply_id "")
+          then r
+          else
+            { r with
+              reply_id =
+                (match List.nth_opt ids i with
+                 | Some id -> id
+                 | None -> "")
+            })
+        replies
+    | _ -> replies
 ;;
 
 (** Parses a submission ack ([jsonapi/sendtx] / [jsonapi/sendtxbatch]) into one reply per
@@ -621,8 +775,8 @@ let parse_tx_ack json =
              | `Int n -> n
              | `String s ->
                (try int_of_string (String.trim s) with
-                | _ -> 200)
-             | _ -> 200
+                | _ -> -1)
+             | _ -> -1
            in
            { reply_id = ""
            ; reply_code = code
@@ -693,6 +847,16 @@ let modify_target_id reply_id =
   else None
 ;;
 
+(** Cancel txs are namespaced [order_id:cancel] for the same reason. *)
+let cancel_target_id reply_id =
+  let suffix = ":cancel" in
+  let n = String.length reply_id in
+  let m = String.length suffix in
+  if n > m && String.equal (String.sub reply_id (n - m) m) suffix
+  then Some (String.sub reply_id 0 (n - m))
+  else None
+;;
+
 (** The venue says the order is not there at all. Any other rejection leaves an in-place
     modify's target untouched, so that order stays in the book and is amended again. *)
 let order_is_gone message =
@@ -708,16 +872,30 @@ let order_is_gone message =
     still resting at its old price and must stay. *)
 let apply_tx_reply (reply : tx_reply) =
   let is_create = take_create_order_tx reply.reply_id in
-  if reply.reply_code <> 200
+  if reply.reply_code = 200
   then (
+    if String.equal reply.reply_id ""
+    then ()
+    else resolve_tx_verdict reply.reply_id (Ok ""))
+  else (
     let reason = tx_reply_error reply in
+    if String.equal reply.reply_id ""
+    then ()
+    else resolve_tx_verdict reply.reply_id (Error reason);
     if is_create
     then Lighter_executions_feed.reject_order ~order_id:reply.reply_id ~reason
     else (
       match modify_target_id reply.reply_id with
       | Some order_id when order_is_gone reply.reply_message ->
         Lighter_executions_feed.reject_order ~order_id ~reason
-      | _ -> ()))
+      | Some _ -> Logging.warn_f ~section "Amend rejected for %s: %s" reply.reply_id reason
+      | None ->
+        (match cancel_target_id reply.reply_id with
+         | Some order_id ->
+           if order_is_gone reply.reply_message
+           then Lighter_executions_feed.reject_order ~order_id ~reason
+           else Logging.warn_f ~section "Cancel rejected for %s: %s" order_id reason
+         | None -> Logging.warn_f ~section "Tx rejected for %s: %s" reply.reply_id reason)))
 ;;
 
 (** [txs] is [(tx_type, tx_info, id)] in nonce order. Both forms are a single frame, so a
@@ -749,6 +927,7 @@ let send_txs_ws txs : (string, string) result list Lwt.t =
       (* Registered before the write so an ack that beats this promise can still be
          attributed. *)
       remember_pending_ack ids;
+      List.iter mark_ws_tx_verdict ids;
       Lwt.catch
         (fun () ->
           send_private_tx_raw frame
@@ -765,6 +944,7 @@ let send_txs_ws txs : (string, string) result list Lwt.t =
         let err = Printf.sprintf "tx over WS failed (ids=[%s]): %s" id_str e in
         Logging.error_f ~section "%s" err;
         forget_pending_ack ids;
+        List.iter forget_ws_tx_verdict ids;
         Lwt.return (List.map (fun _ -> Error err) txs)
       | Ok () -> Lwt.return (List.map (fun (_, _, id) -> Ok id) txs))
 [@@ocaml.doc
@@ -1006,19 +1186,10 @@ let dispatch_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
     Concurrency.Tick_event_bus.publish_tick ();
     if state == private_state && not (Atomic.get private_stream_confirmed)
     then Atomic.set private_stream_confirmed true;
-    (try
-       let content = frame.Websocket.Frame.content in
-       let queued =
-         if data_frame content
-         then Concurrency.Parse_worker.submit_frame "lighter" content
-         else false
-       in
-       if queued
-       then (
-         note_data_frame state;
-         on_heartbeat ())
-       else (
-         match decode_text_frame content with
+    let content = frame.Websocket.Frame.content in
+    let decode_inline () =
+      try
+        (match decode_text_frame content with
          | Frame_data ->
            note_data_frame state;
            (* Only data proves the subscription is alive; acks and pongs must not feed the
@@ -1034,7 +1205,7 @@ let dispatch_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
                Logging.debug_f
                  ~section
                  "Submission ack carried no attributable result (len=%d)"
-                 (String.length frame.Websocket.Frame.content))
+                 (String.length content))
            else (
              List.iter
                (fun (reply : tx_reply) ->
@@ -1079,17 +1250,48 @@ let dispatch_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
                "Unmatched WS message type: '%s' channel='%s' (len=%d)"
                t
                channel
-               (String.length frame.Websocket.Frame.content));
-       Atomic.incr msg_counter_total
-     with
-     | exn ->
-       Logging.warn_f
-         ~section
-         "Failed to parse WS message: %s (content_prefix=%s)"
-         (Printexc.to_string exn)
-         (let c = frame.Websocket.Frame.content in
-          if String.length c > 100 then String.sub c 0 100 ^ "..." else c));
-    Lwt.return_unit
+               (String.length content));
+        Atomic.incr msg_counter_total
+      with
+      | exn ->
+        Logging.warn_f
+          ~section
+          "Failed to parse WS message: %s (content_prefix=%s)"
+          (Printexc.to_string exn)
+          (if String.length content > 100
+           then String.sub content 0 100 ^ "..."
+           else content)
+    in
+    if data_frame content
+    then
+      match Concurrency.Parse_worker.try_submit_frame "lighter" content with
+      | Queued ->
+        note_data_frame state;
+        on_heartbeat ();
+        Atomic.incr msg_counter_total;
+        Lwt.return_unit
+      | Unregistered ->
+        decode_inline ();
+        Lwt.return_unit
+      | Full ->
+        Concurrency.Parse_worker_lwt.await_submit_frame ~timeout_s:5.0 "lighter" content
+        >>= (function
+         | Queued ->
+           note_data_frame state;
+           on_heartbeat ();
+           Atomic.incr msg_counter_total;
+           Lwt.return_unit
+         | Unregistered ->
+           decode_inline ();
+           Lwt.return_unit
+         | Stalled ->
+           Logging.error_f
+             ~section
+             "Lighter parse queue stalled for 5.0s: forcing reconnect to resync";
+           Lwt.fail (Failure "Lighter parse queue stalled"))
+    else (
+      decode_inline ();
+      Lwt.return_unit)
   | Websocket.Frame.Opcode.Pong ->
     state.last_pong_time := Unix.gettimeofday ();
     (try Lwt_condition.broadcast state.pong_condition () with
@@ -1105,6 +1307,7 @@ let dispatch_frame ~state ~on_heartbeat (frame : Websocket.Frame.t) =
     signal_new_data ();
     Lwt.return_unit
   | _ -> Lwt.return_unit
+
 [@@ocaml.doc " Dispatches one WS frame by opcode and message type. "]
 ;;
 
@@ -1270,7 +1473,10 @@ let connect_one
                   "[%s] Error handling frame: %s"
                   label
                   (Printexc.to_string exn);
-                Lwt.return_unit))
+                match exn with
+                | Failure msg when String.equal msg "Lighter parse queue stalled" ->
+                  Lwt.fail exn
+                | _ -> Lwt.return_unit))
           stream
       in
       Lwt.catch

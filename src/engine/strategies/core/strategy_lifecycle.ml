@@ -649,7 +649,7 @@ let evaluate_asset_low_recovery
       else min_order_size
     in
     let min_placeable_base =
-      if min_notional > 0.0 && price > 0.0
+      if min_notional > 0.0 && Float.is_finite price && price > 0.0
       then Float.max base_floor (min_notional /. price)
       else base_floor
     in
@@ -795,7 +795,7 @@ let evaluate_capital_low_recovery
   then (
     let quote_bal = quote_balance in
     let qty_f = lot_qty in
-    let price_known = not (Float.is_nan current_price) in
+    let price_known = Float.is_finite current_price && current_price > 0.0 in
     let quote_needed_fast = if price_known then current_price *. qty_f else 0.0 in
     let total_reserved = get_total_reserved_quote state in
     let available_quote = quote_bal -. total_reserved in
@@ -963,15 +963,18 @@ let is_terminal_order state order_id =
 let recompute_cached_best_buy state =
   let best_id = ref "" in
   let best_p = Array.make 1 0.0 in
+  let best_q = Array.make 1 0.0 in
   Hashtbl.iter
-    (fun id (p, _) ->
+    (fun id (p, q) ->
       if p > best_p.(0)
       then (
         best_id := id;
-        best_p.(0) <- p))
+        best_p.(0) <- p;
+        best_q.(0) <- q))
     state.feed_buy_index;
   state.cached_best_buy_id <- !best_id;
-  state.cached_best_buy_price <- best_p.(0)
+  state.cached_best_buy_price <- best_p.(0);
+  state.cached_best_buy_qty <- best_q.(0)
 ;;
 
 (** Drop indexed buys the strategy already knows are terminal ([is_terminal_order]). The
@@ -1091,7 +1094,8 @@ let apply_open_order_delta ~state ~now_time ~ecfg ~changes =
             if price > state.cached_best_buy_price && price > 0.0
             then (
               state.cached_best_buy_id <- oid;
-              state.cached_best_buy_price <- price);
+              state.cached_best_buy_price <- price;
+              state.cached_best_buy_qty <- qty);
             if InFlightAmendments.is_amend_related oid
             then state.cached_has_recent_amend_buy <- true)
           else if side_str = "sell"
@@ -1197,6 +1201,7 @@ let sync_open_orders
   let s = state.sync_scratch in
   s.ss_best_buy_price <- 0.0;
   s.ss_best_buy_id <- "";
+  s.ss_best_buy_qty <- 0.0;
   s.ss_open_buy_count <- 0;
   s.ss_has_recent_amend_buy <- false;
   s.ss_locked_in_buys <- 0.0;
@@ -1249,6 +1254,7 @@ let sync_open_orders
        nor replace it until the next order delta. *)
     s.ss_best_buy_id <- state.cached_best_buy_id;
     s.ss_best_buy_price <- state.cached_best_buy_price;
+    s.ss_best_buy_qty <- state.cached_best_buy_qty;
     (match state.cached_closest_sell_order with
      | Some (id, p) ->
        s.ss_closest_sell_id <- id;
@@ -1268,6 +1274,7 @@ let sync_open_orders
     s.ss_locked_in_buys <- state.cached_locked_in_buys;
     s.ss_best_buy_id <- state.cached_best_buy_id;
     s.ss_best_buy_price <- state.cached_best_buy_price;
+    s.ss_best_buy_qty <- state.cached_best_buy_qty;
     s.ss_feed_total <- state.cached_feed_total;
     (match state.cached_closest_sell_order with
      | Some (id, p) ->
@@ -1317,7 +1324,8 @@ let sync_open_orders
           if price > s.ss_best_buy_price && price > 0.0
           then (
             s.ss_best_buy_price <- price;
-            s.ss_best_buy_id <- oid);
+            s.ss_best_buy_id <- oid;
+            s.ss_best_buy_qty <- qty);
           if InFlightAmendments.is_amend_related oid
           then s.ss_has_recent_amend_buy <- true)
         else if side_str = "sell"
@@ -1357,6 +1365,7 @@ let sync_open_orders
     Sell_orders.blit ~src:state.open_sell_orders ~dst:state.cached_feed_sell_orders;
     state.cached_best_buy_id <- s.ss_best_buy_id;
     state.cached_best_buy_price <- s.ss_best_buy_price;
+    state.cached_best_buy_qty <- s.ss_best_buy_qty;
     state.feed_index_valid <- true;
     state.open_orders_scan_generation <- generation;
     state.open_orders_scan_valid <- venue_ready);
@@ -1540,7 +1549,10 @@ let sync_open_orders
         state.last_buy_order_price <- Some best_price;
         state.last_buy_order_id <- Some best_order_id;
         state.tif_recovery_pending <- false;
-        set_asset_reserved_quote state (best_price *. lot_qty)));
+        let live_qty =
+          if s.ss_best_buy_qty > 0.0 then s.ss_best_buy_qty else lot_qty
+        in
+        set_asset_reserved_quote state (best_price *. live_qty)));
   (* Split the persisted ladder into open/missing by whether a live order rests at each
      rung's price (within the matcher tolerance). The rebuild above already collapsed the
      list to one entry per price, so a membership partition is exact (no per-price count

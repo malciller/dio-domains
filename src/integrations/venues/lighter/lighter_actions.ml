@@ -61,7 +61,10 @@ let classify_send_tx_reply body =
     in
     Logging.error_f ~section "%s (body=%s)" err body;
     Error err
-  | None -> Ok ()
+  | None ->
+    let err = "sendTx reply missing or invalid code" in
+    Logging.error_f ~section "%s (body=%s)" err body;
+    Error err
 ;;
 
 let send_tx ~tx_type ~tx_info =
@@ -293,6 +296,11 @@ let place_order
        in
        (* Registered before submission so a venue rejection can retire the order locally
           even when it arrives after this call has returned. *)
+       Lighter_executions_feed.register_order_attributes
+         ~client_order_id
+         ~post_only
+         ~order_type
+         ~time_in_force:tif;
        Lighter_ws.register_create_order_tx ~id:client_order_id;
        submit ~id:client_order_id ~tx_type:Lighter_types.tx_type_create_order ~sign ()
        >>= fun result ->
@@ -325,6 +333,7 @@ let place_order
             (Ok { Lighter_types.Types.order_id; cl_ord_id = None; order_userref })
         | Error msg ->
           Lighter_executions_feed.forget_userref client_order_id;
+          Lighter_executions_feed.forget_order_attributes client_order_id;
           Logging.error_f
             ~section
             "Order failed: [%s] %s %.8f @ %.2f: %s"
@@ -348,17 +357,29 @@ let cancel_order ~symbol ~order_id =
     let sign () = Lighter_signer.sign_cancel_order ~market_index ~order_index in
     (* Namespaced so a cancel reply can never be mistaken for the create-order tx that
        shares the order id. *)
-    submit ~id:(order_id ^ ":cancel") ~tx_type:Lighter_types.tx_type_cancel_order ~sign ()
+    let cancel_id = order_id ^ ":cancel" in
+    submit ~id:cancel_id ~tx_type:Lighter_types.tx_type_cancel_order ~sign ()
     >>= fun result ->
     (match result with
-     | Ok _ ->
-       Logging.debug_f ~section "Cancel sent: %s [%s]" order_id symbol;
-       Lwt.return (Ok { Lighter_types.Types.order_id; cl_ord_id = None })
      | Error msg ->
        Logging.error_f ~section "Cancel failed: %s [%s]: %s" order_id symbol msg;
-       Lwt.return (Error msg))
+       Lwt.return (Error msg)
+     | Ok _ ->
+       (* A WS frame write is not a cancellation: wait for the venue's verdict.
+          REST submissions already returned the classified venue result here, so the
+          waiter returns immediately when no WS verdict is outstanding. *)
+       Lighter_ws.await_ws_tx_verdict ~timeout_s:tx_timeout_s cancel_id
+       >>= fun verdict ->
+       (match verdict with
+        | Ok _ ->
+          Logging.debug_f ~section "Cancel confirmed: %s [%s]" order_id symbol;
+          Lwt.return (Ok { Lighter_types.Types.order_id; cl_ord_id = None })
+        | Error msg ->
+          Logging.error_f ~section "Cancel rejected: %s [%s]: %s" order_id symbol msg;
+          Lwt.return (Error msg)))
 [@@ocaml.doc
-  " Cancels an order: resolves market/order indices, signs, and submits the tx. "]
+  " Cancels an order: resolves market/order indices, signs, submits the tx, and waits for
+      the venue verdict (WS ack or REST response). "]
 ;;
 
 let modify_order ~symbol ~order_id ~new_qty ~new_price =
@@ -422,15 +443,27 @@ let cancel_all_orders ~symbol =
   | None -> Lwt.return (Error (Printf.sprintf "Unknown symbol: %s" symbol))
   | Some market_index ->
     let sign () = Lighter_signer.sign_cancel_all_orders ~market_index in
-    submit ~tx_type:Lighter_types.tx_type_cancel_all_orders ~sign ()
+    let cancel_id = Printf.sprintf "cancel_all:%d" market_index in
+    submit ~id:cancel_id ~tx_type:Lighter_types.tx_type_cancel_all_orders ~sign ()
     >>= fun result ->
     (match result with
-     | Ok _ ->
-       Logging.debug_f ~section "Cancel all sent for %s (market=%d)" symbol market_index;
-       Lwt.return (Ok ())
      | Error msg ->
        Logging.error_f ~section "Cancel all failed for %s: %s" symbol msg;
-       Lwt.return (Error msg))
+       Lwt.return (Error msg)
+     | Ok _ ->
+       Lighter_ws.await_ws_tx_verdict ~timeout_s:tx_timeout_s cancel_id
+       >>= fun verdict ->
+       (match verdict with
+        | Ok _ ->
+          Logging.debug_f
+            ~section
+            "Cancel all confirmed for %s (market=%d)"
+            symbol
+            market_index;
+          Lwt.return (Ok ())
+        | Error msg ->
+          Logging.error_f ~section "Cancel all rejected for %s: %s" symbol msg;
+          Lwt.return (Error msg)))
 [@@ocaml.doc
   " Cancels all open orders in one market: resolves the market index and submits a signed\n\
   \    cancel-all tx. "]

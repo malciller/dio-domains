@@ -130,6 +130,8 @@ let flush_persistence asset_symbol =
           , state.last_sell_fill_qty
           , state.buy_lots
           , state.applied_fill_ids
+          , fill_progress_list state
+          , state.last_fill_ts
           , state.persisted_sell_levels ))
       else None
     in
@@ -146,6 +148,8 @@ let flush_persistence asset_symbol =
         , last_sell_fill_qty
         , buy_lots
         , applied_fill_ids
+        , fill_progress
+        , last_fill_ts
         , persisted_sell_levels ) ->
       let key =
         match state.persistence_key with
@@ -174,6 +178,8 @@ let flush_persistence asset_symbol =
           ; last_sell_fill_qty
           ; buy_lots
           ; applied_fill_ids
+          ; fill_progress
+          ; last_fill_ts
           };
       if state.sell_levels_enabled
       then
@@ -561,34 +567,622 @@ let add_processed_fill state order_id =
       | _ -> ()))
 ;;
 
-(** Handles order fill. *)
-let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl_ord_id =
-  let state = get_strategy_state asset_symbol in
-  let acc_qty =
-    if fill_qty > 0.0
-    then fill_qty
-    else venue_lot_qty state.grid_qty state.exchange_id state
+(** Fill accounting: execution feeds report cumulative [filled_qty]; partials book only
+    the new delta via [fill_booked_qty], and a terminal event books the remainder. The
+    progress map is persisted across restarts. *)
+
+let booked_fill_qty (state : strategy_state) order_id =
+  Option.value (Hashtbl.find_opt state.fill_booked_qty order_id) ~default:0.0
+;;
+
+let set_fill_progress (state : strategy_state) order_id qty =
+  if qty > 0.0 && Float.is_finite qty
+  then Hashtbl.replace state.fill_booked_qty order_id qty
+  else Hashtbl.remove state.fill_booked_qty order_id
+;;
+
+(** Fee payable on the buy lots a sell of [qty] consumes. Base-fee venues already
+    withheld the buy fee from [buy_lots] qty, so its quote equivalent is derived from the
+    gross lot cost; quote-fee venues charge [maker_fee] on the matched notional. *)
+let buy_fee_for_matched_lots ~(state : strategy_state) ~qty =
+  let fee_rate =
+    if Float.is_finite state.maker_fee && state.maker_fee > 0.0 then state.maker_fee
+    else 0.0
   in
+  let fee_on_cost cost =
+    if hl_like_spot_fee_exchange state.exchange_id
+    then
+      if fee_rate > 0.0 && fee_rate < 1.0
+      then cost *. (fee_rate /. (1.0 -. fee_rate))
+      else 0.0
+    else cost *. fee_rate
+  in
+  let rec loop remaining acc = function
+    | [] -> acc, remaining
+    | _ when remaining <= 1e-12 -> acc, remaining
+    | (price, lot_qty) :: rest ->
+      let matched = Float.min lot_qty remaining in
+      let fee =
+        if String.equal state.exchange_id "ibkr"
+        then ibkr_commission ~qty:matched ~price
+        else fee_on_cost (matched *. price)
+      in
+      loop (remaining -. matched) (acc +. fee) rest
+  in
+  let matched_fee, unmatched = loop qty 0.0 state.buy_lots in
+  let fallback_fee =
+    if unmatched > 1e-12
+    then
+      match state.last_buy_fill_price with
+      | Some bp when Float.is_finite bp && bp > 0.0 ->
+        if String.equal state.exchange_id "ibkr"
+        then ibkr_commission ~qty:unmatched ~price:bp
+        else fee_on_cost (unmatched *. bp)
+      | _ -> 0.0
+    else 0.0
+  in
+  matched_fee +. fallback_fee
+;;
+
+let sell_fill_fees ~(state : strategy_state) ~qty ~sell_price =
+  let fee_rate =
+    if Float.is_finite state.maker_fee && state.maker_fee > 0.0 then state.maker_fee
+    else 0.0
+  in
+  let sell_fee =
+    if String.equal state.exchange_id "ibkr"
+    then ibkr_commission ~qty ~price:sell_price
+    else sell_price *. qty *. fee_rate
+  in
+  buy_fee_for_matched_lots ~state ~qty +. sell_fee
+;;
+
+(** Book one fill delta. [terminal] marks a terminal [Filled] event, which releases
+    the order's tracking/commitment; a partial fill leaves the resting order tracked and
+    its reservation in place. *)
+let handle_fill_accounting
+  ~now
+  asset_symbol
+  order_id
+  side
+  ~fill_price
+  ~acc_qty
+  ~terminal
+  cl_ord_id
+  =
+  let state = get_strategy_state asset_symbol in
+  add_tracked_order_id state order_id;
+  if terminal
+  then
+    state.pending_orders
+    <- filter_keep_if_needed
+         (fun (pending_id, _, _, _) -> not (pending_amend_for pending_id order_id))
+         state.pending_orders;
+  let sell_fill_price =
+    match
+      Sell_orders.find_first state.open_sell_orders (fun id _ _ -> id = order_id)
+    with
+    | Some (_, p, _) -> p
+    | None -> fill_price
+  in
+  if terminal then ignore (Sell_orders.remove_by_id state.open_sell_orders order_id);
+  let was_tracked_buy =
+    match side, state.last_buy_order_id with
+    | Buy, Some id when buy_tracking_matches_exchange_event id order_id cl_ord_id ->
+      true
+    | _ -> false
+  in
+  (* A fill is terminal for the placement as well. The placement Ack normally removes
+     the [pending_buy_] token first, but if that Ack is lost or delayed past a fast fill
+     the token would make [buy_leg_facts] report an in-flight buy forever, blocking
+     every later buy placement and amendment. Drop it here, only for our tracked buy (an
+     external/untracked fill must not clear a concurrent placement's token). *)
+  if side = Buy && was_tracked_buy
+  then
+    state.pending_orders
+    <- filter_keep_if_needed
+         (fun (pending_id, s, _, _) ->
+           not (s = Buy && String.starts_with ~prefix:"pending_buy_" pending_id))
+         state.pending_orders;
+  (* A fill for the OLD id of a just-replaced order (Hyperliquid/Alpaca cancel+create
+     can fill the old order at the moment of replacement): the fill is real and its
+     accounting below stands, but the RESTING buy is the replacement - clearing buy
+     tracking here would make the grid place a second resting buy. *)
+  let is_superseded_old_fill =
+    side = Buy && (not was_tracked_buy) && InFlightAmendments.is_superseded order_id
+  in
+  (* A terminal fill for an old/superseded buy must book its base without clearing a
+     newer resting buy's tracking, quote reservation, or placement latches. *)
+  let preserve_other_buy =
+    side = Buy
+    && (not was_tracked_buy)
+    && (is_superseded_old_fill || Option.is_some state.last_buy_order_id)
+  in
+  let record_oid = if terminal then order_id else "" in
+  if side = Buy
+  then (
+    (* HL-like spot charges the buy fee in base, so the received - and therefore
+       sellable - quantity is below the fill size. Every quantity downstream (the lot,
+       the sell reference, the skim) must be net; the quote actually spent is gross,
+       which is what the skim's cost prices in. *)
+    let fee_in_base =
+      hl_like_spot_fee_exchange state.exchange_id && state.maker_fee > 0.0
+    in
+    let net_qty =
+      if fee_in_base
+      then Float.max 0.0 (acc_qty -. (state.maker_fee *. acc_qty))
+      else acc_qty
+    in
+    (* Route buy-fill bookkeeping through the base-accumulation store's pure decision
+       logic (updates the last-buy reference for the next sell's profitability check). *)
+    let current_buy =
+      { Dio_persistence.Base_accumulation_store.reserved_base = state.reserved_base
+      ; accumulated_profit = state.accumulated_profit
+      ; profit_since_skim = state.profit_since_skim
+      ; carry_credit_seq = state.carry_credit_seq
+      ; last_fill_oid = state.last_fill_oid
+      ; last_buy_fill_price = state.last_buy_fill_price
+      ; last_buy_fill_qty = state.last_buy_fill_qty
+      ; last_sell_fill_price = state.last_sell_fill_price
+      ; last_sell_fill_qty = state.last_sell_fill_qty
+      ; buy_lots = state.buy_lots
+      ; applied_fill_ids = state.applied_fill_ids
+      ; fill_progress = Strategy_state.fill_progress_list state
+      ; last_fill_ts = state.last_fill_ts
+      }
+    in
+    let updated =
+      if net_qty > 0.0
+      then
+        Dio_persistence.Base_accumulation_store.apply_buy_fill
+          current_buy
+          ~price:fill_price
+          ~qty:net_qty
+          ~oid:record_oid
+      else
+        (* A terminal acknowledgement of an already fully-booked partial has no new
+           delta; keep the references rather than overwriting them with qty 0. *)
+        current_buy
+    in
+    state.last_buy_fill_price
+    <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_price;
+    state.last_buy_fill_qty
+    <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_qty;
+    state.buy_lots <- updated.Dio_persistence.Base_accumulation_store.buy_lots;
+    state.applied_fill_ids
+    <- updated.Dio_persistence.Base_accumulation_store.applied_fill_ids;
+    (* Profit-gated lot skim for 1:1 venues (Hyperliquid, Kraken, Alpaca, ...). The
+       order cannot withhold the [(1 - sell_mult)] slice (below one lot), so split the
+       buy fill's own base: once quote profit covers a lot plus the buffer, move that
+       lot into [reserved_base]. The reserve is backed by this buy. Runs once per buy,
+       never on the sell path.
+
+       Gated on [sell_uses_mult = false] (the venue sells 1:1, so the retention slice
+       needs its own skim), not on [use_accumulation_sells]: that flag describes the
+       SELL path (whether the order withholds the slice / sizes off the ledger basis),
+       and Alpaca sets it false while still accruing. *)
+    if (not state.startup_replay)
+       && state.base_accumulation_enabled
+       && (not state.cached_ecfg.sell_uses_mult)
+       && fill_price > 0.0
+       && net_qty > 0.0
+    then (
+      let sell_mult = Float.min 1.0 (Float.max 0.0 state.cached_sell_mult) in
+      let lot =
+        if state.cached_qty_increment > 0.0 then state.cached_qty_increment else 1e-8
+      in
+      let retained = net_qty *. (1.0 -. sell_mult) in
+      let skim = round_qty_up (Float.max retained lot) asset_symbol state.exchange_id in
+      (* Cost is the gross quote the reserved slice consumed: on a base-fee venue the
+         fee is part of the bought notional, elsewhere it is a separate quote charge. *)
+      let cost =
+        if fee_in_base
+        then
+          if state.maker_fee > 0.0 && state.maker_fee < 1.0
+          then skim *. fill_price /. (1.0 -. state.maker_fee)
+          else skim *. fill_price
+        else
+          (skim *. fill_price)
+          +. buy_leg_fee
+               ~exchange:state.exchange_id
+               ~maker_fee:state.maker_fee
+               ~qty:skim
+               ~price:fill_price
+      in
+      if skim > 0.0
+         && net_qty -. skim >= lot -. 1e-9
+         && Dio_persistence.Base_accumulation_store.skim_affordable
+              updated
+              ~cost
+              ~buffer:state.accumulation_buffer
+      then (
+        let reserved_before = state.reserved_base in
+        let profit_before = state.accumulated_profit in
+        let after_skim =
+          Dio_persistence.Base_accumulation_store.apply_skim
+            updated
+            ~cost
+            ~buffer:state.accumulation_buffer
+        in
+        state.reserved_base <- state.reserved_base +. skim;
+        state.accumulated_profit
+        <- after_skim.Dio_persistence.Base_accumulation_store.accumulated_profit;
+        state.profit_since_skim
+        <- after_skim.Dio_persistence.Base_accumulation_store.profit_since_skim;
+        (* The fill stays whole: the skim debits profit above; only [buy_lots] loses
+           the slice. *)
+        (* The skimmed base was never sellable, so the newest lot cannot fund a sell. *)
+        state.buy_lots
+        <- (match state.buy_lots with
+            | (lot_price, _) :: rest -> (lot_price, net_qty -. skim) :: rest
+            | [] -> []);
+        state.persistence_dirty <- true;
+        Logging.info_f
+          ~section
+          "Skimmed base for %s: +%.8f (reserved_base %.8f -> %.8f), -$%.4f profit \
+           (%.4f -> %.4f, buffer %.4f), sellable lot %.8f"
+          asset_symbol
+          skim
+          reserved_before
+          state.reserved_base
+          cost
+          profit_before
+          state.accumulated_profit
+          state.accumulation_buffer
+          (net_qty -. skim)));
+    (* Persistence dirty-marking follows the per-strategy config opt-in
+       (base_accumulation), not a hardcoded venue list. *)
+    if state.base_accumulation_enabled then state.persistence_dirty <- true;
+    if net_qty > 0.0 && not state.startup_replay
+    then (
+      (* Record the buy credit for the fill-aware sizing bridge rather than mutating a
+         running ledger: on Hyperliquid-like spot venues the buy fee is subtracted from
+         the received base, so crediting the raw fill qty would overstate inventory by
+         the fee on every fill and let a sell dip into reserved_base.
+
+         Draw down [attributed_balance_increase] first: the balance feed may have
+         already adopted this fill (independent feeds, message before execution event),
+         and adding the credit would then double-count it. Only the unmatched remainder
+         is an unreflected credit. *)
+      let credit_qty = net_qty in
+      let already_reflected = Float.min credit_qty state.attributed_balance_increase in
+      state.attributed_balance_increase
+      <- Float.max 0.0 (state.attributed_balance_increase -. already_reflected);
+      let pending = credit_qty -. already_reflected in
+      if pending > 1e-12 then Strategy_lifecycle.arm_buy_credit ~state ~qty:pending ~now;
+      Logging.debug_f
+        ~section
+        "Pending base credit for %s: +%.8f (already reflected: %.8f, unreflected \
+         credits: %d) from buy fill %s"
+        asset_symbol
+        pending
+        already_reflected
+        (List.length state.buy_credits_since_balance)
+        order_id);
+    (* A buy fill does not complete a sell placement: the sell's own ack/fill/cancel
+       events own the sell in-flight lifecycle, so the sell markers ([inflight_sell],
+       the duplicate-key latch, the recently-injected debounce) are left untouched here.
+       Clearing them on buy fills was a workaround for the sell-ack latch leak (see
+       handle_order_acknowledged) and let a fill tick push a new sell while the previous
+       sell placement was still in flight. *)
+    state.last_buy_attempted_insufficient <- false;
+    if terminal
+    then (
+      if preserve_other_buy
+      then
+        Logging.debug_f
+          ~section
+          "Buy fill for old/superseded order %s for %s; preserving live resting buy \
+           tracking and reservation"
+          order_id
+          asset_symbol
+      else (
+        state.last_buy_order_id <- None;
+        state.last_buy_order_price <- None;
+        (* Startup replay rebuilds history; only a live fill owes a new rung. *)
+        if not state.startup_replay then state.buy_rung_owed <- true));
+    (* A partial fill also created base that needs its own sell rung, while a superseded
+       replacement fill preserves resting-buy tracking without re-arming the rung cap. *)
+    if terminal
+    then ()
+    else if (not state.startup_replay) && not is_superseded_old_fill
+    then state.buy_rung_owed <- true;
+    if not state.startup_replay then state.just_filled_buy <- true);
+  if not state.startup_replay then state.just_filled_buy_at <- now;
+  if terminal && state.startup_replay
+  then (
+    let dominated =
+      match state.highest_startup_oid with
+      | None -> true
+      | Some prev ->
+        (try Int64.compare (Int64.of_string order_id) (Int64.of_string prev) > 0 with
+         | _ -> false)
+    in
+    if dominated then state.highest_startup_oid <- Some order_id);
+  (match side with
+   | Sell ->
+     (* A terminal fill releases the whole commitment by id, never merely the reported
+        fill qty: partial fills arrive as [PartiallyFilled] and are booked as deltas
+        before this event. *)
+     (match Hashtbl.find_opt state.sell_commitments order_id with
+      | Some c ->
+        if terminal then (
+          Strategy_lifecycle.arm_sell_fill_hold
+            ~state
+            ~ecfg:state.cached_ecfg
+            ~qty:c.sc_qty
+            ~now;
+          remove_sell_commitment ~state ~id:order_id)
+      | None ->
+        if terminal || acc_qty > 0.0
+        then
+          Strategy_lifecycle.arm_sell_fill_hold
+            ~state
+            ~ecfg:state.cached_ecfg
+            ~qty:acc_qty
+            ~now);
+     (if terminal
+      then (
+        let known_open_sell =
+          Sell_orders.find_first state.open_sell_orders (fun oid _ _ -> oid = order_id)
+        in
+        if state.persisted_sell_levels <> []
+        then (
+          let matched_by_limit =
+            match known_open_sell with
+            | Some (_, limit_p, _) ->
+              let rec remove_limit acc found = function
+                | [] -> if found then Some (List.rev acc) else None
+                | (sp, _sq) :: rest
+                  when (not found)
+                       && (abs_float (sp -. limit_p) <= limit_p *. 0.0001
+                           || abs_float (sp -. limit_p) <= 1e-4) ->
+                  remove_limit acc true rest
+                | item :: rest -> remove_limit (item :: acc) found rest
+              in
+              remove_limit [] false state.persisted_sell_levels
+            | None -> None
+          in
+          let final_levels =
+            match matched_by_limit with
+            | Some updated -> updated
+            | None ->
+              let rec remove_exact acc found = function
+                | [] -> if found then Some (List.rev acc) else None
+                | (sp, _sq) :: rest
+                  when (not found)
+                       && (abs_float (sp -. sell_fill_price)
+                           <= sell_fill_price *. 0.0001
+                           || abs_float (sp -. sell_fill_price) <= 1e-4) ->
+                  remove_exact acc true rest
+                | item :: rest -> remove_exact (item :: acc) found rest
+              in
+              (match remove_exact [] false state.persisted_sell_levels with
+               | Some updated -> updated
+               | None ->
+                 (* Price improvement: candidate with sp <= sell_fill_price closest to
+                    the fill price. *)
+                 let candidate =
+                   List.fold_left
+                     (fun best (sp, sq) ->
+                       if sp <= sell_fill_price +. 1e-4
+                       then (
+                         match best with
+                         | None -> Some (sp, sq)
+                         | Some (b_sp, _) -> if sp > b_sp then Some (sp, sq) else best)
+                       else best)
+                     None
+                     state.persisted_sell_levels
+                 in
+                 (match candidate with
+                  | Some (cand_p, _) ->
+                    let rec remove_cand acc found = function
+                      | [] -> List.rev acc
+                      | (sp, _sq) :: rest
+                        when (not found)
+                             && (abs_float (sp -. cand_p) <= cand_p *. 0.0001
+                                 || abs_float (sp -. cand_p) <= 1e-4) ->
+                        remove_cand acc true rest
+                      | item :: rest -> remove_cand (item :: acc) found rest
+                    in
+                    remove_cand [] false state.persisted_sell_levels
+                  | None -> state.persisted_sell_levels))
+          in
+          if final_levels <> state.persisted_sell_levels
+          then (
+            state.persisted_sell_levels <- final_levels;
+            state.persistence_dirty <- true));
+        ignore known_open_sell));
+     if acc_qty > 0.0
+     then (
+       state.last_base_fill_ts <- now;
+       if (* Accumulation venues report tradeable = total - open-order hold: when a
+             resting sell fills, the hold release offsets the total drop, so the venue
+             figure does not fall and the ledger must not decrement here (that would
+             double-count against [unnetted_hold]); venue reconciliation absorbs the
+             netting. Gross-balance venues fall by the sold qty at fill. *)
+          not state.cached_ecfg.use_accumulation_sells
+       then state.position_base <- Float.max 0.0 (state.position_base -. acc_qty));
+     (* Retire sold base from the unreflected-buy overlay FIFO. On hold-netted venues,
+        retire sell holds by the same amount so flat frames cannot strand a phantom hold
+        that pins available to zero. *)
+     if acc_qty > 0.0 && not state.startup_replay
+     then (
+       let credit_consumed =
+         Strategy_lifecycle.consume_buy_credits ~state ~qty:acc_qty
+       in
+       if credit_consumed > 1e-12 && state.cached_ecfg.hold_netted_from_venue_state
+       then
+         Strategy_lifecycle.consume_sell_hold_netting
+           ~state
+           ~amount:credit_consumed);
+     (* A sell lets the ladder re-enter above the last buy fill. *)
+     state.buy_rung_owed <- false;
+     if acc_qty > 0.0
+     then (
+       state.last_sell_fill_qty <- Some acc_qty;
+       (* Spec-aligned sell fill: profit is measured against the buy lots the fill
+          consumes. Accumulation happens on the bought side (the profit-gated skim on
+          the buy fill), so a 1:1 sell credits quote only. *)
+       let fees = sell_fill_fees ~state ~qty:acc_qty ~sell_price:sell_fill_price in
+       let store_t =
+         { Dio_persistence.Base_accumulation_store.reserved_base = state.reserved_base
+         ; accumulated_profit = state.accumulated_profit
+         ; profit_since_skim = state.profit_since_skim
+         ; carry_credit_seq = state.carry_credit_seq
+         ; last_fill_oid = state.last_fill_oid
+         ; last_buy_fill_price = state.last_buy_fill_price
+         ; last_buy_fill_qty = state.last_buy_fill_qty
+         ; last_sell_fill_price = state.last_sell_fill_price
+         ; last_sell_fill_qty = state.last_sell_fill_qty
+         ; buy_lots = state.buy_lots
+         ; applied_fill_ids = state.applied_fill_ids
+         ; fill_progress = Strategy_state.fill_progress_list state
+         ; last_fill_ts = state.last_fill_ts
+         }
+       in
+       let qty = acc_qty in
+       let profit_before = state.accumulated_profit in
+       let updated =
+         Dio_persistence.Base_accumulation_store.apply_sell_fill
+           store_t
+           ~price:sell_fill_price
+           ~qty
+           ~oid:record_oid
+           ~fees
+           ()
+       in
+       state.reserved_base
+       <- updated.Dio_persistence.Base_accumulation_store.reserved_base;
+       state.accumulated_profit
+       <- updated.Dio_persistence.Base_accumulation_store.accumulated_profit;
+       state.profit_since_skim
+       <- updated.Dio_persistence.Base_accumulation_store.profit_since_skim;
+       if terminal
+       then
+         state.last_fill_oid
+         <- updated.Dio_persistence.Base_accumulation_store.last_fill_oid;
+       state.last_sell_fill_price
+       <- updated.Dio_persistence.Base_accumulation_store.last_sell_fill_price;
+       state.last_sell_fill_qty
+       <- updated.Dio_persistence.Base_accumulation_store.last_sell_fill_qty;
+       (* Spent lots are gone: the next sell needs a buy that actually filled. *)
+       state.buy_lots <- updated.Dio_persistence.Base_accumulation_store.buy_lots;
+       state.applied_fill_ids
+       <- updated.Dio_persistence.Base_accumulation_store.applied_fill_ids;
+       let credited = state.accumulated_profit -. profit_before in
+       Logging.info_f
+         ~section
+         "Sell credit %s: %+.4f over %.8f (fees $%.4f), accumulated_profit %.4f -> %.4f"
+         asset_symbol
+         credited
+         qty
+         fees
+         profit_before
+         state.accumulated_profit)
+   | Buy -> ());
+  if terminal
+  then (
+    let should_update_oid =
+      match state.last_fill_oid with
+      | Some prev_oid ->
+        (try Int64.compare (Int64.of_string order_id) (Int64.of_string prev_oid) > 0 with
+         | _ -> order_id <> prev_oid)
+      | None -> true
+    in
+    if should_update_oid then state.last_fill_oid <- Some order_id;
+    if state.base_accumulation_enabled then state.persistence_dirty <- true;
+    if not preserve_other_buy
+    then (
+      (match side with
+       | Buy -> state.inflight_buy <- false
+       | Sell -> state.inflight_sell <- false);
+      ignore
+        (InFlightOrders.remove_in_flight_order
+           (match side with
+            | Buy -> state.duplicate_key_buy
+            | Sell -> state.duplicate_key_sell));
+      if side = Buy then set_asset_reserved_quote state 0.0;
+      if side = Buy
+      then (
+        ignore (InFlightOrders.remove_in_flight_order state.duplicate_key_sell);
+        state.inflight_sell <- false)))
+  else (
+    state.persistence_dirty <- true;
+    if not preserve_other_buy
+    then (
+      match side with
+      | Buy ->
+        state.inflight_buy <- false;
+        state.last_buy_attempted_insufficient <- false
+      | Sell -> state.inflight_sell <- false))
+;;
+
+let note_fill_timestamp (state : strategy_state) event_ts =
+  if Float.is_finite event_ts && event_ts > 0.0
+  then
+    match state.last_fill_ts with
+    | Some prev when prev >= event_ts -> ()
+    | _ ->
+      state.last_fill_ts <- Some event_ts;
+      if state.base_accumulation_enabled then state.persistence_dirty <- true
+;;
+
+let fill_event_is_persisted (state : strategy_state) ~order_id ~event_ts =
+  Hashtbl.mem state.processed_fills order_id
+  ||
+  (state.startup_replay
+   &&
+   let timestamp_at_or_before_cutoff () =
+     match state.last_fill_ts with
+     | Some ts ->
+       if Float.is_finite event_ts && event_ts > 0.0
+       then event_ts <= ts +. 1e-6
+       else
+         (* Unknown timestamp during startup replay is historical: skip rather than risk
+            double-booking a replayed fill. The gate closes after the first batch, and
+            live feeds always stamp events (wall-clock fallback). *)
+         true
+     | None ->
+       (* Legacy pre-timestamp state with UUID ids: the persisted id list may cover only
+          part of the replay ring. Treat the startup batch as historical. *)
+       true
+   in
+   match state.last_fill_oid with
+   | Some persisted_oid ->
+     (try Int64.compare (Int64.of_string order_id) (Int64.of_string persisted_oid) <= 0
+      with
+      | _ -> timestamp_at_or_before_cutoff ())
+   | None -> timestamp_at_or_before_cutoff ())
+;;
+
+(** Handles a terminal order fill. [fill_qty] is the venue's cumulative filled qty;
+    only the delta since already-booked partials is accounted. *)
+let handle_order_filled
+  ?event_ts
+  ~now
+  asset_symbol
+  order_id
+  side
+  ~fill_price
+  ~fill_qty
+  cl_ord_id
+  =
+  let state = get_strategy_state asset_symbol in
+  let event_ts = Option.value event_ts ~default:now in
   (* The per-id set catches a redelivered fill. The monotonic high-water mark is a
      startup-only guard for replaying history: after replay, a venue can fill an older
      order later (a resting order outlives newer ones), and comparing every live fill
      against the mark dropped it silently. *)
   let is_persisted_fill =
-    Hashtbl.mem state.processed_fills order_id
-    ||
-    (state.startup_replay
-     &&
-     match state.last_fill_oid with
-     | Some persisted_oid ->
-       (try
-          Int64.compare (Int64.of_string order_id) (Int64.of_string persisted_oid) <= 0
-        with
-        | _ -> order_id = persisted_oid)
-     | None -> true)
+    fill_event_is_persisted state ~order_id ~event_ts
   in
-  let skip_fill = is_persisted_fill in
-  if skip_fill
+  if is_persisted_fill
   then (
+    (* Do not advance the replay timestamp while skipping historical events: on a legacy
+       UUID state without a timestamp, the first skipped event would otherwise move the
+       cutoff to t1 and let every later t2>t1 replay event be booked. *)
+    if state.base_accumulation_enabled then state.persistence_dirty <- true;
     add_processed_fill state order_id;
     state.skipped_fill_streak <- state.skipped_fill_streak + 1;
     state.skipped_fills_total <- state.skipped_fills_total + 1;
@@ -636,451 +1230,68 @@ let handle_order_filled ~now asset_symbol order_id side ~fill_price ~fill_qty cl
         asset_symbol
         (Option.value state.last_fill_oid ~default:"none");
       state.last_fill_oid <- None;
-      state.skipped_fill_streak <- 0))
+      state.skipped_fill_streak <- 0);
+    Hashtbl.remove state.fill_booked_qty order_id)
   else (
+    let booked = booked_fill_qty state order_id in
+    let fallback = venue_lot_qty state.grid_qty state.exchange_id state in
+    let target_cum =
+      if fill_qty > 0.0 then fill_qty else if booked > 0.0 then booked else fallback
+    in
+    let delta = Float.max 0.0 (target_cum -. booked) in
+    note_fill_timestamp state event_ts;
     add_processed_fill state order_id;
-    add_tracked_order_id state order_id;
+    set_fill_progress state order_id target_cum;
     state.skipped_fill_streak <- 0;
-    (* A buy fill means a buy is working again: pending TIF recovery is satisfied and
-       consumed (the re-anchor places the next pair through the normal cycle). *)
-    if side = Buy then state.tif_recovery_pending <- false;
-    state.pending_orders
-    <- filter_keep_if_needed
-         (fun (pending_id, _, _, _) -> not (pending_amend_for pending_id order_id))
-         state.pending_orders;
-    let sell_fill_price =
-      match
-        Sell_orders.find_first state.open_sell_orders (fun id _ _ -> id = order_id)
-      with
-      | Some (_, p, _) -> p
-      | None -> fill_price
-    in
-    ignore (Sell_orders.remove_by_id state.open_sell_orders order_id);
-    let _was_tracked_buy =
-      match side, state.last_buy_order_id with
-      | Buy, Some id when buy_tracking_matches_exchange_event id order_id cl_ord_id ->
-        true
-      | _ -> false
-    in
-    (* A fill is terminal for the placement as well. The placement Ack normally removes
-       the [pending_buy_] token first, but if that Ack is lost or delayed past a fast fill
-       the token would make [buy_leg_facts] report an in-flight buy forever, blocking
-       every later buy placement and amendment. Drop it here, only for our tracked buy (an
-       external/untracked fill must not clear a concurrent placement's token). The token
-       is keyed by price, so this side-scoped clear is the reliable match. *)
-    if side = Buy && _was_tracked_buy
-    then
-      state.pending_orders
-      <- filter_keep_if_needed
-           (fun (pending_id, s, _, _) ->
-             not (s = Buy && String.starts_with ~prefix:"pending_buy_" pending_id))
-           state.pending_orders;
-    (* A fill for the OLD id of a just-replaced order (Hyperliquid/Alpaca cancel+create
-       can fill the old order at the moment of replacement): the fill is real and its
-       accounting below stands, but the RESTING buy is the replacement - clearing buy
-       tracking here would make the grid place a second resting buy. *)
-    let is_superseded_old_fill =
-      side = Buy && (not _was_tracked_buy) && InFlightAmendments.is_superseded order_id
-    in
-    if side = Buy
-    then (
-      (* HL-like spot charges the buy fee in base, so the received - and therefore
-         sellable - quantity is below the fill size. Every quantity downstream (the lot,
-         the sell reference, the skim) must be net; the quote actually spent is gross,
-         which is what the skim's cost prices in. *)
-      let fee_in_base =
-        hl_like_spot_fee_exchange state.exchange_id && state.maker_fee > 0.0
-      in
-      let net_qty =
-        if fee_in_base
-        then Float.max 0.0 (acc_qty -. (state.maker_fee *. acc_qty))
-        else acc_qty
-      in
-      (* Route buy-fill bookkeeping through the base-accumulation store's pure decision
-         logic (updates the last-buy reference for the next sell's profitability check). *)
-      let updated =
-        Dio_persistence.Base_accumulation_store.apply_buy_fill
-          { Dio_persistence.Base_accumulation_store.reserved_base = state.reserved_base
-          ; accumulated_profit = state.accumulated_profit
-          ; profit_since_skim = state.profit_since_skim
-          ; carry_credit_seq = state.carry_credit_seq
-          ; last_fill_oid = state.last_fill_oid
-          ; last_buy_fill_price = state.last_buy_fill_price
-          ; last_buy_fill_qty = state.last_buy_fill_qty
-          ; last_sell_fill_price = state.last_sell_fill_price
-          ; last_sell_fill_qty = state.last_sell_fill_qty
-          ; buy_lots = state.buy_lots
-          ; applied_fill_ids = state.applied_fill_ids
-          }
-          ~price:fill_price
-          ~qty:net_qty
-          ~oid:order_id
-      in
-      state.last_buy_fill_price
-      <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_price;
-      state.last_buy_fill_qty
-      <- updated.Dio_persistence.Base_accumulation_store.last_buy_fill_qty;
-      state.buy_lots <- updated.Dio_persistence.Base_accumulation_store.buy_lots;
-      state.applied_fill_ids
-      <- updated.Dio_persistence.Base_accumulation_store.applied_fill_ids;
-      (* Profit-gated lot skim for 1:1 venues (Hyperliquid, Kraken, Alpaca, ...). The
-         order cannot withhold the [(1 - sell_mult)] slice (below one lot), so split the
-         buy fill's own base: once quote profit covers a lot plus the buffer, move that
-         lot into [reserved_base]. The reserve is backed by this buy. Runs once per buy,
-         never on the sell path.
+    handle_fill_accounting
+      ~now
+      asset_symbol
+      order_id
+      side
+      ~fill_price
+      ~acc_qty:delta
+      ~terminal:true
+      cl_ord_id;
+    Hashtbl.remove state.fill_booked_qty order_id)
+;;
 
-         Gated on [sell_uses_mult = false] (the venue sells 1:1, so the retention slice
-         needs its own skim), not on [use_accumulation_sells]: that flag describes the
-         SELL path (whether the order withholds the slice / sizes off the ledger basis),
-         and Alpaca sets it false while still accruing. *)
-      if (not state.startup_replay)
-         && state.base_accumulation_enabled
-         && (not state.cached_ecfg.sell_uses_mult)
-         && fill_price > 0.0
-         && net_qty > 0.0
-      then (
-        let sell_mult = Float.min 1.0 (Float.max 0.0 state.cached_sell_mult) in
-        let lot =
-          if state.cached_qty_increment > 0.0 then state.cached_qty_increment else 1e-8
-        in
-        let retained = net_qty *. (1.0 -. sell_mult) in
-        let skim = round_qty_up (Float.max retained lot) asset_symbol state.exchange_id in
-        (* Cost is the gross quote the reserved slice consumed: on a base-fee venue the
-           fee is part of the bought notional, elsewhere it is a separate quote charge. *)
-        let cost =
-          if fee_in_base
-          then skim *. fill_price /. (1.0 -. state.maker_fee)
-          else
-            (skim *. fill_price)
-            +. buy_leg_fee
-                 ~exchange:state.exchange_id
-                 ~maker_fee:state.maker_fee
-                 ~qty:skim
-                 ~price:fill_price
-        in
-        if skim > 0.0
-           && net_qty -. skim >= lot -. 1e-9
-           && Dio_persistence.Base_accumulation_store.skim_affordable
-                updated
-                ~cost
-                ~buffer:state.accumulation_buffer
-        then (
-          let reserved_before = state.reserved_base in
-          let profit_before = state.accumulated_profit in
-          let after_skim =
-            Dio_persistence.Base_accumulation_store.apply_skim
-              updated
-              ~cost
-              ~buffer:state.accumulation_buffer
-          in
-          state.reserved_base <- state.reserved_base +. skim;
-          state.accumulated_profit
-          <- after_skim.Dio_persistence.Base_accumulation_store.accumulated_profit;
-          state.profit_since_skim
-          <- after_skim.Dio_persistence.Base_accumulation_store.profit_since_skim;
-          (* The fill stays whole: the skim debits profit above; only [buy_lots] loses the
-             slice. *)
-          (* The skimmed base was never sellable, so the newest lot cannot fund a sell. *)
-          state.buy_lots
-          <- (match state.buy_lots with
-              | (lot_price, _) :: rest -> (lot_price, net_qty -. skim) :: rest
-              | [] -> []);
-          state.persistence_dirty <- true;
-          Logging.info_f
-            ~section
-            "Skimmed base for %s: +%.8f (reserved_base %.8f -> %.8f), -$%.4f profit \
-             (%.4f -> %.4f, buffer %.4f), sellable lot %.8f"
-            asset_symbol
-            skim
-            reserved_before
-            state.reserved_base
-            cost
-            profit_before
-            state.accumulated_profit
-            state.accumulation_buffer
-            (net_qty -. skim)));
-      (* Persistence dirty-marking follows the per-strategy config opt-in
-         (base_accumulation), not a hardcoded venue list. *)
-      if state.base_accumulation_enabled then state.persistence_dirty <- true;
-      if net_qty > 0.0 && not state.startup_replay
-      then (
-        (* Record the buy credit for the fill-aware sizing bridge rather than mutating a
-           running ledger: on Hyperliquid-like spot venues the buy fee is subtracted from
-           the received base, so crediting the raw fill qty would overstate inventory by
-           the fee on every fill and let a sell dip into reserved_base.
-
-           Draw down [attributed_balance_increase] first: the balance feed may have
-           already adopted this fill (independent feeds, message before execution event),
-           and adding the credit would then double-count it. Only the unmatched remainder
-           is an unreflected credit. *)
-        let credit_qty = net_qty in
-        let already_reflected = Float.min credit_qty state.attributed_balance_increase in
-        state.attributed_balance_increase
-        <- Float.max 0.0 (state.attributed_balance_increase -. already_reflected);
-        let pending = credit_qty -. already_reflected in
-        if pending > 1e-12 then Strategy_lifecycle.arm_buy_credit ~state ~qty:pending ~now;
-        Logging.debug_f
-          ~section
-          "Pending base credit for %s: +%.8f (already reflected: %.8f, unreflected \
-           credits: %d) from buy fill %s"
-          asset_symbol
-          pending
-          already_reflected
-          (List.length state.buy_credits_since_balance)
-          order_id);
-      (* A buy fill does not complete a sell placement: the sell's own ack/fill/cancel
-         events own the sell in-flight lifecycle, so the sell markers ([inflight_sell],
-         the duplicate-key latch, the recently-injected debounce) are left untouched here.
-         Clearing them on buy fills was a workaround for the sell-ack latch leak (see
-         handle_order_acknowledged) and let a fill tick push a new sell while the previous
-         sell placement was still in flight. *)
-      state.last_buy_attempted_insufficient <- false;
-      if is_superseded_old_fill
-      then
-        Logging.debug_f
-          ~section
-          "Buy fill for superseded order %s for %s (replaced by amendment); preserving \
-           resting buy tracking"
-          order_id
-          asset_symbol
-      else (
-        state.last_buy_order_id <- None;
-        state.last_buy_order_price <- None;
-        (* Startup replay rebuilds history; only a live fill owes a new rung. *)
-        if not state.startup_replay then state.buy_rung_owed <- true);
-      (* The fill created base that needs its own sell rung even when the order was
-         superseded by an amendment: skipping this latch treats that base as excess
-         inventory, so the sweep amends the top rung instead of laddering. Only the
-         resting-buy tracking must be preserved for a superseded order. *)
-      if not state.startup_replay then state.just_filled_buy <- true);
-    if not state.startup_replay then state.just_filled_buy_at <- now;
-    if state.startup_replay
+(** Handles a live partial fill. [cum_fill_qty] is the venue's cumulative filled qty;
+    only the new delta is booked and the resting order keeps its tracking/reservation. *)
+let handle_order_partially_filled
+  ?event_ts
+  ~now
+  asset_symbol
+  order_id
+  side
+  ~fill_price
+  ~cum_fill_qty
+  cl_ord_id
+  =
+  let state = get_strategy_state asset_symbol in
+  let event_ts = Option.value event_ts ~default:now in
+  if (not state.startup_replay)
+     && (not (Hashtbl.mem state.processed_fills order_id))
+     && fill_price > 0.0
+     && Float.is_finite fill_price
+     && Float.is_finite cum_fill_qty
+     && cum_fill_qty > 0.0
+  then (
+    let booked = booked_fill_qty state order_id in
+    if cum_fill_qty > booked +. 1e-12
     then (
-      let dominated =
-        match state.highest_startup_oid with
-        | None -> true
-        | Some prev ->
-          (try Int64.compare (Int64.of_string order_id) (Int64.of_string prev) > 0 with
-           | _ -> false)
-      in
-      if dominated then state.highest_startup_oid <- Some order_id);
-    (match side with
-     | Sell ->
-       (* A [Filled] event is terminal for the order: release the whole commitment by id,
-          never merely the reported fill qty. On Hyperliquid the orderUpdates "filled"
-          event retires the order from the open-order feed (and is filtered out of the
-          strategy stream), so the userEvents Trade that reaches us can be left computing
-          from an untracked order and report only the LAST partial size; subtracting that
-          would strand the earlier fills' base in the ledger forever (the retained stale
-          sell / negative closest-sell distance, and the under-counted sellable balance
-          that then re-buys). Partial fills arrive as [PartiallyFilled] and never reach
-          this handler. *)
-       (* Kraken drops the order's hold before the wallet total, so the composed figure
-          rises by the filled base and the sell leg re-offers it. Hold it until the total
-          drops; the commitment's remaining qty is what filled. *)
-       (match Hashtbl.find_opt state.sell_commitments order_id with
-        | Some c ->
-          Strategy_lifecycle.arm_sell_fill_hold
-            ~state
-            ~ecfg:state.cached_ecfg
-            ~qty:c.sc_qty
-            ~now
-        | None ->
-          Strategy_lifecycle.arm_sell_fill_hold
-            ~state
-            ~ecfg:state.cached_ecfg
-            ~qty:acc_qty
-            ~now);
-       remove_sell_commitment ~state ~id:order_id;
-       let known_open_sell =
-         Sell_orders.find_first state.open_sell_orders (fun oid _ _ -> oid = order_id)
-       in
-       ignore (Sell_orders.remove_by_id state.open_sell_orders order_id);
-       if state.persisted_sell_levels <> []
-       then (
-         let matched_by_limit =
-           match known_open_sell with
-           | Some (_, limit_p, _) ->
-             let rec remove_limit acc found = function
-               | [] -> if found then Some (List.rev acc) else None
-               | (sp, _sq) :: rest
-                 when (not found)
-                      && (abs_float (sp -. limit_p) <= limit_p *. 0.0001
-                          || abs_float (sp -. limit_p) <= 1e-4) ->
-                 remove_limit acc true rest
-               | item :: rest -> remove_limit (item :: acc) found rest
-             in
-             remove_limit [] false state.persisted_sell_levels
-           | None -> None
-         in
-         let final_levels =
-           match matched_by_limit with
-           | Some updated -> updated
-           | None ->
-             let rec remove_exact acc found = function
-               | [] -> if found then Some (List.rev acc) else None
-               | (sp, _sq) :: rest
-                 when (not found)
-                      && (abs_float (sp -. sell_fill_price) <= sell_fill_price *. 0.0001
-                          || abs_float (sp -. sell_fill_price) <= 1e-4) ->
-                 remove_exact acc true rest
-               | item :: rest -> remove_exact (item :: acc) found rest
-             in
-             (match remove_exact [] false state.persisted_sell_levels with
-              | Some updated -> updated
-              | None ->
-                (* Price improvement: candidate with sp <= sell_fill_price closest to the
-                   fill price. *)
-                let candidate =
-                  List.fold_left
-                    (fun best (sp, sq) ->
-                      if sp <= sell_fill_price +. 1e-4
-                      then (
-                        match best with
-                        | None -> Some (sp, sq)
-                        | Some (b_sp, _) -> if sp > b_sp then Some (sp, sq) else best)
-                      else best)
-                    None
-                    state.persisted_sell_levels
-                in
-                (match candidate with
-                 | Some (cand_p, _) ->
-                   let rec remove_cand acc found = function
-                     | [] -> List.rev acc
-                     | (sp, _sq) :: rest
-                       when (not found)
-                            && (abs_float (sp -. cand_p) <= cand_p *. 0.0001
-                                || abs_float (sp -. cand_p) <= 1e-4) ->
-                       remove_cand acc true rest
-                     | item :: rest -> remove_cand (item :: acc) found rest
-                   in
-                   remove_cand [] false state.persisted_sell_levels
-                 | None -> state.persisted_sell_levels))
-         in
-         if final_levels <> state.persisted_sell_levels
-         then (
-           state.persisted_sell_levels <- final_levels;
-           state.persistence_dirty <- true));
-       if acc_qty > 0.0
-       then (
-         state.last_base_fill_ts <- now;
-         if (* Accumulation venues report tradeable = total - open-order hold: when a
-               resting sell fills, the hold release offsets the total drop, so the venue
-               figure does not fall and the ledger must not decrement here (that would
-               double-count against [unnetted_hold]); venue reconciliation absorbs the
-               netting. Gross-balance venues fall by the sold qty at fill. *)
-            not state.cached_ecfg.use_accumulation_sells
-         then state.position_base <- Float.max 0.0 (state.position_base -. acc_qty));
-       (* Retire sold base from the unreflected-buy overlay FIFO. On hold-netted venues,
-          retire sell holds by the same amount so flat frames cannot strand a phantom hold
-          that pins available to zero. *)
-       if acc_qty > 0.0 && not state.startup_replay
-       then (
-         let credit_consumed =
-           Strategy_lifecycle.consume_buy_credits ~state ~qty:acc_qty
-         in
-         if credit_consumed > 1e-12 && state.cached_ecfg.hold_netted_from_venue_state
-         then
-           Strategy_lifecycle.consume_sell_hold_netting
-             ~state
-             ~amount:credit_consumed);
-       state.last_sell_fill_qty <- Some acc_qty;
-       (* A sell lets the ladder re-enter above the last buy fill. *)
-       state.buy_rung_owed <- false;
-       (* Spec-aligned sell fill: profit is measured against the buy lots the fill
-          consumes. Accumulation happens on the bought side (the profit-gated skim on the
-          buy fill), so a 1:1 sell credits quote only. *)
-       let store_t =
-         { Dio_persistence.Base_accumulation_store.reserved_base = state.reserved_base
-         ; accumulated_profit = state.accumulated_profit
-         ; profit_since_skim = state.profit_since_skim
-         ; carry_credit_seq = state.carry_credit_seq
-         ; last_fill_oid = state.last_fill_oid
-         ; last_buy_fill_price = state.last_buy_fill_price
-         ; last_buy_fill_qty = state.last_buy_fill_qty
-         ; last_sell_fill_price = state.last_sell_fill_price
-         ; last_sell_fill_qty = state.last_sell_fill_qty
-         ; buy_lots = state.buy_lots
-         ; applied_fill_ids = state.applied_fill_ids
-         }
-       in
-       let qty = acc_qty in
-       let fees =
-         if state.exchange_id = "ibkr"
-         then (
-           match state.last_buy_fill_price with
-           | Some bp ->
-             ibkr_commission ~qty ~price:bp +. ibkr_commission ~qty ~price:sell_fill_price
-           | None -> 0.0)
-         else if hl_like_spot_fee_exchange state.exchange_id
-         then sell_fill_price *. qty *. state.maker_fee
-         else (
-           (* Both legs at maker fee, paired against the last buy ref. *)
-           match state.last_buy_fill_price with
-           | Some bp ->
-             (sell_fill_price *. qty *. state.maker_fee) +. (bp *. qty *. state.maker_fee)
-           | None -> sell_fill_price *. qty *. state.maker_fee)
-       in
-       let profit_before = state.accumulated_profit in
-       let updated =
-         Dio_persistence.Base_accumulation_store.apply_sell_fill
-           store_t
-           ~price:sell_fill_price
-           ~qty
-           ~oid:order_id
-           ~fees
-           ()
-       in
-       state.reserved_base
-       <- updated.Dio_persistence.Base_accumulation_store.reserved_base;
-       state.accumulated_profit
-       <- updated.Dio_persistence.Base_accumulation_store.accumulated_profit;
-       state.profit_since_skim
-       <- updated.Dio_persistence.Base_accumulation_store.profit_since_skim;
-       state.last_fill_oid
-       <- updated.Dio_persistence.Base_accumulation_store.last_fill_oid;
-       state.last_sell_fill_price
-       <- updated.Dio_persistence.Base_accumulation_store.last_sell_fill_price;
-       state.last_sell_fill_qty
-       <- updated.Dio_persistence.Base_accumulation_store.last_sell_fill_qty;
-       (* Spent lots are gone: the next sell needs a buy that actually filled. *)
-       state.buy_lots <- updated.Dio_persistence.Base_accumulation_store.buy_lots;
-       state.applied_fill_ids
-       <- updated.Dio_persistence.Base_accumulation_store.applied_fill_ids;
-       let credited = state.accumulated_profit -. profit_before in
-       Logging.info_f
-         ~section
-         "Sell credit %s: %+.4f over %.8f (fees $%.4f), accumulated_profit %.4f -> %.4f"
-         asset_symbol
-         credited
-         qty
-         fees
-         profit_before
-         state.accumulated_profit
-     | Buy -> ());
-    let should_update_oid =
-      match state.last_fill_oid with
-      | Some prev_oid ->
-        (try Int64.compare (Int64.of_string order_id) (Int64.of_string prev_oid) > 0 with
-         | _ -> order_id <> prev_oid)
-      | None -> true
-    in
-    if should_update_oid then state.last_fill_oid <- Some order_id;
-    if state.base_accumulation_enabled then state.persistence_dirty <- true;
-    (match side with
-     | Buy -> state.inflight_buy <- false
-     | Sell -> state.inflight_sell <- false);
-    ignore
-      (InFlightOrders.remove_in_flight_order
-         (match side with
-          | Buy -> state.duplicate_key_buy
-          | Sell -> state.duplicate_key_sell));
-    if side = Buy then set_asset_reserved_quote state 0.0;
-    if side = Buy
-    then (
-      ignore (InFlightOrders.remove_in_flight_order state.duplicate_key_sell);
-      state.inflight_sell <- false);
-    ())
+      let delta = cum_fill_qty -. booked in
+      note_fill_timestamp state event_ts;
+      set_fill_progress state order_id cum_fill_qty;
+      state.skipped_fill_streak <- 0;
+      handle_fill_accounting
+        ~now
+        asset_symbol
+        order_id
+        side
+        ~fill_price
+        ~acc_qty:delta
+        ~terminal:false
+        cl_ord_id))
 ;;
 
 (** Handles order cancellation. *)
@@ -1180,7 +1391,7 @@ let handle_order_cancelled ~now:_ asset_symbol order_id side cl_ord_id =
             in
             not (matches || is_ghost_placement))
           state.pending_orders));
-  if not is_being_amended
+  if (not is_being_amended) && not is_stale_order_cancel
   then (
     (* A cancelled buy is terminal. Evict it so a stale open-order snapshot cannot
        re-adopt it as the resting buy and issue a doomed amend against a dead id. Sells
@@ -1232,13 +1443,91 @@ let handle_order_cancelled ~now:_ asset_symbol order_id side cl_ord_id =
          ignore (InFlightOrders.remove_in_flight_order state.duplicate_key_sell)));
     ignore (Sell_orders.remove_by_id state.open_sell_orders order_id);
     remove_sell_commitment ~state ~id:order_id)
-  else
+  else if is_being_amended
+  then
     Logging.debug_f
       ~section
       "Order cancellation for %s (%s) is the cancel half of a cancel/replace amendment; \
        keeping the rung's tracking until the amendment's terminal event"
       asset_symbol
       order_id
+  else
+    Logging.debug_f
+      ~section
+      "Late cancel for previously tracked order %s (%s) on %s - preserving live tracking \
+       and quote reservation"
+      order_id
+      (match side with
+       | Buy -> "buy"
+       | Sell -> "sell")
+      asset_symbol
+;;
+
+(** Terminal cancel/expire/reject with a non-zero cumulative fill. The cancel cleanup
+    runs first (it owns tracking eviction and reservation release), then any fill delta
+    not already booked from [PartiallyFilled] events is accounted exactly once. *)
+let handle_order_cancelled_with_fill
+  ?event_ts
+  ~now
+  asset_symbol
+  order_id
+  side
+  ~filled_qty
+  ~avg_price
+  cl_ord_id
+  =
+  let state = get_strategy_state asset_symbol in
+  let event_ts = Option.value event_ts ~default:now in
+  let booked = booked_fill_qty state order_id in
+  let is_persisted_fill =
+    fill_event_is_persisted state ~order_id ~event_ts
+  in
+  let sell_limit_price =
+    if side = Sell
+    then
+      match
+        Sell_orders.find_first state.open_sell_orders (fun id _ _ -> id = order_id)
+      with
+      | Some (_, p, _) -> Some p
+      | None -> None
+    else None
+  in
+  handle_order_cancelled ~now asset_symbol order_id side cl_ord_id;
+  Hashtbl.remove state.fill_booked_qty order_id;
+  if (not is_persisted_fill)
+     && ((Float.is_finite filled_qty && filled_qty > 0.0) || booked > 0.0)
+  then (
+    let delta =
+      if Float.is_finite filled_qty && filled_qty > booked
+      then filled_qty -. booked
+      else 0.0
+    in
+    add_processed_fill state order_id;
+    let should_update_oid =
+      match state.last_fill_oid with
+      | Some prev_oid ->
+        (try Int64.compare (Int64.of_string order_id) (Int64.of_string prev_oid) > 0 with
+         | _ -> order_id <> prev_oid)
+      | None -> true
+    in
+    if should_update_oid then state.last_fill_oid <- Some order_id;
+    note_fill_timestamp state event_ts;
+    if delta > 1e-12 && Float.is_finite avg_price && avg_price > 0.0
+    then (
+      state.skipped_fill_streak <- 0;
+      handle_fill_accounting
+        ~now
+        asset_symbol
+        order_id
+        side
+        ~fill_price:
+          (match side, sell_limit_price with
+           | Sell, Some p when p > 0.0 -> p
+           | _ -> avg_price)
+        ~acc_qty:delta
+        ~terminal:true
+        cl_ord_id);
+    if state.base_accumulation_enabled then state.persistence_dirty <- true)
 ;;
 
 (** Handles order amendment. *)
@@ -1512,6 +1801,10 @@ let handle_order_amendment_failed ~now asset_symbol order_id side reason =
           | None ->
             state.last_buy_order_id <- None;
             state.last_buy_order_price <- None;
+            (* The resting buy is gone and nothing replaced it: release the quote the
+               amendment reserved so affordability does not drift down by a phantom
+               hold. *)
+            set_asset_reserved_quote state 0.0;
             Logging.info_f
               ~section
               "Amendment failed for buy order %s: %s. Order is gone, cleared tracking."
@@ -1743,13 +2036,33 @@ let apply_event symbol (e : Strategy_trace.event_obs) =
       ~fill_price:e.ev_price
       ~fill_qty:e.ev_qty
       e.ev_cl_ord_id
-  | "cancelled" ->
-    handle_order_cancelled
+  | "partially_filled" ->
+    handle_order_partially_filled
       ~now:e.ev_now
       symbol
       e.ev_order_id
       (side_of_str e.ev_side)
+      ~fill_price:e.ev_price
+      ~cum_fill_qty:e.ev_qty
       e.ev_cl_ord_id
+  | "cancelled" ->
+    if e.ev_qty > 0.0 && e.ev_price > 0.0
+    then
+      handle_order_cancelled_with_fill
+        ~now:e.ev_now
+        symbol
+        e.ev_order_id
+        (side_of_str e.ev_side)
+        ~filled_qty:e.ev_qty
+        ~avg_price:e.ev_price
+        e.ev_cl_ord_id
+    else
+      handle_order_cancelled
+        ~now:e.ev_now
+        symbol
+        e.ev_order_id
+        (side_of_str e.ev_side)
+        e.ev_cl_ord_id
   | "acknowledged" ->
     handle_order_acknowledged
       ~now:e.ev_now

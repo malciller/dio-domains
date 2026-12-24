@@ -366,6 +366,8 @@ module Lighter_impl = struct
         ; venue_time = 0.0
         ; is_amended = e.is_amended
         ; cl_ord_id = e.cl_ord_id
+        ; fee = None
+        ; is_maker = None
         })
       events
   ;;
@@ -388,6 +390,8 @@ module Lighter_impl = struct
            ; venue_time = 0.0
            ; is_amended = e.is_amended
            ; cl_ord_id = e.cl_ord_id
+           ; fee = None
+           ; is_maker = None
            })
   ;;
 
@@ -690,48 +694,59 @@ let fetch_balances ?(quiet = false) () =
                         asset_id, asset_json)
                       assets
                   in
-                  let has_usdc_in_assets =
+                  let is_usdc_asset aj =
+                    try member "symbol" aj |> to_string = "USDC" with
+                    | _ -> false
+                  in
+                  let has_positive_usdc_in_assets =
                     List.exists
                       (fun (_id, aj) ->
-                        let sym =
-                          try member "symbol" aj |> to_string with
-                          | _ -> ""
-                        in
-                        let bal =
-                          try Lighter_types.parse_json_float (member "balance" aj) with
-                          | _ -> 0.0
-                        in
-                        sym = "USDC" && bal > 0.0)
+                        is_usdc_asset aj
+                        &&
+                        (try
+                           Lighter_types.parse_json_float (member "balance" aj) > 0.0
+                         with
+                         | _ -> false))
                       assets_assoc
                   in
+                  let collateral_opt =
+                    match member "collateral" account with
+                    | `Null -> None
+                    | v ->
+                      (try Some (Lighter_types.parse_json_float v) with
+                       | _ -> None)
+                  in
+                  let available_opt =
+                    match member "available_balance" account with
+                    | `Null -> None
+                    | v ->
+                      (try Some (Lighter_types.parse_json_float v) with
+                       | _ -> None)
+                  in
                   let final_assets =
-                    if has_usdc_in_assets
+                    if has_positive_usdc_in_assets
                     then assets_assoc
                     else (
-                      let collateral =
-                        try
-                          Lighter_types.parse_json_float (member "collateral" account)
-                        with
-                        | _ -> 0.0
-                      in
-                      let available =
-                        try
-                          Lighter_types.parse_json_float
-                            (member "available_balance" account)
-                        with
-                        | _ -> 0.0
-                      in
+                      let collateral = Option.value collateral_opt ~default:0.0 in
+                      let available = Option.value available_opt ~default:0.0 in
                       let usdc_balance = max collateral available in
-                      Logging.info_f
-                        ~section
-                        "Unified account detected: injecting USDC from account-level \
-                         collateral=%.6f available=%.6f -> %.6f"
-                        collateral
-                        available
-                        usdc_balance;
-                      if usdc_balance > 0.0
-                      then
-                        assets_assoc
+                      if Option.is_some collateral_opt || Option.is_some available_opt
+                      then (
+                        Logging.info_f
+                          ~section
+                          "Unified account detected: injecting USDC from account-level \
+                           collateral=%.6f available=%.6f -> %.6f"
+                          collateral
+                          available
+                          usdc_balance;
+                        let other_assets =
+                          List.filter
+                            (fun (_id, aj) -> not (is_usdc_asset aj))
+                            assets_assoc
+                        in
+                        (* Include zero so a fully withdrawn unified balance clears the
+                           cached USDC instead of retaining stale buying power. *)
+                        other_assets
                         @ [ ( "3"
                             , `Assoc
                                 [ "symbol", `String "USDC"
@@ -739,7 +754,7 @@ let fetch_balances ?(quiet = false) () =
                                 ; "balance", `String (Printf.sprintf "%.6f" usdc_balance)
                                 ; "locked_balance", `String "0.000000"
                                 ] )
-                          ]
+                          ])
                       else assets_assoc)
                   in
                   let synthetic_json =

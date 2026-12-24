@@ -34,7 +34,7 @@ the dependency is ours. Source-level module names remain upstream-compatible
 | `crypto/digestif/` | `dio.digestif`, `dio.digestif.c` | Original SHA-1/256/512, HMAC-SHA-512, Keccak-256 |
 | `crypto/secp256k1/` | `dio.secp256k1` | Original OCaml binding over native libsecp256k1 |
 | `crypto/ssl/` | `dio.ssl` | Original OCaml binding over OpenSSL |
-| `crypto/lwt_ssl/` | `dio.lwt_ssl` | Original Lwt wrapper over the OpenSSL binding |
+| `crypto/lwt_ssl/` | `dio.lwt_ssl` | In-tree Lwt wrapper over the OpenSSL binding, API-compatible with upstream `lwt_ssl` (see `licenses/third_party/lwt_ssl-COPYING`) |
 | `crypto/mirage-crypto-rng/` | `dio.mirage-crypto-rng`, `dio.mirage-crypto-rng.unix` | Original RNG initialisation hook |
 | `crypto/lighter_ffi/` | `dio.lighter_ffi` | Original `dlopen` binding to the Lighter Go signer |
 | `system/ipaddr/` | `dio.ipaddr`, `dio.ipaddr.unix` | Original IPv4/IPv6 carrier for resolved addresses |

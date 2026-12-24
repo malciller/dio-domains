@@ -590,6 +590,10 @@ let buy_amend_with_sell
   ~locked_in_buys
   ~closest_sell_order_initial
   =
+  if state.exposure_high
+  then (
+    state.last_cycle <- cycle)
+  else (
   let grid_interval = asset.grid_interval in
   let closest_sell_order_val = closest_sell_price ~state ~closest_sell_order_initial in
   (match closest_sell_order_val, state.last_buy_order_price, state.last_buy_order_id with
@@ -692,15 +696,16 @@ let buy_amend_with_sell
                Ladder
                asset.exchange
            in
-           ignore (push_order ~now ~state order);
-           state.last_buy_order_price <- Some effective_amend_price;
-           let at_clamp =
-             Float.abs (effective_amend_price -. exact_target)
-             <= Float.max 1e-9 (state.cached_price_increment *. 0.5)
-           in
-           if at_clamp then state.buy_clamp <- Some sell_price;
-           state.force_buy_reanchor <- false;
-           ())
+           if push_order ~now ~state order
+           then (
+             state.last_buy_order_price <- Some effective_amend_price;
+             set_asset_reserved_quote state (effective_amend_price *. qty);
+             let at_clamp =
+               Float.abs (effective_amend_price -. exact_target)
+               <= Float.max 1e-9 (state.cached_price_increment *. 0.5)
+             in
+             if at_clamp then state.buy_clamp <- Some sell_price;
+             state.force_buy_reanchor <- false))
          else if not (Float.is_nan quote_balance)
          then
            Logging.debug_f
@@ -717,7 +722,7 @@ let buy_amend_with_sell
        else if reanchor_buy && effective_price_diff < min_move_threshold
        then state.force_buy_reanchor <- false)
    | _ -> ());
-  state.last_cycle <- cycle
+  state.last_cycle <- cycle)
 ;;
 
 (** Branch: no sell tracked - trail-up only (no downward warrant). *)
@@ -732,6 +737,10 @@ let buy_amend_no_sell
   ~locked_in_buys
   ~closest_sell_order_initial:_
   =
+  if state.exposure_high
+  then (
+    state.last_cycle <- cycle)
+  else (
   let grid_interval = asset.grid_interval in
   (* No sell is tracked (the clamp includes the commitment ledger), so a park has no
      evidence left; the buy trails again. *)
@@ -845,10 +854,11 @@ let buy_amend_no_sell
                Ladder
                asset.exchange
            in
-           ignore (push_order ~now ~state order);
-           state.last_buy_order_price <- Some effective_amend_price;
-           state.force_buy_reanchor <- false;
-           ())
+           if push_order ~now ~state order
+           then (
+             state.last_buy_order_price <- Some effective_amend_price;
+             set_asset_reserved_quote state (effective_amend_price *. qty);
+             state.force_buy_reanchor <- false))
          else if not (Float.is_nan quote_balance)
          then
            Logging.debug_f
@@ -863,7 +873,7 @@ let buy_amend_no_sell
        else if reanchor_buy && effective_price_diff < min_move_threshold
        then state.force_buy_reanchor <- false)
    | _ -> ());
-  state.last_cycle <- cycle
+  state.last_cycle <- cycle)
 ;;
 
 (** Branch: exactly one resting buy - trail it up, or amend down to clear a sell's 2*gi
@@ -2116,19 +2126,19 @@ let execute_strategy
     ~lot_qty
     ~unnetted_hold;
   evaluate_capital_low_recovery ~state ~now ~asset ~quote_balance ~current_price ~lot_qty;
-  if Float.is_nan current_price
+  if (not (Float.is_finite current_price)) || current_price <= 0.0
   then (
     if state.last_cycle <> cycle
     then
       Logging.info_f
         ~section
-        "Waiting for price data for %s (no ticker received yet)"
+        "Waiting for price data for %s (no valid ticker received yet)"
         asset.symbol)
   else (
     let bid_price, ask_price =
-      if (not (Float.is_nan top_bid))
+      if Float.is_finite top_bid
          && top_bid > 0.0
-         && (not (Float.is_nan top_ask))
+         && Float.is_finite top_ask
          && top_ask > 0.0
       then top_bid, top_ask
       else current_price, current_price

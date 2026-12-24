@@ -91,8 +91,15 @@ let decode ?(pad = true) ?(alphabet = default_alphabet) ?(off = 0) ?len s =
     let vals = Array.make 4 0 in
     let count = ref 0 in
     let pad_count = ref 0 in
+    let in_pad = ref false in
+    let finished = ref false in
     let error = ref None in
+    let fail msg =
+      error := Some (Printf.sprintf "Base64: %s" msg);
+      raise Exit
+    in
     let flush n =
+      if n = 1 then fail "truncated quantum";
       if n >= 2
       then (
         let b0 = (vals.(0) lsl 2) lor (vals.(1) lsr 4) in
@@ -106,7 +113,8 @@ let decode ?(pad = true) ?(alphabet = default_alphabet) ?(off = 0) ?len s =
           let b2 = ((vals.(2) land 0x3) lsl 6) lor vals.(3) in
           Buffer.add_char out (Char.chr b2)));
       count := 0;
-      pad_count := 0
+      pad_count := 0;
+      in_pad := false
     in
     (try
        for i = 0 to len - 1 do
@@ -114,31 +122,50 @@ let decode ?(pad = true) ?(alphabet = default_alphabet) ?(off = 0) ?len s =
          match c with
          | ' ' | '\t' | '\r' | '\n' -> ()
          | '=' ->
+           if !finished then fail "trailing data after padding";
+           if not pad then fail "unexpected padding";
+           let pos = !count in
+           if pos < 2 then fail "invalid padding position";
+           in_pad := true;
            incr pad_count;
            incr count;
-           if !count = 4 then flush (4 - !pad_count)
+           vals.(pos) <- 0;
+           if !count = 4
+           then (
+             flush (4 - !pad_count);
+             finished := true)
          | _ ->
+           if !finished then fail "trailing data after padding";
+           if !in_pad then fail "padding must end the stream";
            let v = decode_value alphabet c in
            if v < 0
-           then (
-             error := Some (Printf.sprintf "Base64: invalid character %C" c);
-             raise Exit);
-           vals.(!count - !pad_count) <- v;
+           then fail (Printf.sprintf "invalid character %C" c);
+           vals.(!count) <- v;
            incr count;
-           if !count = 4 then flush (4 - !pad_count)
+           if !count = 4 then flush 4
        done
      with
      | Exit -> ());
-    (match !error with
-     | Some msg -> Error (`Msg msg)
-     | None ->
-       if !pad_count > 0
-       then Error (`Msg "Base64: incomplete padding")
-       else (
-         if !count > 0 then flush !count;
-         if pad && len mod 4 <> 0 && !count = 0
-         then Ok (Buffer.contents out)
-         else Ok (Buffer.contents out)))
+    match !error with
+    | Some msg -> Error (`Msg msg)
+    | None ->
+      if !pad_count > 0
+      then Error (`Msg "Base64: incomplete padding")
+      else if !count > 0
+      then
+        if pad
+        then Error (`Msg "Base64: incomplete quantum")
+        else
+          (try
+             flush !count;
+             Ok (Buffer.contents out)
+           with
+           | Exit ->
+             Error
+               (match !error with
+                | Some msg -> `Msg msg
+                | None -> `Msg "Base64: invalid input"))
+      else Ok (Buffer.contents out)
 ;;
 
 let decode_exn ?pad ?alphabet ?off ?len s =

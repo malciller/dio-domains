@@ -97,6 +97,22 @@ let register_action event fd action =
     | None -> ()
   in
   let rec register direction =
+    let run () =
+      remove ();
+      match
+        try Ok (action ()) with
+        | exn -> Error exn
+      with
+      | Ok value -> Lwt.wakeup resolver value
+      | Error Retry_read -> register Read
+      | Error Retry_write -> register Write
+      | Error (Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EINTR), _, _)) ->
+        (* Readiness can race another reader or be interrupted by a signal; re-arm the
+           same direction instead of failing the operation. *)
+        register direction
+      | Error Sys_blocked_io -> register direction
+      | Error exn -> Lwt.wakeup_exn resolver exn
+    in
     let id =
       match direction with
       | Read -> Lwt_engine.on_readable fd.fd run
@@ -104,16 +120,6 @@ let register_action event fd action =
     in
     current := Some id;
     fd.waiters <- (id, fun exn -> Lwt.wakeup_exn resolver exn) :: fd.waiters
-  and run () =
-    remove ();
-    match
-      try Ok (action ()) with
-      | exn -> Error exn
-    with
-    | Ok value -> Lwt.wakeup resolver value
-    | Error Retry_read -> register Read
-    | Error Retry_write -> register Write
-    | Error exn -> Lwt.wakeup_exn resolver exn
   in
   register
     (match event with

@@ -25,21 +25,41 @@ module Hyperliquid_impl = struct
       (if testnet then "testnet" else "mainnet")
   ;;
 
-  (* Per-process counter for unique client order ids. *)
-  let cloid_nonce_counter = Atomic.make 0
+  (* Per-process counter for unique client order ids. Seed the low bits from the OS
+     CSPRNG so a fast restart cannot collide with the previous process's first orders. *)
+  let random_seed () =
+    try
+      let ic = open_in_bin "/dev/urandom" in
+      Fun.protect
+        ~finally:(fun () -> close_in_noerr ic)
+        (fun () ->
+          let b = really_input_string ic 4 in
+          let n = ref 0 in
+          String.iter (fun c -> n := (!n lsl 8) lor Char.code c) b;
+          !n)
+    with
+    | _ ->
+      (Unix.getpid () lsl 8)
+      lxor (int_of_float (Unix.gettimeofday () *. 1000.0) land 0xFF_FFFF)
+  ;;
+
+  let cloid_nonce_counter = Atomic.make (random_seed () land 0xF_FFFF)
 
   (** Builds a unique client order id tagged with the strategy userref. Trailing 16 hex
       digits (low 64 bits, read by the executions feed's userref recovery): bits 63..56 =
-      userref tag, bits 55..0 = nonce (unix seconds masked to 36 bits << 20 | per-process
-      counter, 20 bits). The time component makes the cloid unique across restarts, so the
-      placement retry loop is idempotent: every attempt of one logical order reuses the
-      same cloid, and two orders never share one. *)
+      userref tag, bits 55..0 = nonce (unix microseconds masked to 36 bits << 20 |
+      per-process counter, 20 bits). The high-resolution time plus random seed makes the
+      cloid unique across fast restarts, so the placement retry loop is idempotent: every
+      attempt of one logical order reuses the same cloid, and two orders never share
+      one. *)
   let next_unique_cloid (uref : int) : string =
     let counter =
       Int64.of_int (Atomic.fetch_and_add cloid_nonce_counter 1 land 0xF_FFFF)
     in
     let time_component =
-      Int64.logand (Int64.of_float (Unix.gettimeofday ())) 0xF_FFFF_FFFFL
+      Int64.logand
+        (Int64.of_float (Unix.gettimeofday () *. 1_000_000.0))
+        0xF_FFFF_FFFFL
     in
     let nonce =
       Int64.logor
@@ -816,6 +836,8 @@ module Hyperliquid_impl = struct
             ; venue_time = e.venue_time
             ; is_amended = e.exec_type = Hyperliquid_executions_feed.Amended
             ; cl_ord_id = e.cl_ord_id
+            ; fee = e.fee
+            ; is_maker = e.is_maker
             })
       events
   ;;
@@ -842,6 +864,8 @@ module Hyperliquid_impl = struct
              ; venue_time = e.venue_time
              ; is_amended = e.exec_type = Hyperliquid_executions_feed.Amended
              ; cl_ord_id = e.cl_ord_id
+             ; fee = e.fee
+             ; is_maker = e.is_maker
              })
   ;;
 

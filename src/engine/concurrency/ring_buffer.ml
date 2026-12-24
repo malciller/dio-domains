@@ -26,7 +26,10 @@
 (** Fixed-capacity circular buffer parameterized over element type. *)
 module RingBuffer = struct
   type 'a slot =
-    { mutable value : 'a
+    { value : 'a Atomic.t
+      (** Atomic payload: the seqlock already serializes access, and an atomic avoids an
+          unsynchronized data race on the value field when a reader runs concurrently with
+          the writer under OCaml 5's memory model. *)
     ; seq : int Atomic.t
     (** Absolute sequence number of the write that produced this slot. Reserved sentinels:
         -1 = empty/cleared, -2 = writer mid-update. *)
@@ -46,7 +49,9 @@ module RingBuffer = struct
     let is_pow2 = size land (size - 1) = 0 in
     let mask = if is_pow2 then size - 1 else -1 in
     let slots =
-      Array.init size (fun _ -> { value = Obj.magic 0; seq = Atomic.make (-1) })
+      Array.init
+        size
+        (fun _ -> { value = Atomic.make (Obj.magic 0); seq = Atomic.make (-1) })
     in
     { slots; write_pos = Atomic.make 0; size; mask }
   ;;
@@ -66,7 +71,7 @@ module RingBuffer = struct
     let slot = buffer.slots.(idx) in
     Atomic.set slot.seq (-2);
     (* Lock out readers before touching the payload. *)
-    slot.value <- value;
+    Atomic.set slot.value value;
     Atomic.set slot.seq pos;
     (* Publish: valid positions only ever name complete payloads. *)
     Atomic.set buffer.write_pos (pos + 1)
@@ -81,7 +86,7 @@ module RingBuffer = struct
     let slot = buffer.slots.(idx) in
     if Atomic.get slot.seq = pos
     then (
-      let value = slot.value in
+      let value = Atomic.get slot.value in
       if Atomic.get slot.seq = pos then Some value else None)
     else None
   ;;
@@ -166,7 +171,7 @@ module RingBuffer = struct
         let p = Atomic.get slot.seq in
         if p >= oldest && p < current
         then (
-          let value = slot.value in
+          let value = Atomic.get slot.value in
           (* Re-validate: the slot may have been rewritten mid-read. *)
           if Atomic.get slot.seq = p then acc := (p, value) :: !acc))
       buffer.slots;
@@ -188,7 +193,7 @@ module RingBuffer = struct
     Array.iter
       (fun slot ->
         Atomic.set slot.seq (-1);
-        slot.value <- Obj.magic 0)
+        Atomic.set slot.value (Obj.magic 0))
       buffer.slots
   ;;
 

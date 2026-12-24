@@ -118,7 +118,10 @@ let monitor_loop () =
               Mutex.unlock registry_mutex;
               List.iter
                 (fun conn ->
-                  if Atomic.get shutdown_requested then () else Mutex.lock conn.mutex;
+                  if Atomic.get shutdown_requested
+                  then ()
+                  else (
+                  Mutex.lock conn.mutex;
                   let state = conn.state in
                   let attempts = conn.reconnect_attempts in
                   let last_disconnected = conn.last_disconnected in
@@ -459,7 +462,7 @@ let monitor_loop () =
                            age;
                          set_state conn (Failed "data timeout"))
                      | _ -> ())
-                  | _ -> ())
+                  | _ -> ()))
                 conn_list;
               Lwt.async loop;
               Lwt.return_unit

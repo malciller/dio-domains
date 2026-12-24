@@ -61,6 +61,7 @@ let start_helper socket =
 
 let test_roundtrip () =
   with_temp_dir (fun dir ->
+    Dio_persistence.Persist_ipc.set_state_dir dir;
     let socket = Filename.concat dir "persist.sock" in
     Dio_persistence.Persist_ipc.set_socket_path socket;
     let pid = start_helper socket in

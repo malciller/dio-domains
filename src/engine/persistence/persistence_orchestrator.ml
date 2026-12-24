@@ -57,10 +57,24 @@ type 'a t =
   ; mutable file_tree : Yojson.Basic.t option
   ; cache : (string, 'a) Hashtbl.t
   ; cache_mutex : Mutex.t
-  ; save_queue : (string, 'a) Hashtbl.t
+  ; versions : (string, int) Hashtbl.t
+  (** Latest logical version per key, bumped under [cache_mutex] by every mutation. *)
+  ; durable_versions : (string, int) Hashtbl.t
+  (** Highest version written to disk, guarded by [file_mutex]. Older queued/worker
+      batches are discarded so a slow writer cannot roll a key back. *)
+  ; save_queue : (string, 'a * int) Hashtbl.t
   ; save_queue_mutex : Mutex.t
   ; save_cond : Condition.t
+  ; mutable worker_busy : bool
+  ; mutable flushing : bool
+  ; worker_done : Condition.t
   }
+
+let next_version t key =
+  let v = Option.value (Hashtbl.find_opt t.versions key) ~default:0 + 1 in
+  Hashtbl.replace t.versions key v;
+  v
+;;
 
 let file_path t = Filename.concat (state_dir ()) t.filename
 
@@ -88,10 +102,11 @@ let write_file_unsafe t tree =
         output_char oc '\n';
         flush oc;
         (* fsync the temp file before rename so a crash after rename cannot leave a
-           truncated/empty target (power-loss durability). *)
-        try Unix.fsync (Unix.descr_of_out_channel oc) with
-        | _ -> ());
+           truncated/empty target (power-loss durability). Do not swallow failure: a
+           failed fsync must count as a failed save. *)
+        Unix.fsync (Unix.descr_of_out_channel oc));
     Sys.rename tmp path;
+    Persist_ipc.fsync_dir (Filename.dirname path);
     t.file_tree <- Some tree)
 ;;
 
@@ -210,25 +225,35 @@ let read_file_unsafe t : Yojson.Basic.t =
       `Assoc [])
 ;;
 
-(** Read-modify-write of one key's entry under file_mutex. *)
-let update_entry t key entry_json =
+(** Read-modify-write of one key's entry under file_mutex. A version older than the
+    durable version for the key is discarded (an out-of-order sync/worker write cannot
+    roll the on-disk value back). *)
+let update_entry_versioned t key version entry_json =
   Mutex.lock t.file_mutex;
   Fun.protect
     ~finally:(fun () -> Mutex.unlock t.file_mutex)
     (fun () ->
+      let up_to_date () =
+        match Hashtbl.find_opt t.durable_versions key with
+        | Some durable -> version <= durable
+        | None -> false
+      in
       let attempt () =
-        let tree =
-          match t.file_tree with
-          | Some tree -> tree
-          | None -> read_file_unsafe t
-        in
-        let open Yojson.Basic.Util in
-        let entries =
-          try tree |> to_assoc with
-          | _ -> []
-        in
-        let updated = List.filter (fun (k, _) -> k <> key) entries in
-        write_file_unsafe t (`Assoc ((key, entry_json) :: updated))
+        if not (up_to_date ())
+        then (
+          let tree =
+            match t.file_tree with
+            | Some tree -> tree
+            | None -> read_file_unsafe t
+          in
+          let open Yojson.Basic.Util in
+          let entries =
+            try tree |> to_assoc with
+            | _ -> []
+          in
+          let updated = List.filter (fun (k, _) -> k <> key) entries in
+          write_file_unsafe t (`Assoc ((key, entry_json) :: updated));
+          Hashtbl.replace t.durable_versions key version)
       in
       try attempt () with
       | Sys_error _ | Unix.Unix_error _ ->
@@ -258,10 +283,10 @@ let update_entry t key entry_json =
           (Printexc.to_string exn))
 ;;
 
-(** Read-modify-write of several keys in one file rewrite. The background worker drains a
-    batch of dirty keys; writing the file (serialize, fsync, rename) once per key made a
-    burst of updates cost one full durable rewrite each. *)
-let update_entries t entries =
+(** Read-modify-write of several keys in one file rewrite. Entries whose version is not
+    newer than the durable version are skipped so an older serialized batch cannot
+    overwrite a newer synchronous [put]/drain. *)
+let update_entries_versioned t entries =
   if entries <> []
   then (
     Mutex.lock t.file_mutex;
@@ -269,19 +294,35 @@ let update_entries t entries =
       ~finally:(fun () -> Mutex.unlock t.file_mutex)
       (fun () ->
         let attempt () =
-          let tree =
-            match t.file_tree with
-            | Some tree -> tree
-            | None -> read_file_unsafe t
+          let fresh_entries =
+            List.filter
+              (fun (k, version, _) ->
+                match Hashtbl.find_opt t.durable_versions k with
+                | Some durable -> version > durable
+                | None -> true)
+              entries
           in
-          let open Yojson.Basic.Util in
-          let current =
-            try tree |> to_assoc with
-            | _ -> []
-          in
-          let keys = List.map fst entries in
-          let kept = List.filter (fun (k, _) -> not (List.mem k keys)) current in
-          write_file_unsafe t (`Assoc (entries @ kept))
+          if fresh_entries <> []
+          then (
+            let tree =
+              match t.file_tree with
+              | Some tree -> tree
+              | None -> read_file_unsafe t
+            in
+            let open Yojson.Basic.Util in
+            let current =
+              try tree |> to_assoc with
+              | _ -> []
+            in
+            let keys = List.map (fun (k, _, _) -> k) fresh_entries in
+            let kept = List.filter (fun (k, _) -> not (List.mem k keys)) current in
+            let json_entries =
+              List.map (fun (k, _, json) -> k, json) fresh_entries
+            in
+            write_file_unsafe t (`Assoc (json_entries @ kept));
+            List.iter
+              (fun (k, version, _) -> Hashtbl.replace t.durable_versions k version)
+              fresh_entries)
         in
         try attempt () with
         | Sys_error _ | Unix.Unix_error _ ->
@@ -351,9 +392,10 @@ let load t ~key =
 
 let put t ~key value =
   Mutex.lock t.cache_mutex;
+  let version = next_version t key in
   Hashtbl.replace t.cache key value;
   Mutex.unlock t.cache_mutex;
-  update_entry t key (t.serialize value)
+  update_entry_versioned t key version (t.serialize value)
 ;;
 
 (** Coalesced async save, latest-wins per key. Each snapshot carries full state, so the
@@ -368,21 +410,22 @@ let put t ~key value =
     sell-levels store, the strategy resting on a previous cycle's levels. *)
 let rec background_worker t () =
   Mutex.lock t.save_queue_mutex;
-  while Hashtbl.length t.save_queue = 0 do
+  while Hashtbl.length t.save_queue = 0 || t.flushing do
     Condition.wait t.save_cond t.save_queue_mutex
   done;
   let pending = Hashtbl.copy t.save_queue in
   Hashtbl.reset t.save_queue;
+  t.worker_busy <- true;
   Mutex.unlock t.save_queue_mutex;
   (try
      let batch = ref [] in
      Hashtbl.iter
-       (fun k v ->
+       (fun k (v, version) ->
          (* Serialize is evaluated before the write's internal try, so an exception here
             would escape the worker and kill the persistence domain (all future saves
             lost). Guard per key: skip the bad entry, keep the rest. *)
          match t.serialize v with
-         | json -> batch := (k, json) :: !batch
+         | json -> batch := (k, version, json) :: !batch
          | exception exn ->
            Logging.error_f
              ~section
@@ -392,7 +435,7 @@ let rec background_worker t () =
              (Printexc.to_string exn))
        pending;
      (* One durable rewrite for the whole batch, not one per key. *)
-     update_entries t (List.rev !batch)
+     update_entries_versioned t (List.rev !batch)
    with
    | exn ->
      (* Any other escaping exception must not kill the persistence domain, or every future
@@ -402,6 +445,10 @@ let rec background_worker t () =
        "Persistence worker for %s aborted a drain cycle (%s); continuing"
        t.filename
        (Printexc.to_string exn));
+  Mutex.lock t.save_queue_mutex;
+  t.worker_busy <- false;
+  Condition.broadcast t.worker_done;
+  Mutex.unlock t.save_queue_mutex;
   background_worker t ()
 ;;
 
@@ -411,9 +458,10 @@ let put_async t ~key value =
      enqueue its older snapshot after a newer writer had enqueued, so the worker persisted
      the older value over the newer one on disk. *)
   Mutex.lock t.cache_mutex;
+  let version = next_version t key in
   Hashtbl.replace t.cache key value;
   Mutex.lock t.save_queue_mutex;
-  Hashtbl.replace t.save_queue key value;
+  Hashtbl.replace t.save_queue key (value, version);
   Condition.signal t.save_cond;
   Mutex.unlock t.save_queue_mutex;
   Mutex.unlock t.cache_mutex
@@ -428,31 +476,50 @@ let create ~filename ~parse ~serialize =
     ; file_tree = None
     ; cache = Hashtbl.create 16
     ; cache_mutex = Mutex.create ()
+    ; versions = Hashtbl.create 16
+    ; durable_versions = Hashtbl.create 16
     ; save_queue = Hashtbl.create 16
     ; save_queue_mutex = Mutex.create ()
     ; save_cond = Condition.create ()
+    ; worker_busy = false
+    ; flushing = false
+    ; worker_done = Condition.create ()
     }
   in
   Logging.info_f ~section "Persistence store %s using data dir %s" filename (state_dir ());
   let drain () =
+    (* Serialize with the background worker: wait for any in-flight older batch, stop a
+       new one starting, then drain the newest queue synchronously. *)
     Mutex.lock t.save_queue_mutex;
+    while t.worker_busy do
+      Condition.wait t.worker_done t.save_queue_mutex
+    done;
+    t.flushing <- true;
     let pending = Hashtbl.copy t.save_queue in
     Hashtbl.reset t.save_queue;
     Mutex.unlock t.save_queue_mutex;
-    let batch = ref [] in
-    Hashtbl.iter
-      (fun k v ->
-        match t.serialize v with
-        | json -> batch := (k, json) :: !batch
-        | exception exn ->
-          Logging.error_f
-            ~section
-            "flush_all: failed to serialize %s entry %s: %s"
-            t.filename
-            k
-            (Printexc.to_string exn))
-      pending;
-    update_entries t (List.rev !batch)
+    Fun.protect
+      ~finally:(fun () ->
+        Mutex.lock t.save_queue_mutex;
+        t.flushing <- false;
+        Condition.broadcast t.worker_done;
+        Condition.broadcast t.save_cond;
+        Mutex.unlock t.save_queue_mutex)
+      (fun () ->
+        let batch = ref [] in
+        Hashtbl.iter
+          (fun k (v, version) ->
+            match t.serialize v with
+            | json -> batch := (k, version, json) :: !batch
+            | exception exn ->
+              Logging.error_f
+                ~section
+                "flush_all: failed to serialize %s entry %s: %s"
+                t.filename
+                k
+                (Printexc.to_string exn))
+          pending;
+        update_entries_versioned t (List.rev !batch))
   in
   drainers := drain :: !drainers;
   ignore
@@ -511,12 +578,15 @@ let update_async t ~key f =
     if not (Hashtbl.mem t.cache key) then populate_cache_unsafe t;
     Mutex.unlock t.file_mutex);
   let updated, result = f (Hashtbl.find_opt t.cache key) in
+  let version = next_version t key in
   Hashtbl.replace t.cache key updated;
-  Mutex.unlock t.cache_mutex;
+  (* Keep cache_mutex held while enqueueing, matching put_async's lock order so a slower
+     writer cannot enqueue an older snapshot after a newer one. *)
   Mutex.lock t.save_queue_mutex;
-  Hashtbl.replace t.save_queue key updated;
+  Hashtbl.replace t.save_queue key (updated, version);
   Condition.signal t.save_cond;
   Mutex.unlock t.save_queue_mutex;
+  Mutex.unlock t.cache_mutex;
   result
 ;;
 
@@ -617,6 +687,7 @@ let migrate_if_legacy () =
   then (
     let timestamp = int_of_float (Unix.time ()) in
     Logging.info_f ~section "Legacy %s detected; migrating" path;
+    let migrated = ref false in
     (try
        let tree = Yojson.Basic.from_file path in
        let open Yojson.Basic.Util in
@@ -626,7 +697,8 @@ let migrate_if_legacy () =
        in
        List.iter
          (fun (symbol, entry) -> List.iter (fun hook -> hook symbol entry) !migrate_hooks)
-         entries
+         entries;
+       migrated := true
      with
      | exn ->
        Logging.warn_f
@@ -634,8 +706,10 @@ let migrate_if_legacy () =
          "Failed to migrate legacy %s: %s (file left in place)"
          path
          (Printexc.to_string exn));
-    let renamed = Printf.sprintf "%s.migrated.%d" path timestamp in
-    try Sys.rename path renamed with
-    | Sys_error msg ->
-      Logging.warn_f ~section "Could not rename migrated file %s: %s" path msg)
+    if !migrated
+    then (
+      let renamed = Printf.sprintf "%s.migrated.%d" path timestamp in
+      try Sys.rename path renamed with
+      | Sys_error msg ->
+        Logging.warn_f ~section "Could not rename migrated file %s: %s" path msg))
 ;;

@@ -12,6 +12,8 @@
    - carry_credit_seq: newest carry recycle already credited (restart dedup)
    - buy_lots: unspent buy fills, newest first, consumed one per credited sell
    - applied_fill_ids: fills already booked, newest first (restart replay dedup)
+   - fill_progress: per-order cumulative filled qty already booked (partial fill dedup)
+   - last_fill_ts: newest account-feed event timestamp booked (restart replay cutoff)
    - last_fill_oid / last_buy_fill_* / last_sell_fill_*: most recent fill refs
 
    Crash window: an async save may lose the most recent coalesced write, so
@@ -45,6 +47,14 @@ type t =
   ; applied_fill_ids : string list
   (** Newest-first ids of booked fills, bounded. [last_fill_oid] alone cannot dedup a
       replayed exec ring on non-monotonic ids (Alpaca UUIDs). *)
+  ; fill_progress : (string * float) list
+  (** Per-order cumulative filled qty already booked. Partial fills are booked
+      incrementally and the terminal event books only the remaining delta, so the
+      progress must survive a restart just like [applied_fill_ids]. *)
+  ; last_fill_ts : float option
+  (** Newest execution-event timestamp already seen. Non-numeric order IDs cannot be
+      ordered by [last_fill_oid], so startup replay uses this durable time cutoff to
+      avoid re-booking the replay ring after a restart. *)
   }
 
 type key = string
@@ -64,6 +74,8 @@ let default =
   ; last_sell_fill_qty = None
   ; buy_lots = []
   ; applied_fill_ids = []
+  ; fill_progress = []
+  ; last_fill_ts = None
   }
 ;;
 
@@ -141,6 +153,29 @@ let get_strings json field =
   | _ -> []
 ;;
 
+(** Reads [[oid, qty], ...]. Malformed rows are dropped rather than failing the entry. *)
+let get_fill_progress json field =
+  let open Yojson.Basic.Util in
+  try
+    json
+    |> member field
+    |> to_list
+    |> List.filter_map (fun row ->
+      try
+        match row |> to_list with
+        | [ k; q ] ->
+          let k = to_string k in
+          let q = to_float q in
+          if String.equal k "" || not (Float.is_finite q) || q <= 0.0
+          then None
+          else Some (k, q)
+        | _ -> None
+      with
+      | _ -> None)
+  with
+  | _ -> []
+;;
+
 let of_json json =
   let f name default =
     match get_float_opt json name with
@@ -169,6 +204,8 @@ let of_json json =
          | Some p, Some q when p > 0.0 && q > 0.0 -> [ p, q ]
          | _ -> []))
   ; applied_fill_ids = get_strings json "applied_fill_ids"
+  ; fill_progress = get_fill_progress json "fill_progress"
+  ; last_fill_ts = get_float_opt json "last_fill_ts"
   }
 ;;
 
@@ -180,6 +217,11 @@ let to_json t =
      ; "carry_credit_seq", `Int t.carry_credit_seq
      ; "buy_lots", lots_json t.buy_lots
      ; "applied_fill_ids", `List (List.map (fun id -> `String id) t.applied_fill_ids)
+     ; ( "fill_progress"
+       , `List
+           (List.map
+              (fun (oid, qty) -> `List [ `String oid; `Float qty ])
+              t.fill_progress) )
      ]
      @ (match t.last_fill_oid with
         | Some oid -> [ "last_fill_oid", `String oid ]
@@ -187,7 +229,8 @@ let to_json t =
      @ opt_field "last_buy_fill_price" t.last_buy_fill_price
      @ opt_field "last_buy_fill_qty" t.last_buy_fill_qty
      @ opt_field "last_sell_fill_price" t.last_sell_fill_price
-     @ opt_field "last_sell_fill_qty" t.last_sell_fill_qty)
+     @ opt_field "last_sell_fill_qty" t.last_sell_fill_qty
+     @ opt_field "last_fill_ts" t.last_fill_ts)
 ;;
 
 let orchestrator =
@@ -215,7 +258,7 @@ let rec keep_lots n = function
 
 (** Booked fill ids retained for replay dedup. Sized to cover a venue exec ring's replay
     window; larger than the lot cap because every fill kind is remembered, not just buys. *)
-let max_applied_fill_ids = 256
+let max_applied_fill_ids = 4096
 
 (** Prepends [oid] to a persisted fill-id list: bounded, deduplicated, empty ids ignored. *)
 let record_fill_id_list ids oid =

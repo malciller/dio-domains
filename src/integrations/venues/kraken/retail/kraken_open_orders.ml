@@ -157,6 +157,7 @@ let get_open_orders ~symbols () : Kraken_executions_feed.execution_event list Lw
                       ; last_qty = None
                       ; last_price = None
                       ; fee = None
+                      ; is_maker = None
                       ; trade_id = None
                       ; order_userref = userref_opt
                       ; cl_ord_id = cl_ord_id_opt

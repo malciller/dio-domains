@@ -44,6 +44,12 @@ let renew_order (order : Lighter_executions_feed.open_order) : (unit, string) re
     let is_buy = order.side = Lighter_executions_feed.Buy in
     let qty = order.order_qty in
     let remaining_qty = order.remaining_qty in
+    (* Capture placement attributes before the cancel terminal event forgets them. *)
+    let post_only, order_type, tif =
+      match Lighter_executions_feed.lookup_order_attributes order_id with
+      | Some a -> a.post_only, a.order_type, a.time_in_force
+      | None -> false, Lighter_types.Types.Limit, Lighter_types.Types.GTC
+    in
     Logging.info_f
       ~section
       "TIF renewal: cancelling order %s [%s] %s %.8f @ %.2f (remaining=%.8f)"
@@ -68,32 +74,68 @@ let renew_order (order : Lighter_executions_feed.open_order) : (unit, string) re
       (* Brief pause so the cancel propagates back over the WS feed first. *)
       Lwt_unix.sleep 0.5
       >>= fun () ->
-      (* Re-place at the same price with the remaining qty; the default expiry yields a
-         fresh 28-day TTL. *)
-      Lighter_actions.place_order ~symbol ~is_buy ~qty:remaining_qty ~price ()
-      >>= fun place_result ->
-      (match place_result with
-       | Ok new_order ->
-         Logging.info_f
-           ~section
-           "TIF renewal: order %s [%s] renewed as %s (same price %.2f, qty %.8f)"
-           order_id
-           symbol
-           new_order.Lighter_types.Types.order_id
-           price
-           remaining_qty;
-         Lwt.return (Ok ())
-       | Error msg ->
-         (* Cancel succeeded but re-place failed: the liquidity is now off the book and
-            needs manual intervention. *)
+      (match Lighter_executions_feed.get_open_order symbol order_id with
+       | Some current ->
          Logging.error_f
            ~section
-           "TIF RENEWAL CRITICAL: order %s [%s] was cancelled but re-place failed: %s. \
-            Order is now OFF THE BOOK. Manual intervention required."
+           "TIF renewal: cancel not confirmed for %s [%s] (remaining=%.8f); leaving the \
+            original order and skipping replacement"
            order_id
            symbol
-           msg;
-         Lwt.return (Error (Printf.sprintf "re-place failed after cancel: %s" msg))))
+           current.remaining_qty;
+         Lwt.return (Error "cancel not confirmed")
+       | None ->
+         let replace_qty =
+           match Lighter_executions_feed.get_terminal_filled_qty symbol order_id with
+           | None -> remaining_qty
+           | Some filled ->
+             if filled >= qty -. 1e-9
+             then 0.0
+             else Float.max 0.0 (qty -. filled)
+         in
+         if replace_qty <= 1e-12
+         then (
+           Logging.warn_f
+             ~section
+             "TIF renewal: order %s [%s] filled before replacement; skipping"
+             order_id
+             symbol;
+           Lwt.return (Error "order filled before replacement"))
+         else (
+           (* Preserve placement semantics; the default expiry yields a fresh 28-day TTL. *)
+           Lighter_actions.place_order
+             ~symbol
+             ~is_buy
+             ~qty:replace_qty
+             ~price
+             ~order_type
+             ~tif
+             ~post_only
+             ~reduce_only:(Option.value order.order_reduce_only ~default:false)
+             ?order_userref:order.order_userref
+             ()
+           >>= fun place_result ->
+           match place_result with
+           | Ok new_order ->
+             Logging.info_f
+               ~section
+               "TIF renewal: order %s [%s] renewed as %s (same price %.2f, qty %.8f)"
+               order_id
+               symbol
+               new_order.Lighter_types.Types.order_id
+               price
+               replace_qty;
+             Lwt.return (Ok ())
+           | Error msg ->
+             (* Cancel confirmed but re-place failed: the liquidity is now off the book. *)
+             Logging.error_f
+               ~section
+               "TIF RENEWAL CRITICAL: order %s [%s] was cancelled but re-place failed: %s. \
+                Order is now OFF THE BOOK. Manual intervention required."
+               order_id
+               symbol
+               msg;
+             Lwt.return (Error (Printf.sprintf "re-place failed after cancel: %s" msg)))))
 ;;
 
 (** One renewal pass: scans cached open orders and renews those expiring within

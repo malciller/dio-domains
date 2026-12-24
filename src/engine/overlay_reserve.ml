@@ -351,8 +351,12 @@ type pool_snapshot =
   ; ps_gen : int
   ; ps_at : float
   ; ps_free : float
+  ; ps_margin_used : float
+  ; ps_max_age : float
   ; ps_pool : pool
   }
+
+let same_float a b = a = b || (Float.is_nan a && Float.is_nan b)
 
 let pool_cache : pool_snapshot option Atomic.t = Atomic.make None
 let pool_ttl_s = 5.0
@@ -363,16 +367,18 @@ let pool_for ~exchange ~now ~max_age ~margin_used ~free =
   | Some ps
     when String.equal ps.ps_exchange exchange
          && ps.ps_gen = gen
-         && Float.equal ps.ps_free free
+         && same_float ps.ps_free free
+         && same_float ps.ps_margin_used margin_used
+         && same_float ps.ps_max_age max_age
          && now -. ps.ps_at <= pool_ttl_s -> ps.ps_pool
   | _ ->
     let diags = diag_snapshot ~exchange ~now ~max_age in
-    let margin_used =
+    let effective_margin_used =
       if Float.is_finite margin_used
       then margin_used
       else List.fold_left (fun acc d -> acc +. d.dg_margin) 0.0 diags
     in
-    let pool = pool_of ~margin_used ~free diags in
+    let pool = pool_of ~margin_used:effective_margin_used ~free diags in
     Atomic.set
       pool_cache
       (Some
@@ -380,6 +386,8 @@ let pool_for ~exchange ~now ~max_age ~margin_used ~free =
          ; ps_gen = gen
          ; ps_at = now
          ; ps_free = free
+         ; ps_margin_used = margin_used
+         ; ps_max_age = max_age
          ; ps_pool = pool
          });
     pool

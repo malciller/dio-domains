@@ -155,8 +155,17 @@ let tracks_asset ~(exchange : string) ~(symbol : string) : bool =
 
 let publish ~(on_publish : string list -> decision list -> unit) (fresh : decision list) =
   let prev = Atomic.get decisions_map in
-  let next = Hashtbl.copy prev in
+  (* The published map is exactly this pass's result. Copying [prev] forward left
+     removed/skipped assets holding a stale decision forever (still consumed by
+     [decision_for] after the task or its data vanished). *)
+  let next = Hashtbl.create (max 16 (List.length fresh)) in
   List.iter (fun d -> Hashtbl.replace next (key_of d) d) fresh;
+  let removed =
+    Hashtbl.fold
+      (fun k (old : decision) acc -> if Hashtbl.mem next k then acc else old.symbol :: acc)
+      prev
+      []
+  in
   (* Changed symbols: anything new, removed, or whose activity/sizing moved. *)
   let changed =
     List.filter
@@ -171,6 +180,7 @@ let publish ~(on_publish : string list -> decision list -> unit) (fresh : decisi
           || Float.abs (old.sell_qty -. d.sell_qty) > 1e-12)
       fresh
     |> List.map (fun (d : decision) -> d.symbol)
+    |> fun active_changed -> removed @ active_changed
   in
   Atomic.set decisions_ref fresh;
   Atomic.set decisions_map next;
@@ -679,10 +689,19 @@ let apply_fill
   =
   let base, quote = split_symbol symbol in
   let value = filled_qty *. avg_price in
+  let fee_in_base_buy =
+    Dio_strategies.Strategy_venue.hl_like_spot_fee_exchange exchange
+  in
+  let fee = Float.max 0.0 fee in
   let dq, db =
     match side with
-    | Exchange.Types.Buy -> -.(value +. Float.max 0.0 fee), filled_qty
-    | Exchange.Types.Sell -> value -. Float.max 0.0 fee, -.filled_qty
+    | Exchange.Types.Buy when fee_in_base_buy ->
+      (* HL-like spot charges the buy fee in base: quote pays only the notional and the
+         received base is reduced by fee / price. *)
+      let base_fee = if avg_price > 0.0 then fee /. avg_price else 0.0 in
+      -.value, Float.max 0.0 (filled_qty -. base_fee)
+    | Exchange.Types.Buy -> -.(value +. fee), filled_qty
+    | Exchange.Types.Sell -> value -. fee, -.filled_qty
   in
   match Exchange.Registry.get_tradeable_projection exchange with
   | Some (module P) ->
@@ -753,6 +772,12 @@ let maker_fee_of ~exchange ~symbol =
   | None -> Float.max 0.0 (fst (Oracle_fees.venue_default_fees exchange symbol))
 ;;
 
+let taker_fee_of ~exchange ~symbol =
+  match Oracle_fees.cached_fees ~exchange ~symbol with
+  | Some (_, t) -> Float.max 0.0 t
+  | None -> Float.max 0.0 (snd (Oracle_fees.venue_default_fees exchange symbol))
+;;
+
 (** Last cumulative filled quantity applied per order. Partial fills arrive with a
     cumulative figure, so applying the raw event would double-count every earlier partial
     once the terminal fill lands. Only the delta since the previous event is a pool move. *)
@@ -773,7 +798,11 @@ let apply_fill_delta
     let fee_rate =
       match fee_rate with
       | Some f -> f
-      | None -> maker_fee_of ~exchange ~symbol
+      | None ->
+        (match e.is_maker with
+         | Some true -> maker_fee_of ~exchange ~symbol
+         | Some false -> taker_fee_of ~exchange ~symbol
+         | None -> maker_fee_of ~exchange ~symbol)
     in
     apply_fill
       ~exchange
@@ -1064,7 +1093,10 @@ let fees_now (t : Oracle_tasks.task) : Oracle_core.fee_model =
        | Some (m, _) -> m
        | None -> fst (Oracle_fees.venue_default_fees t.exchange t.symbol))
   in
-  { Oracle_core.maker_fee = Float.max 0.0 maker; fee_in_base_buy = false }
+  { Oracle_core.maker_fee = Float.max 0.0 maker
+  ; fee_in_base_buy =
+      Dio_strategies.Strategy_venue.hl_like_spot_fee_exchange t.exchange
+  }
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -1217,16 +1249,36 @@ let run_account_pass
   | None ->
     Logging.warn_f
       ~section
-      "no balance data for %s yet; keeping last-known-good decisions"
+      "no balance data for %s yet; suspending buys on last-known decisions"
       (account_id account);
-    (* Keep prior decisions for this venue unchanged. *)
+    (* Missing balance data cannot support a fresh affordability verdict. Retain the
+       prior records only as explicit inactive holds, stamped with the current reservation
+       generation so consumers stop chasing a stale capital_gen forever; sells still run
+       under halt. *)
+    let reserved_quote, capital_gen =
+      Dio_exchange.Capital_reservation.snapshot ~exchange:account.a_exchange
+    in
+    let now = Unix.gettimeofday () in
     Lwt.return
-      (List.filter
+      (List.filter_map
          (fun (d : decision) ->
-           List.exists
-             (fun (t : Oracle_tasks.task) ->
-               String.equal t.exchange d.exchange && String.equal t.symbol d.symbol)
-             tasks)
+           if
+             List.exists
+               (fun (t : Oracle_tasks.task) ->
+                 String.equal t.exchange d.exchange && String.equal t.symbol d.symbol)
+               tasks
+           then
+             Some
+               { d with
+                 active = false
+               ; cancel_resting_buys = false
+               ; reason = "no balance data for venue"
+               ; d_surv = 0.0
+               ; capital_gen
+               ; reserved_quote
+               ; updated_at = now
+               }
+           else None)
          (decisions ()))
   | Some acs ->
     let acct_id = account_id account in
@@ -1239,6 +1291,42 @@ let run_account_pass
         (fun (t : Oracle_tasks.task) ->
           let summary = open_orders_summary ~exchange:t.exchange ~symbol:t.symbol in
           let knobs = effective_knobs ~config ~symbol:t.symbol in
+          let gi_lo, gi_hi = t.config.grid_interval in
+          let grid_valid =
+            Float.is_finite gi_lo
+            && Float.is_finite gi_hi
+            && gi_lo > 0.0
+            && gi_hi > 0.0
+            && gi_lo < 100.0
+            && gi_hi < 100.0
+          in
+          let knobs_valid =
+            Float.is_finite knobs.k_target_survival
+            && knobs.k_target_survival > 0.0
+            && knobs.k_target_survival <= 1.0
+            && Float.is_finite knobs.k_min_active_dsurv
+            && knobs.k_min_active_dsurv >= 0.0
+            && knobs.k_min_active_dsurv <= 1.0
+            && Float.is_finite knobs.k_qty_cap_mult
+            && knobs.k_qty_cap_mult >= 1.0
+            && knobs.k_lookback_days >= 0
+          in
+          if (not grid_valid) || not knobs_valid
+          then (
+            Logging.warn_f
+              ~section
+              "%s/%s: invalid oracle/grid bounds (gi %.6g..%.6g, target_survival %.6g, \
+               min_active_dsurv %.6g, qty_cap_mult %.6g, lookback_days %d); skipping"
+              t.exchange
+              t.symbol
+              gi_lo
+              gi_hi
+              knobs.k_target_survival
+              knobs.k_min_active_dsurv
+              knobs.k_qty_cap_mult
+              knobs.k_lookback_days;
+            None)
+          else (
           (* ["n(min)"], ["n + min"] and ["min + n"] are price-dependent: resolve them
              against the rung the first buy rests at, not at config load. The grid
              consumes the concrete number published. *)
@@ -1280,27 +1368,29 @@ let run_account_pass
               | None, None -> 0.0)
             else float_of_string_opt t.config.qty |> Option.value ~default:0.0
           in
-          (* Instrument metadata can lag the first passes. A dust bound would trade a size
-             the venue rejects, so skip this asset and keep its last-known-good decision,
-             as an unavailable history does. *)
-          if venue_sized && qty_raw <= 0.0
+          (* Instrument metadata can lag the first passes. A dust or non-finite bound
+             would trade a size the venue rejects, so skip this asset (its prior active
+             decision is withdrawn as inactive below). *)
+          if (not (Float.is_finite qty_raw)) || qty_raw <= 0.0
           then (
             Logging.debug_f
               ~section
-              "%s/%s: venue minimum unavailable (instrument metadata missing); no \
-               decision published this pass"
+              "%s/%s: %s; no decision published this pass"
               t.exchange
-              t.symbol;
+              t.symbol
+              (if venue_sized
+               then "venue minimum unavailable (instrument metadata missing)"
+               else "configured qty is not a finite positive number");
             None)
           else (
             let bounds =
               { Oracle_core.qty = Float.max 1e-12 qty_raw
               ; qty_cap_mult = Float.max 1.0 knobs.k_qty_cap_mult
-              ; gi_min = fst t.config.grid_interval
-              ; gi_max = snd t.config.grid_interval
+              ; gi_min = gi_lo
+              ; gi_max = gi_hi
               }
             in
-            Some (t, summary, knobs, bounds)))
+            Some (t, summary, knobs, bounds))))
         tasks
     in
     let committed_venue_buys =
@@ -1543,7 +1633,7 @@ let run_account_pass
           let fallback_close =
             Option.value (Oracle_pipeline.current_price_of_series series) ~default:0.0
           in
-          if fallback_close <= 0.0
+          if (not (Float.is_finite fallback_close)) || fallback_close <= 0.0
           then skip_asset "history has no usable close"
           else (
             let current =
@@ -1903,24 +1993,57 @@ let run_account_pass
           else t, { d with d_surv = 0.0 }, need, current, outcome)
         built_rev
     in
-    Lwt.return
-      (List.map
-         (fun ((_, d, _, _, _) :
-                Oracle_tasks.task
-                * decision
-                * float
-                * float
-                * Oracle_pipeline.outcome option) ->
-           let d = { d with capital_gen; reserved_quote } in
-           if List.mem (Printf.sprintf "%s|%s" d.exchange d.symbol) !flagged
-           then
-             { d with
-               cancel_resting_buys = true
-             ; active = false
-             ; reason = "capital reallocated to higher-priority strategy"
-             }
-           else d)
-         built_rev)
+    let fresh =
+      List.map
+        (fun ((_, d, _, _, _) :
+               Oracle_tasks.task
+               * decision
+               * float
+               * float
+               * Oracle_pipeline.outcome option) ->
+          let d = { d with capital_gen; reserved_quote } in
+          if List.mem (Printf.sprintf "%s|%s" d.exchange d.symbol) !flagged
+          then
+            { d with
+              cancel_resting_buys = true
+            ; active = false
+            ; reason = "capital reallocated to higher-priority strategy"
+            }
+          else d)
+        built_rev
+    in
+    (* An asset skipped this pass (history/references/venue metadata missing) must not
+       keep trading on a stale ACTIVE decision. Retain its last record only as an
+       explicit inactive halt; a never-published asset stays unpublished so the startup
+       gate remains closed until real values are computed. *)
+    let retained_inactive =
+      List.filter_map
+        (fun (t : Oracle_tasks.task) ->
+          let has_fresh =
+            List.exists
+              (fun (d : decision) ->
+                String.equal d.exchange t.exchange && String.equal d.symbol t.symbol)
+              fresh
+          in
+          if has_fresh
+          then None
+          else (
+            match decision_for ~exchange:t.exchange ~symbol:t.symbol with
+            | Some prev ->
+              Some
+                { prev with
+                  active = false
+                ; cancel_resting_buys = false
+                ; reason = "oracle data unavailable this pass"
+                ; d_surv = 0.0
+                ; capital_gen
+                ; reserved_quote
+                ; updated_at = Unix.gettimeofday ()
+                }
+            | None -> None))
+        tasks
+    in
+    Lwt.return (fresh @ retained_inactive)
 ;;
 
 (** One full re-resolve across all venues. *)

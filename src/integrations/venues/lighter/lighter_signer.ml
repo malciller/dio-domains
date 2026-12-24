@@ -44,6 +44,18 @@ let library =
            lib_path;
          lib_path)
      in
+     (* Refuse a shared library writable by group/other: the loader path can come from
+        the environment, so a world-writable file would let another local user inject
+        signing code into this process. *)
+     (match Unix.stat filename with
+      | st ->
+        if st.Unix.st_kind <> Unix.S_REG || st.Unix.st_perm land 0o022 <> 0
+        then
+          failwith
+            (Printf.sprintf
+               "Refusing to load writable/non-regular lighter signer library: %s"
+               filename)
+      | exception Unix.Unix_error _ -> ());
      Logging.info_f ~section "Loading lighter signer shared library from: %s..." filename;
      Lighter_ffi.load filename;
      Logging.info_f ~section "Lighter signer library loaded successfully")

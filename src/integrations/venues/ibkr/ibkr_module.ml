@@ -508,6 +508,8 @@ module Ibkr_impl = struct
         ; venue_time = 0.0
         ; is_amended = false
         ; cl_ord_id = None
+        ; fee = None
+        ; is_maker = None
         })
       (Ibkr_executions_feed.read_execution_events symbol start_pos)
   ;;
@@ -530,6 +532,8 @@ module Ibkr_impl = struct
            ; venue_time = 0.0
            ; is_amended = false
            ; cl_ord_id = None
+           ; fee = None
+           ; is_maker = None
            })
   ;;
 

@@ -467,6 +467,8 @@ module Kraken_impl = struct
         ; venue_time = e.venue_time
         ; is_amended = e.exec_type = Kraken_executions_feed.Amended
         ; cl_ord_id = e.cl_ord_id
+        ; fee = e.fee
+        ; is_maker = e.is_maker
         })
       events
   ;;
@@ -498,6 +500,8 @@ module Kraken_impl = struct
            ; venue_time = e.venue_time
            ; is_amended = e.exec_type = Kraken_executions_feed.Amended
            ; cl_ord_id = e.cl_ord_id
+           ; fee = e.fee
+           ; is_maker = e.is_maker
            })
   ;;
 
@@ -623,11 +627,11 @@ module Kraken_impl = struct
   (** Returns the minimum order quantity for [symbol], or [None] if unknown. *)
   let get_qty_min ~symbol = Kraken_instruments_feed.get_qty_min symbol
 
-  (** Rounds [price] to the nearest valid tick for [symbol]. Falls back to the original
-      value if no price increment is known. *)
+  (** Floors [price] to a valid tick for [symbol]. Falls back to the original value if no
+      price increment is known. *)
   let round_price ~symbol ~price =
     match Kraken_instruments_feed.get_price_increment symbol with
-    | Some inc -> Float.round (price /. inc) *. inc
+    | Some inc -> Kraken_instruments_feed.floor_to_increment price inc
     | None -> price
   ;;
 

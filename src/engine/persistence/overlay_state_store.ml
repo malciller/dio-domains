@@ -34,6 +34,10 @@ type t =
   ; close_entry : float
   ; close_qty : float
   ; close_started_at : float
+  ; entry_fee_total : float
+  (** Accumulated fee paid on perp short entries still represented by [entry_fee_qty];
+      amortized into realized close PnL when the short is closed. *)
+  ; entry_fee_qty : float
   ; close_seq : int
   ; close_seq_seen : int
   ; close_realized_total : float
@@ -70,6 +74,8 @@ let default =
   ; close_entry = 0.0
   ; close_qty = 0.0
   ; close_started_at = 0.0
+  ; entry_fee_total = 0.0
+  ; entry_fee_qty = 0.0
   ; close_seq = 0
   ; close_seq_seen = 0
   ; close_realized_total = 0.0
@@ -155,6 +161,8 @@ let of_json json =
   ; close_entry = get_float json "close_entry" 0.0
   ; close_qty = get_float json "close_qty" 0.0
   ; close_started_at = get_float json "close_started_at" 0.0
+  ; entry_fee_total = get_float json "entry_fee_total" 0.0
+  ; entry_fee_qty = get_float json "entry_fee_qty" 0.0
   ; close_seq = get_int json "close_seq" 0
   ; close_seq_seen = get_int json "close_seq_seen" 0
   ; close_realized_total = get_float json "close_realized_total" 0.0
@@ -213,6 +221,8 @@ let to_json (x : t) =
      ; "close_entry", `Float x.close_entry
      ; "close_qty", `Float x.close_qty
      ; "close_started_at", `Float x.close_started_at
+     ; "entry_fee_total", `Float x.entry_fee_total
+     ; "entry_fee_qty", `Float x.entry_fee_qty
      ; "close_seq", `Int x.close_seq
      ; "close_seq_seen", `Int x.close_seq_seen
      ; "close_realized_total", `Float x.close_realized_total
@@ -262,18 +272,46 @@ let is_recycle_close_kind kind =
   String.equal kind "carry:recycle:close|ro" || String.equal kind "carry:drawdown|ro"
 ;;
 
+(** Fee share attributable to closing [qty] of the open perp short. *)
+let entry_fee_for_close t ~qty =
+  if t.entry_fee_total <= 0.0 || t.entry_fee_qty <= 1e-12 || qty <= 0.0
+  then 0.0
+  else
+    let frac = Float.min 1.0 (Float.max 0.0 (qty /. t.entry_fee_qty)) in
+    t.entry_fee_total *. frac
+;;
+
+(** Record a perp short entry/add fill: its fee is carried and amortized into the close
+    PnL of the quantity it opened. *)
+let record_entry_fill t ~qty ~fee ~kind:_ ~ts =
+  { t with
+    entry_fee_total = t.entry_fee_total +. Float.max 0.0 fee
+  ; entry_fee_qty = t.entry_fee_qty +. Float.max 0.0 qty
+  ; updated_at = ts
+  }
+;;
+
 (** Record an actual close fill. [realized] is net of fees, in quote terms. [recycle_seq]
     / [recycle_realized_total] advance only for the profit-recycle close kind; the other
     reduce-only buys (risk exits, resize) are counted in the all-close fields but ignored
     by the recycle split. *)
-let record_close_fill t ~price ~qty ~realized ~fee ~kind ~ts =
+let record_close_fill t ~price ~qty ~realized ~fee ~entry_fee ~kind ~ts =
   let is_recycle = is_recycle_close_kind kind in
+  let closed_qty = Float.min (Float.max 0.0 qty) t.entry_fee_qty in
+  let remaining_qty = Float.max 0.0 (t.entry_fee_qty -. closed_qty) in
+  let remaining_fee =
+    if remaining_qty <= 1e-12
+    then 0.0
+    else Float.max 0.0 (t.entry_fee_total -. entry_fee)
+  in
   { t with
     close_seq = t.close_seq + 1
   ; close_realized_total = t.close_realized_total +. realized
   ; recycle_seq = (t.recycle_seq + if is_recycle then 1 else 0)
   ; recycle_realized_total =
       (t.recycle_realized_total +. if is_recycle then realized else 0.0)
+  ; entry_fee_total = remaining_fee
+  ; entry_fee_qty = remaining_qty
   ; last_close = Some { price; qty; realized; fee; market = "perp"; kind; ts }
   ; updated_at = ts
   }

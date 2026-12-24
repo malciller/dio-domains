@@ -246,6 +246,8 @@ let test_partial_fill_delta_is_incremental () =
     ; venue_time = 0.0
     ; is_amended = false
     ; cl_ord_id = None
+    ; fee = None
+    ; is_maker = None
     }
   in
   let exchange = "kraken" in
@@ -288,6 +290,47 @@ let test_partial_fill_delta_is_incremental () =
     true
 ;;
 
+let test_fee_in_base_buy_delta () =
+  (* HL-like spot buy fee is deducted from received base, not from quote. *)
+  let exchange = "hyperliquid" in
+  let symbol = "FEEBASE/USDC" in
+  let account = "hyperliquid|false|USDC" in
+  let event : Dio_exchange.Exchange_intf.Types.execution_event =
+    { order_id = "fee-in-base-buy"
+    ; market = Dio_exchange.Exchange_intf.Types.Spot
+    ; order_status = Dio_exchange.Exchange_intf.Types.Filled
+    ; limit_price = Some 100.0
+    ; side = Dio_exchange.Exchange_intf.Types.Buy
+    ; remaining_qty = 0.0
+    ; filled_qty = 1.0
+    ; avg_price = 100.0
+    ; timestamp = 2000.0
+    ; venue_time = 0.0
+    ; is_amended = false
+    ; cl_ord_id = None
+    ; fee = Some 1.0
+    ; is_maker = Some true
+    }
+  in
+  Dio_oracle.Oracle_runtime.apply_fill_delta
+    ~fee_rate:0.01
+    ~exchange
+    ~symbol
+    ~testnet:false
+    ~e:event
+    ();
+  Dio_oracle.Oracle_runtime.drain_pool_events ();
+  let dq, kept = Dio_oracle.Oracle_runtime.pending_deltas account ~quote_updated_at:0.0 in
+  let db =
+    List.fold_left
+      (fun acc (e : Dio_oracle.Oracle_runtime.pool_event) -> acc +. e.pe_delta_base)
+      0.0
+      kept
+  in
+  near "quote debit excludes base-charged fee" dq (-100.0);
+  near "base credit is net of fee/base_price" db 0.99
+;;
+
 (* A reservation that grew after the pass shrinks the pool; a drop is safe. *)
 let test_capital_fresh_is_directional () =
   let d =
@@ -328,6 +371,10 @@ let () =
             "partial fill delta is incremental"
             `Quick
             test_partial_fill_delta_is_incremental
+        ; Alcotest.test_case
+            "fee-in-base buy delta"
+            `Quick
+            test_fee_in_base_buy_delta
         ] )
     ; ( "publish"
       , [ Alcotest.test_case "read APIs stable" `Quick test_publish_and_decision_for

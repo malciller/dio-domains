@@ -33,7 +33,13 @@ if ! command -v dio-persist >/dev/null 2>&1; then
   exec "$@"
 fi
 
-socket="${DIO_PERSIST_SOCK:-/tmp/dio-persist.sock}"
+if [ -n "${DIO_PERSIST_SOCK:-}" ]; then
+  socket="$DIO_PERSIST_SOCK"
+else
+  runtime_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/dio-persist-$(id -u)}"
+  mkdir -p -m 700 "$runtime_dir"
+  socket="$runtime_dir/persist.sock"
+fi
 
 # A stale socket from a previous container in the same tmpfs would make the helper's
 # bind fail; the helper is the only writer of this path.

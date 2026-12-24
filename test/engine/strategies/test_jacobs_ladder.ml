@@ -4071,6 +4071,148 @@ let test_tif_recovery_not_armed_on_stale_cancel () =
   drain ()
 ;;
 
+let test_uuid_replay_uses_timestamp_cutoff () =
+  (* Non-numeric order ids cannot be ordered by last_fill_oid; the persisted event
+     timestamp is the durable replay cutoff so older ring events are skipped. *)
+  let symbol = "UUID_CUTOFF/USD" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "alpaca";
+  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "alpaca";
+  state.grid_qty <- 1.0;
+  state.maker_fee <- 0.0;
+  state.base_accumulation_enabled <- true;
+  state.accumulation_buffer <- 1000.0;
+  state.buy_lots <- [];
+  state.last_fill_oid <- Some "old-uuid";
+  state.last_fill_ts <- Some 100.0;
+  state.startup_replay <- true;
+  Hashtbl.reset state.processed_fills;
+  Queue.clear state.processed_fills_queue;
+  Hashtbl.reset state.fill_booked_qty;
+  Sell_orders.clear state.open_sell_orders;
+  let lot_sum () = List.fold_left (fun a (_, q) -> a +. q) 0.0 state.buy_lots in
+  Dio_strategies.Strategy_api.Strategy.handle_order_filled
+    ~now:1.0
+    ~event_ts:50.0
+    symbol
+    "older-uuid"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~fill_qty:1.0
+    None;
+  check (float 1e-9) "historical ring fill skipped by timestamp" 0.0 (lot_sum ());
+  Dio_strategies.Strategy_api.Strategy.handle_order_filled
+    ~now:2.0
+    ~event_ts:150.0
+    symbol
+    "newer-uuid"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~fill_qty:1.0
+    None;
+  check (float 1e-9) "newer fill after cutoff is booked once" 1.0 (lot_sum ());
+  state.last_fill_ts <- Some 200.0;
+  state.startup_replay <- true;
+  Dio_strategies.Strategy_api.Strategy.handle_order_filled
+    ~now:3.0
+    ~event_ts:0.0
+    symbol
+    "unknown-ts-uuid"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~fill_qty:1.0
+    None;
+  check (float 1e-9) "unknown timestamp during startup replay is skipped" 1.0 (lot_sum ());
+  state.startup_replay <- false;
+  Dio_strategies.Strategy_api.Strategy.handle_order_filled
+    ~now:4.0
+    ~event_ts:0.0
+    symbol
+    "live-uuid"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~fill_qty:1.0
+    None;
+  check (float 1e-9) "unknown timestamp live fill still books" 2.0 (lot_sum ())
+;;
+
+let test_partial_fill_books_incremental_delta () =
+  (* Execution events carry cumulative filled_qty: each partial books only the new delta
+     and a terminal cancel-with-fill books the remainder exactly once. *)
+  let symbol = "PARTIAL_FILL/USDC" in
+  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+  state.exchange_id <- "kraken";
+  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "kraken";
+  state.grid_qty <- 1.0;
+  state.maker_fee <- 0.0;
+  state.base_accumulation_enabled <- true;
+  state.accumulation_buffer <- 1000.0;
+  state.reserved_base <- 0.0;
+  state.accumulated_profit <- 0.0;
+  state.buy_lots <- [];
+  state.last_buy_order_id <- Some "pf-1";
+  state.last_buy_order_price <- Some 100.0;
+  state.startup_replay <- false;
+  state.last_fill_oid <- None;
+  Hashtbl.reset state.processed_fills;
+  Queue.clear state.processed_fills_queue;
+  Hashtbl.reset state.fill_booked_qty;
+  Sell_orders.clear state.open_sell_orders;
+  Dio_strategies.Strategy_api.Strategy.set_startup_replay_done symbol;
+  let lot_sum () = List.fold_left (fun a (_, q) -> a +. q) 0.0 state.buy_lots in
+  Dio_strategies.Strategy_api.Strategy.handle_order_partially_filled
+    ~now:100.0
+    symbol
+    "pf-1"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~cum_fill_qty:0.4
+    None;
+  check (float 1e-9) "partial books only the new delta" 0.4 (lot_sum ());
+  Dio_strategies.Strategy_api.Strategy.handle_order_partially_filled
+    ~now:101.0
+    symbol
+    "pf-1"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~cum_fill_qty:0.4
+    None;
+  check (float 1e-9) "redelivered partial does not double-book" 0.4 (lot_sum ());
+  Dio_strategies.Strategy_api.Strategy.handle_order_cancelled_with_fill
+    ~now:102.0
+    symbol
+    "pf-1"
+    Dio_strategies.Strategy_common.Buy
+    ~filled_qty:0.6
+    ~avg_price:100.0
+    None;
+  check (float 1e-9) "terminal cancel books only the remaining delta" 0.6 (lot_sum ());
+  check
+    bool
+    "terminal cancel clears fill progress"
+    false
+    (Hashtbl.mem state.fill_booked_qty "pf-1");
+  (* A terminal fill event with no cumulative qty after partials must not add a fallback
+     lot on top of what was already booked. *)
+  Dio_strategies.Strategy_api.Strategy.handle_order_partially_filled
+    ~now:103.0
+    symbol
+    "pf-2"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~cum_fill_qty:0.4
+    None;
+  Dio_strategies.Strategy_api.Strategy.handle_order_filled
+    ~now:104.0
+    symbol
+    "pf-2"
+    Dio_strategies.Strategy_common.Buy
+    ~fill_price:100.0
+    ~fill_qty:0.0
+    None;
+  check (float 1e-9) "zero-qty terminal fill does not add fallback" 1.0 (lot_sum ())
+;;
+
 let test_accumulation_profit_tracking () =
   (* handle_order_filled accumulates profit on sell fills. qty 0.35, buy 39.50, sell
      39.90, maker_fee 0.0004: gross = (39.90 - 39.50) * 0.35 = 0.14 fees = (39.90*0.35 +
@@ -7083,10 +7225,13 @@ let test_hl_buy_fill_skims_net_qty_and_gross_cost () =
     None;
   let spread = (101.0 -. 100.0) *. sell_qty in
   let sell_fee = 101.0 *. sell_qty *. 0.001 in
+  (* The remaining lot also paid its buy fee in base; its quote equivalent is the gross
+     fee-inclusive cost difference, so both legs are accounted. *)
+  let buy_fee = 100.0 *. sell_qty *. (0.001 /. (1.0 -. 0.001)) in
   check
     (float 1e-9)
-    "the adjusted sell credits exactly its own spread less fees"
-    (10.0 -. cost +. spread -. sell_fee)
+    "the adjusted sell credits its spread less both legs' fees"
+    (10.0 -. cost +. spread -. sell_fee -. buy_fee)
     state.accumulated_profit
 ;;
 
@@ -10815,6 +10960,14 @@ let () =
         ] )
     ; ( "accumulation"
       , [ test_case
+            "uuid replay uses timestamp cutoff"
+            `Quick
+            test_uuid_replay_uses_timestamp_cutoff
+        ; test_case
+            "partial fill books incremental delta"
+            `Quick
+            test_partial_fill_books_incremental_delta
+        ; test_case
             "profit tracking from sell fills"
             `Quick
             test_accumulation_profit_tracking

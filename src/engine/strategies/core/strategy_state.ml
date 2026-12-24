@@ -120,6 +120,7 @@ type sell_commitment =
 type sync_scratch =
   { mutable ss_best_buy_price : float
   ; mutable ss_best_buy_id : string
+  ; mutable ss_best_buy_qty : float
   ; mutable ss_open_buy_count : int
   ; mutable ss_has_recent_amend_buy : bool
   ; mutable ss_locked_in_buys : float
@@ -411,8 +412,10 @@ type strategy_state =
          the next cycle falls back to a full scan. *)
   ; mutable cached_best_buy_id : string
   ; mutable cached_best_buy_price : float
+  ; mutable cached_best_buy_qty : float
       (* Best (highest-priced) resting buy in the feed; maintained incrementally and
-         recomputed from [feed_buy_index] when the top buy leaves. *)
+         recomputed from [feed_buy_index] when the top buy leaves. The live remaining
+         qty sizes the quote reservation without drift. *)
   ; mutable last_fill_oid : string option
       (* OID of last profit-credited fill; replay resumption point *)
   ; mutable highest_startup_oid : string option
@@ -521,6 +524,12 @@ type strategy_state =
   ; mutable applied_fill_ids : string list
   (** Newest-first booked fill ids, persisted. [last_fill_oid] cannot order UUID ids, so a
       restart would otherwise re-apply a replayed exec ring. *)
+  ; fill_booked_qty : (string, float) Hashtbl.t
+  (** Order id -> cumulative filled qty already booked, persisted. Partial fills book
+      each new delta; the terminal event books only the remainder. *)
+  ; mutable last_fill_ts : float option
+  (** Newest execution-event timestamp already processed (persisted). Durable replay
+      cutoff for venues with non-numeric order IDs. *)
   ; tracked_order_ids : (string, unit) Hashtbl.t
       (* Bounded set of venue order ids this strategy has ever tracked (acked, adopted, or
          filled), FIFO-evicted at 1024. Distinguishes a late WS cancel for a
@@ -533,6 +542,10 @@ type strategy_state =
   ; tracked_order_ids_queue : string Queue.t
   ; sync_scratch : sync_scratch
   }
+
+let fill_progress_list state =
+  Hashtbl.fold (fun oid qty acc -> (oid, qty) :: acc) state.fill_booked_qty []
+;;
 
 (** Default exchange configs referenced during state creation before full config load *)
 let default_kraken_config =
@@ -688,6 +701,16 @@ let rec get_strategy_state asset_symbol =
       | Some a -> a.Dio_persistence.Base_accumulation_store.applied_fill_ids
       | None -> []
     in
+    let persisted_fill_progress =
+      match persisted_accumulation with
+      | Some a -> a.Dio_persistence.Base_accumulation_store.fill_progress
+      | None -> []
+    in
+    let persisted_last_fill_ts =
+      match persisted_accumulation with
+      | Some a -> a.Dio_persistence.Base_accumulation_store.last_fill_ts
+      | None -> None
+    in
     (* Seeds the in-memory guard; without it the replay would re-book. *)
     let processed_fills = Hashtbl.create 1024 in
     let processed_fills_queue = Queue.create () in
@@ -698,6 +721,12 @@ let rec get_strategy_state asset_symbol =
           Queue.push id processed_fills_queue;
           Hashtbl.replace processed_fills id ()))
       persisted_applied_fill_ids;
+    let fill_booked_qty = Hashtbl.create 32 in
+    List.iter
+      (fun (oid, qty) ->
+        if (not (String.equal oid "")) && Float.is_finite qty && qty > 0.0
+        then Hashtbl.replace fill_booked_qty oid qty)
+      persisted_fill_progress;
     let persisted_sell_levels =
       if sell_levels_on
       then (
@@ -831,6 +860,7 @@ let rec get_strategy_state asset_symbol =
       ; feed_index_valid = false
       ; cached_best_buy_id = ""
       ; cached_best_buy_price = 0.0
+      ; cached_best_buy_qty = 0.0
       ; time_buy_ns = 0
       ; time_sell_ns = 0
       ; last_fill_oid = persisted_last_fill_oid
@@ -869,11 +899,14 @@ let rec get_strategy_state asset_symbol =
       ; processed_fills
       ; processed_fills_queue
       ; applied_fill_ids = persisted_applied_fill_ids
+      ; fill_booked_qty
+      ; last_fill_ts = persisted_last_fill_ts
       ; tracked_order_ids = Hashtbl.create 256
       ; tracked_order_ids_queue = Queue.create ()
       ; sync_scratch =
           { ss_best_buy_price = 0.0
           ; ss_best_buy_id = ""
+          ; ss_best_buy_qty = 0.0
           ; ss_open_buy_count = 0
           ; ss_has_recent_amend_buy = false
           ; ss_locked_in_buys = 0.0

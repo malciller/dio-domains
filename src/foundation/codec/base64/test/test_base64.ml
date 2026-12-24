@@ -35,10 +35,13 @@ let () =
     "uri-safe decode"
     "\xfb\xff"
     (Base64.decode_exn ~alphabet:Base64.uri_safe_alphabet "-_8=");
-  (match Base64.decode "!!!!" with
-   | Error _ -> ()
-   | Ok _ ->
-     incr failures;
-     Printf.eprintf "FAIL invalid input was accepted\n");
+  List.iter
+    (fun bad ->
+      match Base64.decode bad with
+      | Error _ -> ()
+      | Ok _ ->
+        incr failures;
+        Printf.eprintf "FAIL invalid input %S was accepted\n" bad)
+    [ "!!!!"; "A"; "===="; "YQ==AA"; "YQ=A"; "YQ" ];
   if !failures > 0 then exit 1
 ;;

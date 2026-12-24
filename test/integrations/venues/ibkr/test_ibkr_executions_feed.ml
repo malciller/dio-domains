@@ -116,6 +116,47 @@ let test_fold_open_orders_empty () =
   Alcotest.(check int) "fold empty orders" 0 result
 ;;
 
+let test_execution_fill_delta_dedupes () =
+  let order_id = "ibkr-delta-dedupe-order" in
+  (match
+     Ibkr.Executions_feed.record_execution_fill_delta
+       ~order_id
+       ~exec_id:"ibkr-delta-exec-1"
+       ~shares:2.0
+       ~cum_qty:2.0
+   with
+   | Some delta -> Alcotest.(check (float 1e-9)) "first execution publishes shares" 2.0 delta
+   | None -> Alcotest.fail "first execution was dropped");
+  Alcotest.(check bool)
+    "duplicate execId does not republish"
+    true
+    (Ibkr.Executions_feed.record_execution_fill_delta
+       ~order_id
+       ~exec_id:"ibkr-delta-exec-1"
+       ~shares:2.0
+       ~cum_qty:2.0
+     = None);
+  (match
+     Ibkr.Executions_feed.record_execution_fill_delta
+       ~order_id
+       ~exec_id:"ibkr-delta-exec-2"
+       ~shares:3.0
+       ~cum_qty:5.0
+   with
+   | Some delta -> Alcotest.(check (float 1e-9)) "cumulative delta" 3.0 delta
+   | None -> Alcotest.fail "second partial was dropped");
+  Alcotest.(check bool)
+    "terminal orderStatus adds only the remainder"
+    true
+    (match Ibkr.Executions_feed.record_terminal_fill_delta ~order_id ~filled:7.0 with
+     | Some d -> abs_float (d -. 2.0) < 1e-9
+     | None -> false);
+  Alcotest.(check bool)
+    "terminal after full cumulative publishes nothing"
+    true
+    (Ibkr.Executions_feed.record_terminal_fill_delta ~order_id ~filled:7.0 = None)
+;;
+
 let test_ring_buffer_operations () =
   let buffer = Ibkr.Executions_feed.RingBuffer.create 4 in
   let initial = Ibkr.Executions_feed.RingBuffer.read_latest buffer in
@@ -164,6 +205,12 @@ let () =
     ; ( "execution events"
       , [ Alcotest.test_case "read_execution_events" `Quick test_read_execution_events
         ; Alcotest.test_case "get_current_position" `Quick test_get_current_position
+        ] )
+    ; ( "execution fill bus"
+      , [ Alcotest.test_case
+            "execDetails fill delta dedupes"
+            `Quick
+            test_execution_fill_delta_dedupes
         ] )
     ; ( "ring buffer"
       , [ Alcotest.test_case "ring_buffer_operations" `Quick test_ring_buffer_operations

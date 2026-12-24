@@ -55,6 +55,84 @@ let test_get_all_balances () =
   Alcotest.(check bool) "has ETH" true has_eth
 ;;
 
+let snapshot_frame frame_type assets =
+  `Assoc
+    [ "type", `String frame_type
+    ; "account_all", `Assoc [ "assets", `Assoc assets ]
+    ]
+;;
+
+let test_full_snapshot_clears_omitted_assets () =
+  Lighter.Balances.process_market_data
+    (snapshot_frame
+       "snapshot/account_all_assets"
+       [ "0", `Assoc [ "symbol", `String "OMIT_A"; "balance", `String "2.0" ]
+       ; "1", `Assoc [ "symbol", `String "OMIT_B"; "balance", `String "3.0" ]
+       ]);
+  Alcotest.(check (float 0.000001))
+    "OMIT_A seeded"
+    2.0
+    (Lighter.Balances.get_balance "OMIT_A");
+  Alcotest.(check (float 0.000001))
+    "OMIT_B seeded"
+    3.0
+    (Lighter.Balances.get_balance "OMIT_B");
+  Lighter.Balances.process_market_data
+    (snapshot_frame
+       "snapshot/account_all_assets"
+       [ "0", `Assoc [ "symbol", `String "OMIT_A"; "balance", `String "1.5" ] ]);
+  Alcotest.(check (float 0.000001))
+    "OMIT_A updated"
+    1.5
+    (Lighter.Balances.get_balance "OMIT_A");
+  Alcotest.(check (float 0.000001))
+    "omitted OMIT_B cleared"
+    0.0
+    (Lighter.Balances.get_balance "OMIT_B");
+  (* Incremental updates only touch present assets. *)
+  Lighter.Balances.process_market_data
+    (snapshot_frame
+       "update/account_all_assets"
+       [ "1", `Assoc [ "symbol", `String "OMIT_B"; "balance", `String "4.0" ] ]);
+  Alcotest.(check (float 0.000001))
+    "update applies present asset"
+    4.0
+    (Lighter.Balances.get_balance "OMIT_B");
+  Alcotest.(check (float 0.000001))
+    "update preserves omitted OMIT_A"
+    1.5
+    (Lighter.Balances.get_balance "OMIT_A")
+;;
+
+let test_zero_unified_collateral_clears_usdc () =
+  Lighter.Balances.process_market_data
+    (`Assoc
+        [ "type", `String "snapshot/account_all"
+        ; ( "account_all"
+          , `Assoc
+              [ "collateral", `String "500.0"
+              ; "available_balance", `String "400.0"
+              ] )
+        ]);
+  Alcotest.(check (float 0.000001))
+    "USDC seeded"
+    500.0
+    (Lighter.Balances.get_balance "USDC");
+  Lighter.Balances.process_market_data
+    (`Assoc
+        [ "type", `String "snapshot/account_all"
+        ; ( "account_all"
+          , `Assoc
+              [ "collateral", `String "0.0"
+              ; "available_balance", `String "0.0"
+              ] )
+        ]);
+  Alcotest.(check (float 0.000001))
+    "zero collateral clears cached USDC"
+    0.0
+    (Lighter.Balances.get_balance "USDC")
+;;
+
 let test_user_stats_null_stats () =
   (* Null stats field must not crash. *)
   let json = `Assoc [ "type", `String "update/user_stats"; "stats", `Null ] in
@@ -79,6 +157,14 @@ let () =
             `Quick
             test_usdc_from_asset_balances
         ; Alcotest.test_case "user_stats null stats" `Quick test_user_stats_null_stats
+        ; Alcotest.test_case
+            "full snapshot clears omitted assets"
+            `Quick
+            test_full_snapshot_clears_omitted_assets
+        ; Alcotest.test_case
+            "zero unified collateral clears USDC"
+            `Quick
+            test_zero_unified_collateral_clears_usdc
         ] )
     ; ( "aggregation"
       , [ Alcotest.test_case "get_all_balances" `Quick test_get_all_balances ] )

@@ -60,11 +60,11 @@ let test_cross_venue_inventory_only_affects_portfolio () =
     (hit 4_000.0 5_000.0)
 ;;
 
-let test_unknown_denominator_fails_open () =
+let test_unknown_denominator_fails_closed () =
   let l = limits ~portfolio_pct:10.0 ~venue_pct:25.0 () in
-  check "portfolio unknown" false 100.0 0.0 20_000.0 l;
-  check "venue unknown" false 100.0 10_000.0 0.0 l;
-  check "both unknown" false 100.0 0.0 0.0 l
+  check "portfolio unknown" true 100.0 0.0 20_000.0 l;
+  check "venue unknown" true 100.0 10_000.0 0.0 l;
+  check "both unknown" true 100.0 0.0 0.0 l
 ;;
 
 let test_ratios () =
@@ -202,9 +202,9 @@ let () =
             `Quick
             test_cross_venue_inventory_only_affects_portfolio
         ; Alcotest.test_case
-            "unknown denominator fails open"
+            "unknown denominator fails closed"
             `Quick
-            test_unknown_denominator_fails_open
+            test_unknown_denominator_fails_closed
         ; Alcotest.test_case
             "blocks buys but not capital_low"
             `Quick

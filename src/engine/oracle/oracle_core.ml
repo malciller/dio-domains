@@ -189,14 +189,30 @@ let d_surv_of
   ~(fees : fee_model)
   : float
   =
-  if buy_qty <= 0.0 || gi <= 0.0 || current <= 0.0
-  then Float.infinity
+  let finite = Float.is_finite in
+  if (not (finite buy_qty))
+     || buy_qty <= 0.0
+     || (not (finite gi))
+     || gi <= 0.0
+     || gi >= 100.0
+     || (not (finite current))
+     || current <= 0.0
+     || (not (finite funded_floor))
+     || (not (finite quote))
+     || quote < 0.0
+     || (not (finite fees.maker_fee))
+     || fees.maker_fee < 0.0
+  then 0.0
   else if current <= funded_floor
   then Float.infinity (* nothing left to fund *)
   else (
     let step = 1.0 -. (gi /. 100.0) in
     let depth = current -. funded_floor in
-    let fee_mult = 1.0 +. fees.maker_fee in
+    (* Fee-in-base buys deduct the fee from received base, not from quote; the quote
+       survival walk therefore spends only the notional. *)
+    let fee_mult =
+      if fees.fee_in_base_buy then 1.0 else 1.0 +. fees.maker_fee
+    in
     (* Unboxed tail-recursive walk: accumulators stay float registers, so the per-rung
        loop allocates nothing - the dominant allocation in the survival search (24x24
        candidates x up to ~200 rungs per pass). *)
@@ -275,10 +291,44 @@ let resolve
   ()
   : resolution
   =
-  let qty_min = Float.max 1e-12 bounds.qty in
-  let qty_max = Float.max qty_min (bounds.qty *. Float.max 1.0 bounds.qty_cap_mult) in
-  let gi_lo = Float.min bounds.gi_min bounds.gi_max in
-  let gi_hi = Float.max bounds.gi_min bounds.gi_max in
+  let finite = Float.is_finite in
+  let bounds_ok =
+    finite bounds.qty
+    && bounds.qty > 0.0
+    && finite bounds.qty_cap_mult
+    && bounds.qty_cap_mult >= 1.0
+    && finite bounds.gi_min
+    && finite bounds.gi_max
+    && bounds.gi_min > 0.0
+    && bounds.gi_max > 0.0
+    && bounds.gi_min < 100.0
+    && bounds.gi_max < 100.0
+    && finite current
+    && current > 0.0
+    && finite funded_floor
+    && finite quote
+    && quote >= 0.0
+    && finite fees.maker_fee
+    && fees.maker_fee >= 0.0
+  in
+  let qty_min =
+    if finite bounds.qty && bounds.qty > 0.0 then bounds.qty else 1e-12
+  in
+  let qty_max =
+    if bounds_ok
+    then Float.max qty_min (bounds.qty *. Float.max 1.0 bounds.qty_cap_mult)
+    else qty_min
+  in
+  let gi_lo =
+    if finite bounds.gi_min && finite bounds.gi_max
+    then Float.min bounds.gi_min bounds.gi_max
+    else 1.0
+  in
+  let gi_hi =
+    if finite bounds.gi_min && finite bounds.gi_max
+    then Float.max bounds.gi_min bounds.gi_max
+    else 1.0
+  in
   let ds gi buy_qty = d_surv_of ~current ~funded_floor ~gi ~buy_qty ~quote ~fees in
   let conservative () =
     { branch = Unreachable
@@ -287,8 +337,16 @@ let resolve
     ; d_surv = ds gi_hi qty_min
     }
   in
-  if regime = Unprecedented_lows
-  then conservative ()
+  if (not bounds_ok) || regime = Unprecedented_lows
+  then
+    (if bounds_ok
+     then conservative ()
+     else
+       { branch = Unreachable
+       ; grid_interval = (if gi_hi > 0.0 && gi_hi < 100.0 then gi_hi else 1.0)
+       ; buy_qty = qty_min
+       ; d_surv = 0.0
+       })
   else (
     let corner = ds gi_lo qty_max in
     if corner > 1.0
@@ -380,10 +438,26 @@ let decision_of
   ()
   : decision
   =
+  let finite = Float.is_finite in
+  let valid =
+    finite resolution.d_surv
+    && finite resolution.grid_interval
+    && resolution.grid_interval > 0.0
+    && resolution.grid_interval < 100.0
+    && finite resolution.buy_qty
+    && resolution.buy_qty > 0.0
+    && finite sell_qty
+    && finite available_quote
+    && available_quote >= 0.0
+    && finite current
+    && current > 0.0
+    && finite min_active_dsurv
+    && min_active_dsurv >= 0.0
+  in
   let affordable =
     has_resting_buy || available_quote >= (resolution.buy_qty *. current) -. 1e-9
   in
-  { active = (resolution.d_surv >= min_active_dsurv || has_resting_buy) && affordable
+  { active = valid && (resolution.d_surv >= min_active_dsurv || has_resting_buy) && affordable
   ; grid_interval = resolution.grid_interval
   ; buy_qty = resolution.buy_qty
   ; sell_qty

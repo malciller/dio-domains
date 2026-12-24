@@ -150,6 +150,18 @@ let test_round_to_increment () =
   check_rounding 0.0 0.1 0.0 "round 0.0 to 0.1 increment"
 ;;
 
+let test_floor_to_increment () =
+  let floor = Kraken.Kraken_instruments_feed.floor_to_increment in
+  Alcotest.(check (float 1e-9))
+    "quantity never rounds up above available inventory"
+    1.23
+    (floor 1.23999 0.01);
+  Alcotest.(check (float 1e-9))
+    "floating point drift does not drop a tick"
+    0.29
+    (floor 0.29 0.01)
+;;
+
 let test_get_precision_info () =
   (* get_precision_info with an empty cache. *)
   let symbol = "TEST_SYMBOL" in
@@ -233,7 +245,9 @@ let () =
         ; Alcotest.test_case "parse_pair_info_invalid" `Quick test_parse_pair_info_invalid
         ] )
     ; ( "utilities"
-      , [ Alcotest.test_case "round_to_increment" `Quick test_round_to_increment ] )
+      , [ Alcotest.test_case "round_to_increment" `Quick test_round_to_increment
+        ; Alcotest.test_case "floor_to_increment" `Quick test_floor_to_increment
+        ] )
     ; ( "data access"
       , [ Alcotest.test_case "get_precision_info" `Quick test_get_precision_info
         ; Alcotest.test_case "cache_operations" `Quick test_cache_operations

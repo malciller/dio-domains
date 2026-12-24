@@ -333,60 +333,93 @@ let handle_frame frame ~expected_generation =
   Concurrency.Tick_event_bus.publish_tick ();
   notify_heartbeat ();
   let content = frame.Websocket.Frame.content in
-  (* Offload executions pushes to the Parse_worker domain via a raw-string prefix check
-     before the Yojson parse (the expensive step). Request/ response frames always carry a
-     "method" field and never match the prefix, so an acknowledgement cannot be misrouted
-     to the worker. On a full worker queue, fall through to the inline parse +
-     message-buffer path. *)
-  if String.starts_with ~prefix:"{\"channel\":\"executions" content
-     && (not (Kraken_order_transport.execution_from_fix ()))
-     && Concurrency.Parse_worker.submit "kraken_exec" content
-  then Lwt.return_unit
-  else if String.starts_with ~prefix:"{\"channel\":\"balances" content
-          && Concurrency.Parse_worker.submit_frame "kraken" content
-  then Lwt.return_unit
-  else
-    (try
-       let json = Yojson.Safe.from_string content in
-       let open Yojson.Safe.Util in
-       let method_opt = member "method" json |> to_string_option in
-       match method_opt with
-       | Some _ ->
-         let response = parse_ws_response json in
-         (match response.req_id with
-          | Some req_id ->
-            (* Atomically check generation match or pending req_id presence; only discard
-               if neither holds. *)
-            Lwt_mutex.with_lock state.mutex (fun () ->
-              let current_gen = state.connection_generation in
-              let req_id_exists = Response_table.mem state.responses req_id in
-              (* Process if current generation matches or req_id is still pending (delayed
-                 response). *)
-              let should_process = expected_generation = current_gen || req_id_exists in
-              Lwt.return (should_process, req_id_exists, current_gen))
-            >>= fun (should_process, _, _) ->
-            if not should_process
-            then Lwt.return_unit
-            else
-              (* Resolve synchronously to prevent a timeout race. *)
-              resolve_response req_id response >>= fun () -> Lwt.return_unit
-          | None -> Lwt.return_unit)
-       | None ->
-         (match member "channel" json |> to_string_option with
-          | Some "heartbeat" -> Lwt.return_unit
-          | _ ->
-            RingBuffer.write message_buffer json;
-            Lwt_condition.broadcast message_condition ();
-            Lwt.return_unit)
-     with
-     | exn ->
-       Logging.error
-         ~section
-         (Printf.sprintf
-            "Failed to handle trading frame synchronously: %s"
-            (Printexc.to_string exn));
-       Lwt.return_unit)
-    >>= fun () -> Lwt.return_unit
+  (* Offload executions and balances to the Parse_worker domain via a raw-string prefix
+     check before the Yojson parse. Request/response frames always carry a "method" field
+     and never match. Never decode inline while a worker owns the handler: a full queue
+     awaits capacity (socket backpressure); a stalled queue fails the session so reconnect
+     resynchronizes. *)
+  let handle_inline () =
+    try
+      let json = Yojson.Safe.from_string content in
+      let open Yojson.Safe.Util in
+      let method_opt = member "method" json |> to_string_option in
+      match method_opt with
+      | Some _ ->
+        let response = parse_ws_response json in
+        (match response.req_id with
+         | Some req_id ->
+           (* Atomically check generation match or pending req_id presence; only discard
+              if neither holds. *)
+           Lwt_mutex.with_lock state.mutex (fun () ->
+             let current_gen = state.connection_generation in
+             let req_id_exists = Response_table.mem state.responses req_id in
+             (* Process if current generation matches or req_id is still pending (delayed
+                response). *)
+             let should_process = expected_generation = current_gen || req_id_exists in
+             Lwt.return (should_process, req_id_exists, current_gen))
+           >>= fun (should_process, _, _) ->
+           if not should_process
+           then Lwt.return_unit
+           else
+             (* Resolve synchronously to prevent a timeout race. *)
+             resolve_response req_id response >>= fun () -> Lwt.return_unit
+         | None -> Lwt.return_unit)
+      | None ->
+        (match member "channel" json |> to_string_option with
+         | Some "heartbeat" -> Lwt.return_unit
+         | _ ->
+           RingBuffer.write message_buffer json;
+           Lwt_condition.broadcast message_condition ();
+           Lwt.return_unit)
+    with
+    | exn ->
+      Logging.error
+        ~section
+        (Printf.sprintf
+           "Failed to handle trading frame synchronously: %s"
+           (Printexc.to_string exn));
+      Lwt.return_unit
+  in
+  let offload =
+    if String.starts_with ~prefix:"{\"channel\":\"executions" content
+       && not (Kraken_order_transport.execution_from_fix ())
+    then Some (`Exec, content)
+    else if String.starts_with ~prefix:"{\"channel\":\"balances" content
+    then Some (`Balances, content)
+    else None
+  in
+  match offload with
+  | None -> handle_inline ()
+  | Some (kind, raw) ->
+    let status =
+      match kind with
+      | `Exec -> Concurrency.Parse_worker.try_submit "kraken_exec" raw
+      | `Balances -> Concurrency.Parse_worker.try_submit_frame "kraken" raw
+    in
+    (match status with
+     | Concurrency.Parse_worker.Queued -> Lwt.return_unit
+     | Unregistered -> handle_inline ()
+     | Full ->
+       let wait =
+         match kind with
+         | `Exec -> Concurrency.Parse_worker_lwt.await_submit ~timeout_s:5.0 "kraken_exec" raw
+         | `Balances ->
+           Concurrency.Parse_worker_lwt.await_submit_frame ~timeout_s:5.0 "kraken" raw
+       in
+       wait
+       >>= (function
+        | Concurrency.Parse_worker_lwt.Queued -> Lwt.return_unit
+        | Unregistered -> handle_inline ()
+        | Stalled ->
+          let reason =
+            Printf.sprintf
+              "Kraken %s parse queue stalled for 5.0s"
+              (match kind with
+               | `Exec -> "executions"
+               | `Balances -> "balances")
+          in
+          Logging.error_f ~section "%s: reconnecting" reason;
+          Lwt.fail (Failure reason)))
 ;;
 
 (** Starts the WebSocket reader loop for a given connection generation. Each frame read
@@ -418,11 +451,19 @@ let start_reader conn generation =
       Lwt.catch
         (fun () -> handle_frame frame ~expected_generation:generation)
         (fun exn ->
+          let reason = Printexc.to_string exn in
           Logging.error_f
             ~section
             "Error handling Kraken trading frame: %s"
-            (Printexc.to_string exn);
-          Lwt.return_unit)
+            reason;
+          let stalled =
+            match exn with
+            | Failure msg ->
+              String.starts_with ~prefix:"Kraken " msg
+              && Error_handling.string_contains msg "parse queue stalled"
+            | _ -> false
+          in
+          if stalled then reset_state conn ~notify_failure:true reason else Lwt.return_unit)
   in
   let done_p =
     Lwt.catch

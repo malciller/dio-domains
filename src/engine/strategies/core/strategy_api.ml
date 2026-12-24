@@ -220,7 +220,9 @@ let apply_event = Strategy_events.apply_event
 let handle_order_failed = Strategy_events.handle_order_failed
 let handle_order_rejected = Strategy_events.handle_order_rejected
 let handle_order_filled = Strategy_events.handle_order_filled
+let handle_order_partially_filled = Strategy_events.handle_order_partially_filled
 let handle_order_cancelled = Strategy_events.handle_order_cancelled
+let handle_order_cancelled_with_fill = Strategy_events.handle_order_cancelled_with_fill
 let handle_order_amended = Strategy_events.handle_order_amended
 let handle_order_amendment_skipped = Strategy_events.handle_order_amendment_skipped
 let handle_order_amendment_failed = Strategy_events.handle_order_amendment_failed
@@ -256,7 +258,9 @@ module Strategy = struct
   let handle_order_acknowledged = handle_order_acknowledged
   let handle_order_rejected = handle_order_rejected
   let handle_order_cancelled = handle_order_cancelled
+  let handle_order_cancelled_with_fill = handle_order_cancelled_with_fill
   let handle_order_filled = handle_order_filled
+  let handle_order_partially_filled = handle_order_partially_filled
   let handle_order_amended = handle_order_amended
   let handle_order_amendment_skipped = handle_order_amendment_skipped
   let handle_order_amendment_failed = handle_order_amendment_failed
@@ -369,6 +373,8 @@ module Strategy = struct
             ; last_sell_fill_qty = state.last_sell_fill_qty
             ; buy_lots = state.buy_lots
             ; applied_fill_ids = state.applied_fill_ids
+            ; fill_progress = Strategy_state.fill_progress_list state
+            ; last_fill_ts = state.last_fill_ts
             };
         Logging.info_f
           ~section

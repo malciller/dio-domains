@@ -115,6 +115,7 @@ type execution_event =
   ; last_qty : float option
   ; last_price : float option
   ; fee : float option
+  ; is_maker : bool option
   ; cl_ord_id : string option
   ; venue_time : float
        [@ocaml.doc
@@ -1069,6 +1070,7 @@ let inject_order ~symbol ~order_id ~side ~qty ~price ?user_ref ?cl_ord_id () =
     ; last_qty = None
     ; last_price = None
     ; fee = None
+    ; is_maker = None
     ; cl_ord_id
     }
   in
@@ -1282,6 +1284,7 @@ let process_order_updates data_json =
               ; last_qty = (if status = "filled" then Some qty else None)
               ; last_price = (if status = "filled" then Some price else None)
               ; fee = None
+              ; is_maker = None
               ; cl_ord_id =
                   (match cl_ord_id with
                    | Some _ -> cl_ord_id
@@ -1417,6 +1420,13 @@ let process_user_events data_json =
             try member "fee" fill |> to_string |> float_of_string with
             | _ -> 0.0
           in
+          (* Hyperliquid userFills reports [crossed]: true when the fill took
+             liquidity (taker), false when it provided liquidity (maker). *)
+          let is_maker =
+            match member "crossed" fill with
+            | `Bool crossed -> Some (not crossed)
+            | _ -> None
+          in
           let action_time =
             match member "time" fill with
             | `Int i -> float_of_int i /. 1000.0
@@ -1507,6 +1517,7 @@ let process_user_events data_json =
                     ; last_qty = Some size
                     ; last_price = Some price
                     ; fee = Some fee
+                    ; is_maker
                     ; cl_ord_id
                     }
                   in
@@ -1672,6 +1683,7 @@ let process_user_events data_json =
              ; last_qty = None
              ; last_price = None
              ; fee = None
+             ; is_maker = None
              ; cl_ord_id = current_order.cl_ord_id
              }
            in
@@ -1905,6 +1917,7 @@ let inject_open_orders ?requested_at data_json =
               ; last_qty = None
               ; last_price = None
               ; fee = None
+              ; is_maker = None
               ; cl_ord_id
               }
             in
@@ -1973,6 +1986,7 @@ let inject_open_orders ?requested_at data_json =
           ; last_qty = None
           ; last_price = None
           ; fee = None
+          ; is_maker = None
           ; cl_ord_id = cached_order.cl_ord_id
           }
         in

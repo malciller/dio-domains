@@ -158,6 +158,7 @@ let test_tradeable_balance_nets_open_order_holds () =
     ; last_qty = None
     ; last_price = None
     ; fee = None
+    ; is_maker = None
     ; trade_id = None
     ; order_userref = None
     ; cl_ord_id = None

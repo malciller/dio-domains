@@ -187,16 +187,13 @@ let grid_callbacks : strategy_callbacks =
           (price_str order)
           err;
         refresh_inventory_state_on_rejection order err;
+        (* A definite placement failure is reported once as [Failed]; [Failed] already
+           clears the pending token, inflight flag, reservation, and duplicate latch.
+           Emitting [Rejected] for the same failure as well could retire an unrelated
+           tracked buy by price. *)
         Dio_strategies.Strategy_api.Strategy.enqueue_event
           order.symbol
           (Failed { now = Unix.gettimeofday (); side = order.side; reason = err });
-        (match order.price with
-         | Some price ->
-           Dio_strategies.Strategy_api.Strategy.enqueue_event
-             order.symbol
-             (Rejected { now = Unix.gettimeofday (); side = order.side; price })
-         | None -> ());
-        (* Free the latch even if the domain thread that consumes [Failed] is stalled. *)
         ignore
           (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
              order.duplicate_key))
@@ -418,6 +415,170 @@ let callbacks_for_strategy (order : strategy_order) =
 [@@ocaml.doc " Resolves the callbacks for [order]. "]
 ;;
 
+let is_post_only_rejection err =
+  let lower = String.lowercase_ascii err in
+  contains_fragment lower "post only" || contains_fragment lower "post-only"
+;;
+
+(** Placement outcomes that prove the request never reached the book. Anything else
+    (transport/timeout/server/rate-limit/parse/unknown) is ambiguous: the order may still
+    be live at the venue, so latches/reservations must be held until reconciliation or a
+    terminal event. *)
+let place_error_is_definitive err =
+  let lower = String.lowercase_ascii err in
+  is_post_only_rejection err
+  || is_inventory_rejection err
+  || contains_fragment lower "validation failed"
+  || contains_fragment lower "invalid "
+  || contains_fragment lower "not configured"
+  || contains_fragment lower "unknown exchange"
+  || contains_fragment lower "placement cancelled"
+  || contains_fragment lower "duplicate order detected"
+  ||
+  match Error_handling.classify err with
+  | Error_handling.OrderRejected | Error_handling.InvalidRequest -> true
+  | Connection | Timeout | RateLimit | ServerError | ParseError | Unknown -> false
+;;
+
+let same_order_side
+  (venue : Dio_exchange.Exchange_intf.Types.order_side)
+  (local : order_side)
+  =
+  match venue, local with
+  | Dio_exchange.Exchange_intf.Types.Buy, Buy
+  | Dio_exchange.Exchange_intf.Types.Sell, Sell -> true
+  | _ -> false
+;;
+
+(** Find a live venue order matching an ambiguous placement so reconciliation can deliver
+    the missing ack instead of releasing the latch and duplicating the order. *)
+let find_live_place (order : strategy_order) =
+  match Dio_engine.Order_executor.get_exchange order.exchange with
+  | Error _ -> None
+  | Ok (module Ex : Dio_exchange.Exchange_intf.S) ->
+    let expected_price =
+      match order.price with
+      | None -> None
+      | Some p ->
+        Some
+          (try Ex.round_price ~symbol:order.symbol ~price:p with
+           | _ -> p)
+    in
+    let price_ok limit_price =
+      match expected_price, limit_price with
+      | Some p, Some q ->
+        Float.abs (p -. q) <= 1e-4 *. Float.max 1.0 (Float.abs p) +. 1e-12
+      | None, None -> true
+      | _ -> false
+    in
+    let qty_ok qty remaining =
+      let close a b = Float.abs (a -. b) <= 1e-4 *. Float.max 1.0 (Float.abs b) in
+      close qty order.qty || close remaining order.qty
+    in
+    let userref_ok = function
+      | None -> true
+      | Some ur -> (match order.userref with None -> true | Some mine -> ur = mine)
+    in
+    Ex.fold_open_orders
+      ~symbol:order.symbol
+      ~init:None
+      ~f:(fun acc (o : Dio_exchange.Exchange_intf.Types.open_order) ->
+        match acc with
+        | Some _ -> acc
+        | None ->
+          let live =
+            o.remaining_qty > 0.0
+            &&
+            match o.status with
+            | Dio_exchange.Exchange_intf.Types.Pending
+            | New
+            | PartiallyFilled -> true
+            | _ -> false
+          in
+          if live
+             && same_order_side o.side order.side
+             && price_ok o.limit_price
+             && qty_ok o.qty o.remaining_qty
+             && userref_ok o.user_ref
+          then Some o.order_id
+          else None)
+;;
+
+(** Reconcile an ambiguous placement. If the order is found live at the venue, deliver
+    the ack callback; if it is still absent after the bounded grace window, release the
+    latches through the normal failure callback. *)
+let resolve_ambiguous_place ~orders_placed cb (order : strategy_order) err =
+  Logging.warn_f
+    ~section
+    "Ambiguous placement outcome for %s [%s] %s %.8f @ %s (%s); reconciling and holding \
+     placement latches"
+    (side_str order)
+    (Dio_strategies.Strategy_common.string_of_market order.market)
+    order.symbol
+    order.qty
+    (price_str order)
+    err;
+  reconcile_venue_state order;
+  let rec check attempts =
+    if not (InFlightOrders.is_in_flight order.duplicate_key)
+    then Lwt.return_unit
+    else if attempts <= 0
+    then (
+      match find_live_place order with
+      | Some order_id ->
+        Logging.warn_f
+          ~section
+          "\226\156\147 Confirmed live order %s after ambiguous placement failure; \
+           delivering ack"
+          order_id;
+        Atomic.incr orders_placed;
+        cb.on_place_ok order order_id;
+        Lwt.return_unit
+      | None ->
+        if InFlightOrders.is_in_flight order.duplicate_key
+        then (
+          Logging.error_f
+            ~section
+            "No venue order confirmed after ambiguous placement for %s %s; releasing \
+             latches as failed (%s)"
+            (side_str order)
+            order.symbol
+            err;
+          cb.on_place_fail order err);
+        Lwt.return_unit)
+    else
+      Lwt_unix.sleep 1.0
+      >>= fun () ->
+      if not (InFlightOrders.is_in_flight order.duplicate_key)
+      then Lwt.return_unit
+      else (
+        match find_live_place order with
+        | Some order_id ->
+          Logging.warn_f
+            ~section
+            "\226\156\147 Confirmed live order %s after ambiguous placement failure; \
+             delivering ack"
+            order_id;
+          Atomic.incr orders_placed;
+          cb.on_place_ok order order_id;
+          Lwt.return_unit
+        | None ->
+          reconcile_venue_state order;
+          check (attempts - 1))
+  in
+  Lwt.async (fun () ->
+    Lwt.catch
+      (fun () -> check 5)
+      (fun exn ->
+        Logging.error_f
+          ~section
+          "Ambiguous placement reconciliation failed for %s %s: %s"
+          (side_str order)
+          order.symbol
+          (Printexc.to_string exn);
+        Lwt.return_unit))
+;;
+
 (** Deadline for one dispatched order operation, derived from the venue's own worst-case
     retry budget ([S.order_budget_s]). A single constant cannot cover venues whose request
     timeouts differ by 3x. *)
@@ -477,11 +638,6 @@ let once_only resolved f () =
 [@@ocaml.doc
   " Atomic first-wins latch: runs [f] only if no terminal event has been delivered yet\n\
   \    ([resolved] unset), setting [resolved] on the way. "]
-;;
-
-let is_post_only_rejection err =
-  let lower = String.lowercase_ascii err in
-  contains_fragment lower "post only" || contains_fragment lower "post-only"
 ;;
 
 (** Parse a leading decimal number, ignoring trailing punctuation. *)
@@ -624,6 +780,16 @@ let amend_request_of_order (order : strategy_order) target_order_id =
   }
 ;;
 
+let dispatch_place_failure ~orders_placed cb (order : strategy_order) err =
+  if place_error_is_definitive err
+  then (
+    cb.on_place_fail order err;
+    Lwt.return_unit)
+  else (
+    resolve_ambiguous_place ~orders_placed cb order err;
+    Lwt.return_unit)
+;;
+
 let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
   let deadline_s = order_deadline_s order.exchange in
   let deadline_ns =
@@ -653,7 +819,6 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
             (side_str order)
             order.symbol;
           cb.on_place_fail order "dispatch deadline exceeded";
-          reconcile_venue_state order;
           Lwt.return_unit)
         else (
           let resolved = Atomic.make false in
@@ -693,9 +858,7 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
                | _ ->
                  once_only
                    resolved
-                   (fun () ->
-                     cb.on_place_fail o err;
-                     Lwt.return_unit)
+                   (fun () -> dispatch_place_failure ~orders_placed cb o err)
                    ())
           in
           Lwt.catch
@@ -717,9 +880,7 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
                          deadline_s
                          (side_str order)
                          order.symbol;
-                       cb.on_place_fail order "dispatch deadline exceeded";
-                       reconcile_venue_state order;
-                       Lwt.return_unit)
+                       dispatch_place_failure ~orders_placed cb order "dispatch deadline exceeded")
                      ())
                 ])
             (fun exn ->
@@ -732,9 +893,7 @@ let dispatch_place ~auth_token ~orders_placed ~cb (order : strategy_order) =
                 err;
               once_only
                 resolved
-                (fun () ->
-                  cb.on_place_fail order err;
-                  Lwt.return_unit)
+                (fun () -> dispatch_place_failure ~orders_placed cb order err)
                 ()))))
 [@@ocaml.doc " Dispatches a Place order asynchronously via Order_executor. "]
 ;;
@@ -770,6 +929,7 @@ let dispatch_amend ~auth_token ~orders_placed ~cb (order : strategy_order) targe
             order.symbol
             target_order_id;
           cb.on_amend_fail order target_order_id "dispatch deadline exceeded";
+          reconcile_venue_state order;
           Lwt.return_unit)
         else (
           let resolved = Atomic.make false in
@@ -832,12 +992,17 @@ let dispatch_amend ~auth_token ~orders_placed ~cb (order : strategy_order) targe
                    resolved
                    (fun () ->
                      cb.on_amend_fail o target_order_id err;
+                     if Error_handling.is_retriable_error err
+                     then reconcile_venue_state o;
                      Lwt.return_unit)
                    ())
           in
           Lwt.catch
             (fun () ->
-              Lwt.choose
+              (* [Lwt.pick] cancels the losing request on deadline, matching place
+                 dispatch; [Lwt.choose] leaked a late success whose callback was then
+                 discarded by [once_only]. *)
+              Lwt.pick
                 [ attempt 0 order
                 ; (Lwt_unix.sleep remaining
                    >>= fun () ->
@@ -853,6 +1018,7 @@ let dispatch_amend ~auth_token ~orders_placed ~cb (order : strategy_order) targe
                          order.symbol
                          target_order_id;
                        cb.on_amend_fail order target_order_id "dispatch deadline exceeded";
+                       reconcile_venue_state order;
                        Lwt.return_unit)
                      ())
                 ])
@@ -899,6 +1065,7 @@ let dispatch_cancel
         order.symbol
         target_order_id;
       cb.on_cancel_fail order target_order_id "cancel dispatch deadline exceeded";
+      reconcile_venue_state order;
       Lwt.return_unit)
     else (
       let resolved = Atomic.make false in
@@ -948,12 +1115,14 @@ let dispatch_cancel
                 target_order_id
                 err;
               cb.on_cancel_fail order target_order_id err;
+              if Error_handling.is_retriable_error err
+              then reconcile_venue_state order;
               Lwt.return_unit)
             ()
       in
       Lwt.catch
         (fun () ->
-          Lwt.choose
+          Lwt.pick
             [ attempt ()
             ; (Lwt_unix.sleep remaining
                >>= fun () ->
@@ -969,6 +1138,7 @@ let dispatch_cancel
                      order.symbol
                      target_order_id;
                    cb.on_cancel_fail order target_order_id "cancel dispatch deadline exceeded";
+                   reconcile_venue_state order;
                    Lwt.return_unit)
                  ())
             ])
@@ -998,8 +1168,11 @@ let process_single_order
   ~is_connected
   (order : strategy_order)
   =
-  if Atomic.get shutdown_requested then () else Mutex.lock order_mutex;
-  try
+  if Atomic.get shutdown_requested
+  then ()
+  else (
+    Mutex.lock order_mutex;
+    try
     let auth_token =
       match Token_store.get () with
       | Some token -> token
@@ -1064,7 +1237,7 @@ let process_single_order
       "Error processing order %s %s: %s"
       (side_str order)
       order.symbol
-      (Printexc.to_string exn)
+      (Printexc.to_string exn))
 [@@ocaml.doc
   " Processes a single order: checks connectivity, resolves auth token, and dispatches via\n\
   \    the appropriate operation handler. "]

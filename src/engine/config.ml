@@ -120,6 +120,8 @@ type config =
 (** Logging section identifier for this module. *)
 let section = "config"
 
+exception Config_schema_error
+
 (** Base data directory: [/app/data] in the Docker image, [./data] locally. Single
     definition lives in {!Ds.Paths} so every writer agrees. *)
 let data_dir () = Ds.Paths.data_dir ()
@@ -461,12 +463,12 @@ let parse_exposure_limit json =
   let open Yojson.Basic.Util in
   let fail key msg =
     Logging.critical_f ~section "max_exposure.%s: %s" key msg;
-    exit 1
+    raise Config_schema_error
   in
   match json with
   | `Null -> None
   | `Assoc _ as obj ->
-    if validate_keys ~context:"max_exposure" ~allowed:known_exposure_keys obj then exit 1;
+    if validate_keys ~context:"max_exposure" ~allowed:known_exposure_keys obj then raise Config_schema_error;
     let pct key =
       match obj |> member key with
       | `Null -> None
@@ -490,12 +492,12 @@ let parse_exposure_limit json =
 ;;
 
 (** Parses one flattened entry of the trading section into a [trading_config]. Validates
-    keys and venue restrictions; [exit 1] on schema violation. *)
+    keys and venue restrictions; [raise Config_schema_error] on schema violation. *)
 let parse_config json =
   (* [overlays] is the lowered form of additional declarations inside [overlay]; it is not
      an authoring key. *)
   let json = json_remove "overlays" json in
-  if validate_keys ~context:"trading entry" ~allowed:known_trading_keys json then exit 1;
+  if validate_keys ~context:"trading entry" ~allowed:known_trading_keys json then raise Config_schema_error;
   let open Yojson.Basic.Util in
   let symbol = json |> member "symbol" |> to_string in
   let exchange =
@@ -526,7 +528,7 @@ let parse_config json =
              exchange
              symbol)
          bad;
-       exit 1));
+       raise Config_schema_error));
   (match exch_id with
    | Hyperliquid -> ()
    | _ ->
@@ -544,7 +546,7 @@ let parse_config json =
              exchange
              symbol)
          bad;
-       exit 1));
+       raise Config_schema_error));
   (match exch_id with
    | Hyperliquid | Ibkr | Lighter | Alpaca -> ()
    | Kraken | Custom _ ->
@@ -557,7 +559,7 @@ let parse_config json =
           in %s/%s)"
          exchange
          symbol;
-       exit 1));
+       raise Config_schema_error));
   (* An entry without [strategy] is an inventory-only declaration: it contributes a leg to
      a carry overlay but runs no grid. Its grid fields are therefore optional. *)
   let strategy =
@@ -567,15 +569,43 @@ let parse_config json =
      per-entry parser stays side-effect free for tests and tooling. *)
   (* grid_interval carries the hardened search bounds (gi_min, gi_max) walked by the
      oracle's parameter search. *)
+  let testnet_default = match exch_id with Ibkr -> true | _ -> false in
   let testnet =
-    json |> member "testnet" |> to_bool_option |> Option.value ~default:false
+    json |> member "testnet" |> to_bool_option |> Option.value ~default:testnet_default
   in
+  (match exch_id with
+   | Lighter when testnet ->
+     Logging.critical_f
+       ~section
+       "Lighter has no testnet implementation: 'testnet': true is not supported for \
+        %s/%s (remove the key or set it to false)"
+       exchange
+       symbol;
+     raise Config_schema_error
+   | _ -> ());
+  let grid_interval = parse_grid_interval json exchange symbol in
+  let gi_lo, gi_hi = grid_interval in
+  if (not (Float.is_finite gi_lo))
+     || (not (Float.is_finite gi_hi))
+     || gi_lo <= 0.0
+     || gi_hi <= 0.0
+     || gi_lo >= 100.0
+     || gi_hi >= 100.0
+  then (
+    Logging.critical_f
+      ~section
+      "grid_interval for %s/%s must be finite and in (0, 100) (got %.6g..%.6g)"
+      exchange
+      symbol
+      gi_lo
+      gi_hi;
+    raise Config_schema_error);
   let hedge = json |> member "hedge" |> to_bool_option |> Option.value ~default:false in
   let data_feed = json |> member "data_feed" |> to_string_option in
   { exchange
   ; symbol
   ; qty = json |> member "qty" |> to_string_option |> Option.value ~default:"0"
-  ; grid_interval = parse_grid_interval json exchange symbol
+  ; grid_interval
   ; sell_mult =
       json |> member "sell_mult" |> to_string_option |> Option.value ~default:"1.0"
   ; min_usd_balance = json |> member "min_usd_balance" |> to_string_option
@@ -649,7 +679,7 @@ let parse_flow_log_config json : flow_log_config =
     ; price_ticks = true
     }
   | f ->
-    if validate_keys ~context:"flow_log" ~allowed:known_flow_log_keys f then exit 1;
+    if validate_keys ~context:"flow_log" ~allowed:known_flow_log_keys f then raise Config_schema_error;
     let enabled =
       f
       |> member "enabled"
@@ -704,7 +734,7 @@ let parse_latency_journal_config json : latency_journal_config =
     }
   | j ->
     if validate_keys ~context:"latency_journal" ~allowed:known_latency_journal_keys j
-    then exit 1;
+    then raise Config_schema_error;
     let optf key default = j |> member key |> to_float_opt |> Option.value ~default in
     let opti key default = j |> member key |> to_int_option |> Option.value ~default in
     let interval = optf "interval_s" 30.0 in
@@ -734,7 +764,7 @@ let parse_gc_config json : gc_config option =
   match json |> member "gc" with
   | `Null -> None
   | gc_json ->
-    if validate_keys ~context:"gc" ~allowed:known_gc_keys gc_json then exit 1;
+    if validate_keys ~context:"gc" ~allowed:known_gc_keys gc_json then raise Config_schema_error;
     let minor_heap_size =
       gc_json
       |> member "minor_heap_size"
@@ -1024,7 +1054,7 @@ let config_error context fmt =
   Printf.ksprintf
     (fun msg ->
       Logging.critical_f ~section "%s: %s" context msg;
-      exit 1)
+      raise Config_schema_error)
     fmt
 ;;
 
@@ -1142,7 +1172,7 @@ let normalize_overlay_item ~context ~defaults item =
   in
   let item = merge_overlay_item ~base ~override:item in
   let item = json_set "name" (`String name) (json_remove "strategy" item) in
-  if validate_keys ~context ~allowed:known_overlay_item_keys item then exit 1;
+  if validate_keys ~context ~allowed:known_overlay_item_keys item then raise Config_schema_error;
   name, item
 ;;
 
@@ -1228,7 +1258,7 @@ let flatten_grouped_trading json =
   | `List entries -> `List (List.map normalize_flat_entry entries)
   | `Assoc _ ->
     if validate_keys ~context:"trading" ~allowed:known_grouped_trading_keys section
-    then exit 1;
+    then raise Config_schema_error;
     let defaults =
       match section |> member "defaults" with
       | `Assoc _ as d ->
@@ -1236,7 +1266,7 @@ let flatten_grouped_trading json =
              ~context:"trading.defaults"
              ~allowed:known_trading_defaults_keys
              d
-        then exit 1;
+        then raise Config_schema_error;
         d
       | _ -> `Assoc []
     in
@@ -1249,7 +1279,7 @@ let flatten_grouped_trading json =
                  ~context:(Printf.sprintf "trading.defaults.strategy.%s" venue)
                  ~allowed:known_strategy_section_keys
                  d
-            then exit 1)
+            then raise Config_schema_error)
           (to_assoc g);
         g
       | _ -> `Assoc []
@@ -1265,7 +1295,7 @@ let flatten_grouped_trading json =
                    ~context:(Printf.sprintf "trading.defaults.overlay.%s" name)
                    ~allowed:known_overlay_default_keys
                    d
-              then exit 1
+              then raise Config_schema_error
             | _ ->
               config_error
                 (Printf.sprintf "trading.defaults.overlay.%s" name)
@@ -1282,7 +1312,7 @@ let flatten_grouped_trading json =
             ~context:"trading.defaults.oracle"
             ~allowed:known_oracle_default_keys
             o
-       then exit 1
+       then raise Config_schema_error
      | _ -> ());
     let groups =
       match section |> member "assets" with
@@ -1298,7 +1328,7 @@ let flatten_grouped_trading json =
              ~context:"trading asset group"
              ~allowed:known_asset_group_keys
              group
-        then exit 1;
+        then raise Config_schema_error;
         let asset = require_string ~context:"trading asset group" group "asset" in
         let group_oracle =
           match group |> member "oracle" with
@@ -1307,7 +1337,7 @@ let flatten_grouped_trading json =
                  ~context:(Printf.sprintf "oracle for asset '%s'" asset)
                  ~allowed:known_oracle_asset_keys
                  o
-            then exit 1;
+            then raise Config_schema_error;
             o
           | `Null -> `Null
           | _ -> config_error "trading asset group" "'oracle' must be an object"
@@ -1453,7 +1483,7 @@ let flatten_grouped_trading json =
                     ~context:("inventory leg for asset '" ^ asset ^ "'")
                     ~allowed:known_inventory_keys
                     inv
-               then exit 1;
+               then raise Config_schema_error;
                ignore
                  (require_string
                     ~context:("inventory leg for asset '" ^ asset ^ "'")
@@ -1476,7 +1506,7 @@ let flatten_grouped_trading json =
                  ~context:("inventory leg for asset '" ^ asset ^ "'")
                  ~allowed:known_inventory_keys
                  inv
-            then exit 1;
+            then raise Config_schema_error;
             ignore
               (require_string
                  ~context:("inventory leg for asset '" ^ asset ^ "'")
@@ -1585,7 +1615,7 @@ let parse_overlays_from_trading trading_json =
             hedge controller"
            owner_exchange
            owner_symbol;
-         exit 1
+         raise Config_schema_error
        | None -> ());
       overlay_legs := leg :: !overlay_legs;
       match find_controller ~exchange:declared_hedge ~coin:hedge_coin with
@@ -1602,7 +1632,7 @@ let parse_overlays_from_trading trading_json =
             owner_exchange
             owner_symbol
             strategy;
-          exit 1);
+          raise Config_schema_error);
         if not (params_equal c.oc_params params)
         then (
           Logging.critical_f
@@ -1613,7 +1643,7 @@ let parse_overlays_from_trading trading_json =
             c.oc_hedge_symbol
             owner_exchange
             owner_symbol;
-          exit 1);
+          raise Config_schema_error);
         let updated =
           { c with
             oc_legs = c.oc_legs @ [ leg ]
@@ -1667,7 +1697,7 @@ let parse_overlays_from_trading trading_json =
              ~context:(Printf.sprintf "overlay for %s/%s" owner_exchange owner_symbol)
              ~allowed:known_overlay_keys
              overlay
-        then exit 1;
+        then raise Config_schema_error;
         (match overlay |> member "strategy" |> to_string_option with
          | Some strategy when String.trim strategy <> "" ->
            (match overlay |> member "params" with
@@ -1680,7 +1710,7 @@ let parse_overlays_from_trading trading_json =
                         owner_symbol)
                    ~allowed:known_overlay_param_keys
                    params
-              then exit 1
+              then raise Config_schema_error
             | _ -> ());
            register_leg
              ~owner_exchange
@@ -1701,7 +1731,7 @@ let parse_overlays_from_trading trading_json =
                     hedge"
                    owner_exchange
                    owner_symbol;
-                 exit 1
+                 raise Config_schema_error
                | None ->
                  overlay_legs
                  := { ol_strategy = strategy
@@ -1801,7 +1831,7 @@ let parse_overlay_instances_from_trading trading_json =
                   (fun leg ->
                     let leg = require_object ~context leg in
                     if validate_keys ~context ~allowed:known_inventory_keys leg
-                    then exit 1;
+                    then raise Config_schema_error;
                     ( require_string ~context leg "exchange"
                     , require_string ~context leg "symbol" ))
                   legs
@@ -1849,7 +1879,7 @@ let parse_overlay_instances json =
 
 let asset_overrides_of_json ~context entry =
   let open Yojson.Basic.Util in
-  if validate_keys ~context ~allowed:known_oracle_asset_keys entry then exit 1;
+  if validate_keys ~context ~allowed:known_oracle_asset_keys entry then raise Config_schema_error;
   let okey key = entry |> member key |> to_float_opt in
   let okey_days key =
     match entry |> member key with
@@ -1885,7 +1915,7 @@ let parse_oracle_config json : Dio_oracle.Oracle_runtime.runtime_config option =
        ~section
        "Top-level 'oracle' is not used with grouped trading: put global defaults in \
         trading.defaults.oracle and per-asset overrides on the asset group";
-     exit 1
+     raise Config_schema_error
    | _ -> ());
   let defaults_json =
     match json |> member "trading" with
@@ -1899,7 +1929,7 @@ let parse_oracle_config json : Dio_oracle.Oracle_runtime.runtime_config option =
        | _ -> `Assoc [])
   in
   if validate_keys ~context:"oracle defaults" ~allowed:known_oracle_keys defaults_json
-  then exit 1;
+  then raise Config_schema_error;
   let legacy_assets =
     match json |> member "oracle" with
     | `Assoc fields ->
@@ -1932,7 +1962,7 @@ let parse_oracle_config json : Dio_oracle.Oracle_runtime.runtime_config option =
           "Duplicate oracle override for symbol '%s': declare it once, inline on the \
            asset group"
           symbol;
-        exit 1)
+        raise Config_schema_error)
       else Hashtbl.add seen symbol ())
     assets;
   if assets = [] && defaults_json = `Assoc []
@@ -1948,14 +1978,78 @@ let parse_oracle_config json : Dio_oracle.Oracle_runtime.runtime_config option =
       | `Float f -> int_of_float f
       | _ -> default
     in
-    Some
-      { target_survival = opt_float "target_survival" defaults.target_survival
+    let cfg =
+      { Dio_oracle.Oracle_runtime.target_survival =
+          opt_float "target_survival" defaults.target_survival
       ; min_active_dsurv = opt_float "min_active_dsurv" defaults.min_active_dsurv
       ; qty_cap_mult = opt_float "qty_cap_mult" defaults.qty_cap_mult
       ; lookback_days = opt_days "lookback_days" defaults.lookback_days
       ; refresh_seconds = opt_float "refresh_seconds" defaults.refresh_seconds
       ; assets
-      })
+      }
+    in
+    let finite = Float.is_finite in
+    let bad name ok value =
+      if not ok
+      then (
+        Logging.critical_f
+          ~section
+          "oracle.%s has invalid value %s"
+          name
+          value;
+        raise Config_schema_error)
+    in
+    bad
+      "target_survival"
+      (finite cfg.target_survival && cfg.target_survival > 0.0
+       && cfg.target_survival <= 1.0)
+      (Printf.sprintf "%.6g (must be in (0, 1])" cfg.target_survival);
+    bad
+      "min_active_dsurv"
+      (finite cfg.min_active_dsurv && cfg.min_active_dsurv >= 0.0
+       && cfg.min_active_dsurv <= 1.0)
+      (Printf.sprintf "%.6g (must be in [0, 1])" cfg.min_active_dsurv);
+    bad
+      "qty_cap_mult"
+      (finite cfg.qty_cap_mult && cfg.qty_cap_mult >= 1.0)
+      (Printf.sprintf "%.6g (must be >= 1)" cfg.qty_cap_mult);
+    bad
+      "lookback_days"
+      (cfg.lookback_days >= 0)
+      (string_of_int cfg.lookback_days);
+    bad
+      "refresh_seconds"
+      (finite cfg.refresh_seconds && cfg.refresh_seconds > 0.0)
+      (Printf.sprintf "%.6g (must be > 0)" cfg.refresh_seconds);
+    List.iter
+      (fun (symbol, (o : Dio_oracle.Oracle_runtime.asset_overrides)) ->
+        (match o.target_survival with
+         | Some v ->
+           bad
+             (Printf.sprintf "assets.%s.target_survival" symbol)
+             (finite v && v > 0.0 && v <= 1.0)
+             (Printf.sprintf "%.6g" v)
+         | None -> ());
+        (match o.min_active_dsurv with
+         | Some v ->
+           bad
+             (Printf.sprintf "assets.%s.min_active_dsurv" symbol)
+             (finite v && v >= 0.0 && v <= 1.0)
+             (Printf.sprintf "%.6g" v)
+         | None -> ());
+        (match o.qty_cap_mult with
+         | Some v ->
+           bad
+             (Printf.sprintf "assets.%s.qty_cap_mult" symbol)
+             (finite v && v >= 1.0)
+             (Printf.sprintf "%.6g" v)
+         | None -> ());
+        (match o.lookback_days with
+         | Some d ->
+           bad (Printf.sprintf "assets.%s.lookback_days" symbol) (d >= 0) (string_of_int d)
+         | None -> ()))
+      cfg.assets;
+    Some cfg)
 ;;
 
 (** Domain assets to spawn: primary-strategy entries plus one controller asset per hedge
@@ -2071,7 +2165,7 @@ let read_config ?(fatal_on_missing = true) () : config =
     in
     let json = Jsonc.from_file config_path in
     let open Yojson.Basic.Util in
-    if validate_keys ~context:"top-level" ~allowed:known_top_level_keys json then exit 1;
+    if validate_keys ~context:"top-level" ~allowed:known_top_level_keys json then raise Config_schema_error;
     let cycle_mod =
       json |> member "cycle_mod" |> to_int_option |> Option.value ~default:10000
     in
@@ -2102,7 +2196,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                neither trade nor hedge. Add a \"strategy\" or an \"overlay\"."
               t.exchange
               t.symbol;
-            exit 1))
+            raise Config_schema_error))
         else (
           match Dio_strategies.Strategy_loader.locate ~name:t.strategy with
           | None ->
@@ -2114,7 +2208,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                bound."
               t.exchange
               t.symbol;
-            exit 1
+            raise Config_schema_error
           | Some path ->
             (match Dio_strategies.Strategy_loader.parse_file ~path with
              | Error msg ->
@@ -2125,7 +2219,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                  t.exchange
                  t.symbol
                  msg;
-               exit 1
+               raise Config_schema_error
              | Ok file ->
                if not (String.equal file.name t.strategy)
                then (
@@ -2138,7 +2232,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                    t.strategy
                    path
                    file.name;
-                 exit 1))))
+                 raise Config_schema_error))))
       trading;
     List.iter
       (fun (c : overlay_controller) ->
@@ -2152,7 +2246,7 @@ let read_config ?(fatal_on_missing = true) () : config =
              with a half-bound overlay."
             c.oc_hedge_exchange
             c.oc_hedge_symbol;
-          exit 1
+          raise Config_schema_error
         | Some path ->
           (match Dio_strategies.Strategy_loader.parse_file ~path with
            | Error msg ->
@@ -2163,7 +2257,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                c.oc_hedge_exchange
                c.oc_hedge_symbol
                msg;
-             exit 1
+             raise Config_schema_error
            | Ok file ->
              if not (String.equal file.name strategy)
              then (
@@ -2176,7 +2270,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                  strategy
                  path
                  file.name;
-               exit 1);
+               raise Config_schema_error);
              if not (List.mem "inventory_hedge" file.capabilities)
              then (
                Logging.critical_f
@@ -2186,7 +2280,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                  strategy
                  c.oc_hedge_exchange
                  c.oc_hedge_symbol;
-               exit 1)))
+               raise Config_schema_error)))
       (get_overlay_controllers ());
     let instance_caps = Hashtbl.create 8 in
     List.iter
@@ -2201,7 +2295,7 @@ let read_config ?(fatal_on_missing = true) () : config =
             o.oi_owner_exchange
             o.oi_owner_symbol
             o.oi_strategy;
-          exit 1
+          raise Config_schema_error
         | Some path ->
           (match Dio_strategies.Strategy_loader.parse_file ~path with
            | Error msg ->
@@ -2213,7 +2307,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                o.oi_owner_symbol
                o.oi_strategy
                msg;
-             exit 1
+             raise Config_schema_error
            | Ok file ->
              if not (String.equal file.name o.oi_strategy)
              then (
@@ -2226,7 +2320,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                  o.oi_strategy
                  path
                  file.name;
-               exit 1);
+               raise Config_schema_error);
              Hashtbl.replace
                instance_caps
                (overlay_instance_key
@@ -2261,7 +2355,7 @@ let read_config ?(fatal_on_missing = true) () : config =
             o.oi_strategy
             o.oi_owner_exchange
             o.oi_owner_symbol;
-          exit 1))
+          raise Config_schema_error))
       (get_overlay_instances ());
     (* Behaviour is known only after the files load, so the shared-perp guards run here. *)
     let instances = get_overlay_instances () in
@@ -2283,7 +2377,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                  would share one net position"
                 s.oi_owner_exchange
                 s.oi_owner_symbol;
-              exit 1))
+              raise Config_schema_error))
           longs)
       shorts;
     List.iter
@@ -2299,7 +2393,7 @@ let read_config ?(fatal_on_missing = true) () : config =
                  would share one net position"
                 s.oi_owner_exchange
                 s.oi_owner_symbol;
-              exit 1))
+              raise Config_schema_error))
           shorts)
       (get_overlay_controllers ());
     let fng_check_threshold =
@@ -2380,6 +2474,16 @@ let read_config ?(fatal_on_missing = true) () : config =
          Logging.critical_f ~section "Cannot read config.json: %s" msg;
          exit 1)
        else default_config ())
+  | Config_schema_error ->
+    (match !last_good_config with
+     | Some config ->
+       note_config_error (Failure "config schema violation; keeping last known good configuration");
+       config
+     | None ->
+       Logging.critical_f
+         ~section
+         "config.json violates the schema; refusing to start";
+       exit 1)
   | exn ->
     (match !last_good_config with
      | Some config ->

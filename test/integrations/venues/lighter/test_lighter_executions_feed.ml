@@ -644,6 +644,31 @@ let test_ambiguous_adoption_is_skipped () =
     (Option.is_some (Lighter.Executions_feed.get_open_order symbol "client_b"))
 ;;
 
+let test_order_attributes_transfer () =
+  let open Lighter.Executions_feed in
+  let module T = Dio_exchange.Exchange_intf.Types in
+  register_order_attributes
+    ~client_order_id:"attr_client"
+    ~post_only:true
+    ~order_type:T.Limit
+    ~time_in_force:T.GTC;
+  (match lookup_order_attributes "attr_client" with
+   | Some (a : order_attributes) ->
+     Alcotest.(check bool) "post_only stored" true a.post_only;
+     Alcotest.(check bool) "order type stored" true (a.order_type = T.Limit);
+     Alcotest.(check bool) "tif stored" true (a.time_in_force = T.GTC)
+   | None -> Alcotest.fail "attributes not registered");
+  transfer_order_attributes ~from_id:"attr_client" ~to_id:"attr_venue";
+  Alcotest.(check bool)
+    "attributes transferred to venue id"
+    true
+    (Option.is_some (lookup_order_attributes "attr_venue"));
+  Alcotest.(check bool)
+    "client id mapping retired"
+    true
+    (Option.is_none (lookup_order_attributes "attr_client"))
+;;
+
 let () =
   Alcotest.run
     "Lighter Executions Feed"
@@ -652,6 +677,10 @@ let () =
         ; Alcotest.test_case "get_open_orders" `Quick test_get_open_orders
         ; Alcotest.test_case "find_order_everywhere" `Quick test_find_order_everywhere
         ; Alcotest.test_case "userref lookup" `Quick test_userref_lookup
+        ; Alcotest.test_case
+            "order attributes transfer"
+            `Quick
+            test_order_attributes_transfer
         ; Alcotest.test_case
             "terminal status removes order"
             `Quick

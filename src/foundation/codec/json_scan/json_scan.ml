@@ -295,27 +295,117 @@ let int_of_span s i j =
 [@@zero_alloc]
 ;;
 
+let hex_digit c =
+  if c >= '0' && c <= '9'
+  then Char.code c - Char.code '0'
+  else if c >= 'a' && c <= 'f'
+  then Char.code c - Char.code 'a' + 10
+  else if c >= 'A' && c <= 'F'
+  then Char.code c - Char.code 'A' + 10
+  else -1
+;;
+
+let parse_hex4 s k j =
+  if k + 4 <= j
+  then (
+    let a = hex_digit s.[k] in
+    let b = hex_digit s.[k + 1] in
+    let c = hex_digit s.[k + 2] in
+    let d = hex_digit s.[k + 3] in
+    if a >= 0 && b >= 0 && c >= 0 && d >= 0
+    then Some ((a lsl 12) lor (b lsl 8) lor (c lsl 4) lor d)
+    else None)
+  else None
+;;
+
+let add_utf8 buf cp =
+  if cp <= 0x7F
+  then Buffer.add_char buf (Char.chr cp)
+  else if cp <= 0x7FF
+  then (
+    Buffer.add_char buf (Char.chr (0xC0 lor (cp lsr 6)));
+    Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F))))
+  else if cp <= 0xFFFF
+  then (
+    Buffer.add_char buf (Char.chr (0xE0 lor (cp lsr 12)));
+    Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+    Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F))))
+  else (
+    Buffer.add_char buf (Char.chr (0xF0 lor (cp lsr 18)));
+    Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 12) land 0x3F)));
+    Buffer.add_char buf (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+    Buffer.add_char buf (Char.chr (0x80 lor (cp land 0x3F))))
+;;
+
 (** Extract a JSON string value from [i, j) (quotes included), unescaping the
-    common backslash escapes. Allocates the result, which is the payload. *)
+    common backslash escapes, including \uXXXX and UTF-16 surrogate pairs.
+    Allocates the result, which is the payload. *)
 let string_of_span s i j =
   if not (value_is_string s i)
   then ""
   else (
     let buf = Buffer.create (max 0 (j - i)) in
+    let limit = j - 1 in
     let rec go k =
-      if k >= j - 1
+      if k >= limit
       then ()
       else (
         match s.[k] with
-        | '\\' when k + 1 < j - 1 ->
+        | '\\' when k + 1 < limit ->
           (match s.[k + 1] with
-           | 'n' -> Buffer.add_char buf '\n'
-           | 't' -> Buffer.add_char buf '\t'
-           | 'r' -> Buffer.add_char buf '\r'
-           | 'b' -> Buffer.add_char buf '\b'
-           | 'f' -> Buffer.add_char buf '\012'
-           | c -> Buffer.add_char buf c);
-          go (k + 2)
+           | 'n' ->
+             Buffer.add_char buf '\n';
+             go (k + 2)
+           | 't' ->
+             Buffer.add_char buf '\t';
+             go (k + 2)
+           | 'r' ->
+             Buffer.add_char buf '\r';
+             go (k + 2)
+           | 'b' ->
+             Buffer.add_char buf '\b';
+             go (k + 2)
+           | 'f' ->
+             Buffer.add_char buf '\012';
+             go (k + 2)
+           | 'u' ->
+             (match parse_hex4 s (k + 2) limit with
+              | None ->
+                add_utf8 buf 0xFFFD;
+                go (k + 2)
+              | Some cp ->
+                if cp >= 0xD800 && cp <= 0xDBFF
+                then (
+                  (* High surrogate: consume a following \uXXXX low surrogate when
+                     present, otherwise emit the replacement character. *)
+                  if
+                    k + 7 < limit
+                    && s.[k + 6] = '\\'
+                    && s.[k + 7] = 'u'
+                  then (
+                    match parse_hex4 s (k + 8) limit with
+                    | Some low when low >= 0xDC00 && low <= 0xDFFF ->
+                      let combined =
+                        0x10000 + (((cp - 0xD800) lsl 10) lor (low - 0xDC00))
+                      in
+                      add_utf8 buf combined;
+                      go (k + 12)
+                    | _ ->
+                      add_utf8 buf 0xFFFD;
+                      go (k + 6))
+                  else (
+                    add_utf8 buf 0xFFFD;
+                    go (k + 6)))
+                else if cp >= 0xDC00 && cp <= 0xDFFF
+                then (
+                  add_utf8 buf 0xFFFD;
+                  go (k + 6))
+                else (
+                  add_utf8 buf cp;
+                  go (k + 6)))
+           | c ->
+             Buffer.add_char buf c;
+             go (k + 2))
         | '"' -> ()
         | c ->
           Buffer.add_char buf c;

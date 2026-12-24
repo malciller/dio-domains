@@ -925,12 +925,36 @@ let rec connect_and_monitor ~on_failure ~on_connected ~on_heartbeat =
                     (Failure "Alpaca Market Data WS received Close frame from server")
                 | _ ->
                   let content = String.trim frame.Websocket.Frame.content in
-                  if content <> ""
-                  then
-                    if not
-                         (is_market_data content
-                          && Concurrency.Parse_worker.submit_frame "alpaca" content)
-                    then handle_message_str ~on_auth_success ~on_auth_error content;
+                  let handle_content () =
+                    if content = ""
+                    then Lwt.return_unit
+                    else if not (is_market_data content)
+                    then (
+                      handle_message_str ~on_auth_success ~on_auth_error content;
+                      Lwt.return_unit)
+                    else
+                      match Concurrency.Parse_worker.try_submit_frame "alpaca" content with
+                      | Queued -> Lwt.return_unit
+                      | Unregistered ->
+                        handle_message_str ~on_auth_success ~on_auth_error content;
+                        Lwt.return_unit
+                      | Full ->
+                        Concurrency.Parse_worker_lwt.await_submit_frame
+                          ~timeout_s:5.0
+                          "alpaca"
+                          content
+                        >|= (function
+                         | Queued -> ()
+                         | Unregistered ->
+                           handle_message_str ~on_auth_success ~on_auth_error content
+                         | Stalled ->
+                           Logging.warn_f
+                             ~section
+                             "Alpaca market-data parse queue stalled for 5.0s: dropping \
+                              quote/trade frame")
+                  in
+                  handle_content ()
+                  >>= fun () ->
                   (match !auth_failure_reason with
                    | Some reason -> Lwt.fail (Failure reason)
                    | None -> Lwt.return_unit)))

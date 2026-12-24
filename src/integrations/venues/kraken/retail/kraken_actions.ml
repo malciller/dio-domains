@@ -29,7 +29,8 @@ let order_budget_s =
     Error_handling.default_retry_config
 ;;
 
-(** Rounds a price to the instrument's configured decimal precision. *)
+(** Truncates a price down to the instrument's configured decimal precision. Rounding
+    to nearest could step onto the wrong side of a limit price. *)
 let truncate_price_to_precision price symbol =
   match Kraken_instruments_feed.get_precision_info symbol with
   | Some (price_precision, qty_precision) ->
@@ -40,15 +41,19 @@ let truncate_price_to_precision price symbol =
       symbol
       price_precision
       qty_precision;
-    (* Round to the absolute precision first, preventing truncation errors. *)
     let multiplier = 10.0 ** float_of_int price_precision in
-    let truncated_price = Float.round (price *. multiplier) /. multiplier in
+    let scaled = price *. multiplier in
+    let eps = Float.max 1e-9 (Float.abs scaled *. 1e-12) in
+    let truncated_price =
+      (if scaled >= 0.0 then Float.floor (scaled +. eps) else Float.ceil (scaled -. eps))
+      /. multiplier
+    in
     (* Reparses to eliminate floating point artifacts. *)
     let formatted_str = Printf.sprintf "%.*f" price_precision truncated_price in
     let clean_price = Float.of_string formatted_str in
     Logging.debug_f
       ~section
-      "Rounded price %.8f -> %s -> %.8f for %s"
+      "Truncated price %.8f -> %s -> %.8f for %s"
       price
       formatted_str
       clean_price
@@ -57,6 +62,30 @@ let truncate_price_to_precision price symbol =
   | None ->
     Logging.warn_f ~section "No price precision info for %s, using original price" symbol;
     price
+;;
+
+(** Replace [secret] with a fixed marker so request bodies can be logged without leaking
+    short-lived auth tokens. *)
+let redact_secret body secret =
+  if String.equal secret ""
+  then body
+  else (
+    let slen = String.length secret in
+    let blen = String.length body in
+    let buf = Buffer.create blen in
+    let rec loop i =
+      if i >= blen
+      then ()
+      else if i + slen <= blen && String.sub body i slen = secret
+      then (
+        Buffer.add_string buf "***";
+        loop (i + slen))
+      else (
+        Buffer.add_char buf body.[i];
+        loop (i + 1))
+    in
+    loop 0;
+    Buffer.contents buf)
 ;;
 
 (** Returns true if the string contains the given substring. Delegates to the centralized
@@ -385,7 +414,7 @@ let place_order
       ();
     let body = Buffer.contents buf in
     if Logging.will_log Logging.DEBUG section
-    then Logging.debug_f ~section "Order body: %s" body;
+    then Logging.debug_f ~section "Order body: %s" (redact_secret body token);
     Kraken_trading_client.send_request_body
       ~body
       ~req_id
@@ -660,12 +689,18 @@ let cancel_orders ~token ?order_ids ?cl_ord_ids ?order_userrefs ?retry_config ()
   in
   Lwt_list.map_p cancel_single individual_cancels
   >|= fun results ->
-  let results =
-    List.filter_map
+  (* A batch cancel must not report success when one target failed: the caller would
+     mark every order cancelled while some remain live at the venue. *)
+  let successes, failures =
+    List.partition_map
       (function
-        | Ok r -> Some r
-        | Error _ -> None)
+        | Ok r -> Left r
+        | Error e -> Right e)
       results
   in
-  if results <> [] then Ok results else Error "Failed to cancel orders"
+  match failures, successes with
+  | [], [] -> Error "Failed to cancel orders"
+  | [], oks -> Ok oks
+  | errs, _ ->
+    Error (Printf.sprintf "Failed to cancel %d order(s): %s" (List.length errs) (String.concat "; " errs))
 ;;

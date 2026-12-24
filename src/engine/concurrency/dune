@@ -21,5 +21,6 @@
   Fill_event_bus
   Oracle_wakeup
   Parse_worker
+  Parse_worker_lwt
   Main_loop_watchdog
   Domain_doorbell))

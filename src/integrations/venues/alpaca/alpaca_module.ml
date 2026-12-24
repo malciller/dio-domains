@@ -457,21 +457,27 @@ module Alpaca_impl = struct
     | Some ids ->
       Lwt_list.map_s Alpaca_rest.cancel_order ids
       >|= fun results ->
-      let succs =
-        List.filter_map
+      let successes, failures =
+        List.partition_map
           (function
-            | Ok r -> Some r
-            | Error _ -> None)
+            | Ok r -> Left r
+            | Error e -> Right e)
           results
-        |> List.concat
       in
       let mapped =
-        List.map
-          (fun (r : Alpaca_types.cancel_order_result) ->
-            { Types.order_id = r.order_id; cl_ord_id = r.cl_ord_id })
-          succs
+        List.concat successes
+        |> List.map (fun (r : Alpaca_types.cancel_order_result) ->
+          { Types.order_id = r.order_id; cl_ord_id = r.cl_ord_id })
       in
-      if mapped <> [] then Ok mapped else Error "Failed to cancel orders"
+      (match failures, mapped with
+       | [], [] -> Error "Failed to cancel orders"
+       | [], oks -> Ok oks
+       | errs, _ ->
+         Error
+           (Printf.sprintf
+              "Failed to cancel %d order(s): %s"
+              (List.length errs)
+              (String.concat "; " errs)))
     | None -> Lwt.return (Error "No order_ids provided for Alpaca cancellation")
   ;;
 
@@ -589,6 +595,8 @@ module Alpaca_impl = struct
         ; venue_time = e.venue_time
         ; is_amended = e.is_amended
         ; cl_ord_id = e.cl_ord_id
+        ; fee = None
+        ; is_maker = None
         })
       events
   ;;
@@ -611,6 +619,8 @@ module Alpaca_impl = struct
            ; venue_time = e.venue_time
            ; is_amended = e.is_amended
            ; cl_ord_id = e.cl_ord_id
+           ; fee = None
+           ; is_maker = None
            })
   ;;
 

@@ -72,6 +72,14 @@ let test_escapes () =
   Alcotest.(check int) "y" 2 (fint s "y")
 ;;
 
+let test_unicode_escapes () =
+  let s = {|{"x":"a\u0041\u00e9\u20ac\ud83d\ude00b","y":1}|} in
+  Alcotest.(check string)
+    "unicode escapes decoded to UTF-8"
+    "aA\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80b"
+    (fstr s "x")
+;;
+
 let test_missing () =
   let s = {|{"a":1}|} in
   let lo, hi = interior s in
@@ -125,6 +133,7 @@ let () =
         ; Alcotest.test_case "deep nesting" `Quick test_deep_nesting
         ; Alcotest.test_case "string metachars" `Quick test_string_metachars
         ; Alcotest.test_case "escapes" `Quick test_escapes
+        ; Alcotest.test_case "unicode escapes" `Quick test_unicode_escapes
         ; Alcotest.test_case "missing" `Quick test_missing
         ; Alcotest.test_case "whitespace" `Quick test_whitespace
         ] )

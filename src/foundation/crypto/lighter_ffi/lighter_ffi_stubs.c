@@ -50,17 +50,14 @@ static sign_cancel_order_fn sign_cancel_order = NULL;
 static sign_modify_order_fn sign_modify_order = NULL;
 static sign_cancel_all_orders_fn sign_cancel_all_orders = NULL;
 
-static void load_symbol(const char *name, void *target) {
+static int load_symbol(const char *name, void *target) {
   void *sym = dlsym(lib, name);
   if (sym == NULL) {
-    char msg[256];
-    snprintf(msg, sizeof(msg), "lighter signer: missing symbol %s", name);
-    caml_failwith(msg);
+    return 0;
   }
   memcpy(target, &sym, sizeof(sym));
+  return 1;
 }
-
-#define LOAD(name, target) load_symbol(name, (void *)&target)
 
 CAMLprim value dio_lighter_load(value vpath) {
   CAMLparam1(vpath);
@@ -72,6 +69,14 @@ CAMLprim value dio_lighter_load(value vpath) {
     const char *err = dlerror();
     caml_failwith(err == NULL ? "lighter signer: dlopen failed" : err);
   }
+  const char *missing = NULL;
+#define LOAD(name, target)                                                     \
+  do {                                                                         \
+    if (!load_symbol(name, (void *)&target)) {                                 \
+      missing = name;                                                          \
+      goto fail_load;                                                          \
+    }                                                                          \
+  } while (0)
   LOAD("Free", free_fn);
   LOAD("CreateClient", create_client);
   LOAD("CheckClient", check_client);
@@ -80,7 +85,24 @@ CAMLprim value dio_lighter_load(value vpath) {
   LOAD("SignCancelOrder", sign_cancel_order);
   LOAD("SignModifyOrder", sign_modify_order);
   LOAD("SignCancelAllOrders", sign_cancel_all_orders);
+#undef LOAD
   CAMLreturn(Val_unit);
+
+fail_load: {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "lighter signer: missing symbol %s", missing);
+    free_fn = NULL;
+    create_client = NULL;
+    check_client = NULL;
+    create_auth_token = NULL;
+    sign_create_order = NULL;
+    sign_cancel_order = NULL;
+    sign_modify_order = NULL;
+    sign_cancel_all_orders = NULL;
+    dlclose(lib);
+    lib = NULL;
+    caml_failwith(msg);
+  }
 }
 
 static void free_maybe(char *p) {

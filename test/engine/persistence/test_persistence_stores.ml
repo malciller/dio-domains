@@ -182,10 +182,93 @@ let test_applied_fill_ids_round_trip () =
      | _ -> false);
   Alcotest.(check bool) "buy id recognised" true (A.has_applied_fill loaded "uuid-buy");
   let many =
-    List.init 400 (fun i -> string_of_int i)
+    List.init (A.max_applied_fill_ids + 100) (fun i -> string_of_int i)
     |> List.fold_left (fun t oid -> A.apply_buy_fill t ~price:1.0 ~qty:1.0 ~oid) A.default
   in
-  Alcotest.(check int) "id list stays bounded" 256 (List.length many.A.applied_fill_ids)
+  Alcotest.(check int)
+    "id list stays bounded"
+    A.max_applied_fill_ids
+    (List.length many.A.applied_fill_ids)
+;;
+
+let test_overlay_entry_fee_amortized () =
+  let module O = Dio_persistence.Overlay_state_store in
+  let check name expected actual = Alcotest.(check (float 1e-12)) name expected actual in
+  let st = O.record_entry_fill O.default ~qty:2.0 ~fee:2.0 ~kind:"carry:entry" ~ts:1.0 in
+  check "entry fee carried" 2.0 st.O.entry_fee_total;
+  let share = O.entry_fee_for_close st ~qty:1.0 in
+  check "half the position carries half the entry fee" 1.0 share;
+  let closed =
+    O.record_close_fill
+      st
+      ~price:90.0
+      ~qty:1.0
+      ~realized:9.0
+      ~fee:0.9
+      ~entry_fee:share
+      ~kind:"carry:recycle:close|ro"
+      ~ts:2.0
+  in
+  check "remaining entry fee" 1.0 closed.O.entry_fee_total;
+  check "remaining entry qty" 1.0 closed.O.entry_fee_qty;
+  let round_tripped = O.of_json (O.to_json closed) in
+  check "entry fee persists" 1.0 round_tripped.O.entry_fee_total;
+  check "entry fee qty persists" 1.0 round_tripped.O.entry_fee_qty;
+  let flat =
+    O.record_close_fill
+      closed
+      ~price:90.0
+      ~qty:1.0
+      ~realized:9.0
+      ~fee:0.9
+      ~entry_fee:(O.entry_fee_for_close closed ~qty:1.0)
+      ~kind:"carry:recycle:close|ro"
+      ~ts:3.0
+  in
+  check "flat clears entry fee" 0.0 flat.O.entry_fee_total
+;;
+
+let test_persistence_versions_monotonic () =
+  with_hermetic_dir (fun dir ->
+    let module P = Dio_persistence.Persistence_orchestrator in
+    let orch =
+      P.create
+        ~filename:"version_state.json"
+        ~parse:(fun tree ->
+          let open Yojson.Basic.Util in
+          try tree |> to_assoc |> List.map (fun (k, v) -> k, to_int v) with
+          | _ -> [])
+        ~serialize:(fun v -> `Int v)
+    in
+    let key = "counter" in
+    P.put orch ~key 0;
+    let threads = 4 in
+    let per_thread = 25 in
+    let worker () =
+      for _ = 1 to per_thread do
+        ignore
+          (P.update_async orch ~key (fun current ->
+             let v = Option.value current ~default:0 + 1 in
+             v, v))
+      done
+    in
+    let workers = List.init threads (fun _ -> Thread.create worker ()) in
+    List.iter Thread.join workers;
+    P.flush_all ();
+    Alcotest.(check int)
+      "flush persists every increment"
+      (threads * per_thread)
+      (Option.value (P.load orch ~key) ~default:(-1));
+    let path = Filename.concat dir "version_state.json" in
+    let ic = open_in_bin path in
+    let content = really_input_string ic (in_channel_length ic) in
+    close_in_noerr ic;
+    let json = Yojson.Basic.from_string content in
+    let disk =
+      try Yojson.Basic.Util.(json |> member key |> to_int) with
+      | _ -> -1
+    in
+    Alcotest.(check int) "on-disk value is the highest version" (threads * per_thread) disk)
 ;;
 
 let test_reconcile_lots () =
@@ -294,6 +377,8 @@ let test_accumulation_round_trip () =
       ; last_sell_fill_qty = None
       ; buy_lots = [ 100.0, 0.5; 99.0, 0.25 ]
       ; applied_fill_ids = []
+      ; fill_progress = []
+      ; last_fill_ts = None
       }
     in
     A.save ~key t;
@@ -535,6 +620,9 @@ let () =
         ; "ladder lots one cycle per buy", `Quick, test_ladder_queue_one_cycle_per_buy
         ; "partial sell keeps the lot", `Quick, test_partial_sell_keeps_lot
         ; "applied fill ids round trip", `Quick, test_applied_fill_ids_round_trip
+        ; ( "overlay entry fee amortized"
+          , `Quick
+          , test_overlay_entry_fee_amortized )
         ; "reconcile lots", `Quick, test_reconcile_lots
         ; "lots survive serialization", `Quick, test_lots_survive_serialization
         ; "credit_profit persists and adds", `Quick, test_credit_profit_persists_and_adds
@@ -545,6 +633,9 @@ let () =
         ; ( "async save never regresses reads"
           , `Quick
           , test_async_save_never_regresses_reads )
+        ; ( "persistence versions monotonic"
+          , `Quick
+          , test_persistence_versions_monotonic )
         ] )
     ; ( "corruption"
       , [ ( "hand-edited double document salvaged"

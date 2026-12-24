@@ -776,47 +776,58 @@ let start_trade_updates_ws () =
   let send_json conn json =
     Ws_lwt.write conn (Websocket.Frame.create ~content:(Yojson.Safe.to_string json) ())
   in
+  let handle_json conn content =
+    match Yojson.Safe.from_string content with
+    | exception _ -> Lwt.return_unit
+    | json ->
+      let open Yojson.Safe.Util in
+      (match member "stream" json |> to_string_option with
+       | Some "authorization" ->
+         (match member "data" json |> member "status" |> to_string_option with
+          | Some "authorized" ->
+            Logging.info_f
+              ~section
+              "Alpaca trading WS authorized; listening for order updates";
+            send_json
+              conn
+              (`Assoc
+                [ "action", `String "listen"
+                ; "data", `Assoc [ "streams", `List [ `String "trade_updates" ] ]
+                ])
+          | Some status ->
+            Logging.warn_f ~section "Alpaca trading WS authorization failed: %s" status;
+            Lwt.return_unit
+          | None -> Lwt.return_unit)
+       | Some "trade_updates" ->
+         (try apply_trade_update (member "data" json) with
+          | exn ->
+            Logging.warn_f
+              ~section
+              "Alpaca trading WS event failed: %s"
+              (Printexc.to_string exn));
+         Lwt.return_unit
+       | _ -> Lwt.return_unit)
+  in
   let handle conn content =
     let content = String.trim content in
     if String.equal content ""
     then Lwt.return_unit
-    else if (* Trade updates are the hot path: hand the raw frame to a parse domain before
-               the Yojson parse. Authorization/control frames keep the inline path; a full
-               worker queue falls through to it too. *)
-            String.starts_with ~prefix:"{\"stream\":\"trade_updates\"" content
-            && Concurrency.Parse_worker.submit "alpaca_ws" content
-    then Lwt.return_unit
-    else (
-      match Yojson.Safe.from_string content with
-      | exception _ -> Lwt.return_unit
-      | json ->
-        let open Yojson.Safe.Util in
-        (match member "stream" json |> to_string_option with
-         | Some "authorization" ->
-           (match member "data" json |> member "status" |> to_string_option with
-            | Some "authorized" ->
-              Logging.info_f
-                ~section
-                "Alpaca trading WS authorized; listening for order updates";
-              send_json
-                conn
-                (`Assoc
-                  [ "action", `String "listen"
-                  ; "data", `Assoc [ "streams", `List [ `String "trade_updates" ] ]
-                  ])
-            | Some status ->
-              Logging.warn_f ~section "Alpaca trading WS authorization failed: %s" status;
-              Lwt.return_unit
-            | None -> Lwt.return_unit)
-         | Some "trade_updates" ->
-           (try apply_trade_update (member "data" json) with
-            | exn ->
-              Logging.warn_f
-                ~section
-                "Alpaca trading WS event failed: %s"
-                (Printexc.to_string exn));
-           Lwt.return_unit
-         | _ -> Lwt.return_unit))
+    else if String.starts_with ~prefix:"{\"stream\":\"trade_updates\"" content
+    then
+      match Concurrency.Parse_worker.try_submit "alpaca_ws" content with
+      | Queued -> Lwt.return_unit
+      | Unregistered -> handle_json conn content
+      | Full ->
+        Concurrency.Parse_worker_lwt.await_submit ~timeout_s:5.0 "alpaca_ws" content
+        >>= (function
+         | Queued -> Lwt.return_unit
+         | Unregistered -> handle_json conn content
+         | Stalled ->
+           Logging.error_f
+             ~section
+             "Alpaca trade-update parse queue stalled for 5.0s: reconnecting";
+           Lwt.fail (Failure "Alpaca trade-update parse queue stalled"))
+    else handle_json conn content
   in
   let connection () =
     let ctx = Ws_lwt.resolve_ctx () in
@@ -966,64 +977,93 @@ let consume_event_stream ~on_heartbeat ~generation body =
   let stream = Cohttp_lwt.Body.to_stream body in
   let line_buf = Buffer.create 1024 in
   let data_buf = Buffer.create 512 in
-  let dispatch () =
-    let raw = String.trim (Buffer.contents data_buf) in
-    Buffer.clear data_buf;
-    if raw <> ""
-    then
-      if not (Concurrency.Parse_worker.submit "alpaca_trade" raw)
-      then (
-        match Yojson.Safe.from_string raw with
-        | json -> handle_trade_update json
-        | exception exn ->
-          Logging.error_f
-            ~section
-            "Failed to parse Alpaca trade event: %s (payload: %s)"
-            (Printexc.to_string exn)
-            raw)
+  let parse_inline raw =
+    match Yojson.Safe.from_string raw with
+    | json -> handle_trade_update json
+    | exception exn ->
+      Logging.error_f
+        ~section
+        "Failed to parse Alpaca trade event: %s (payload: %s)"
+        (Printexc.to_string exn)
+        raw
+  in
+  let dispatch_async raw =
+    match Concurrency.Parse_worker.try_submit "alpaca_trade" raw with
+    | Queued -> Lwt.return_unit
+    | Unregistered ->
+      parse_inline raw;
+      Lwt.return_unit
+    | Full ->
+      Concurrency.Parse_worker_lwt.await_submit ~timeout_s:5.0 "alpaca_trade" raw
+      >>= (function
+       | Queued -> Lwt.return_unit
+       | Unregistered ->
+         parse_inline raw;
+         Lwt.return_unit
+       | Stalled ->
+         Logging.error_f
+           ~section
+           "Alpaca trade-event parse queue stalled for 5.0s: reconnecting";
+         Lwt.fail (Failure "Alpaca trade-event parse queue stalled"))
   in
   let handle_line line =
     last_activity := Unix.gettimeofday ();
     on_heartbeat ();
     if String.equal line ""
-    then dispatch ()
-    else if Char.equal line.[0] ':'
-    then () (* comment / heartbeat *)
-    else if starts_with ~prefix:"data:" line
     then (
-      let payload = String.sub line 5 (String.length line - 5) in
-      let payload =
-        if String.length payload > 0 && Char.equal payload.[0] ' '
-        then String.sub payload 1 (String.length payload - 1)
-        else payload
-      in
-      if Buffer.length data_buf > 0 then Buffer.add_char data_buf '\n';
-      Buffer.add_string data_buf payload)
-    else () (* event:/id:/retry: read from the JSON body *)
+      let raw = String.trim (Buffer.contents data_buf) in
+      Buffer.clear data_buf;
+      if String.equal raw ""
+      then `Sync
+      else
+        match Concurrency.Parse_worker.try_submit "alpaca_trade" raw with
+        | Queued -> `Sync
+        | Unregistered ->
+          parse_inline raw;
+          `Sync
+        | Full -> `Await (dispatch_async raw))
+    else (
+      (if Char.equal line.[0] ':'
+       then () (* comment / heartbeat *)
+       else if starts_with ~prefix:"data:" line
+       then (
+         let payload = String.sub line 5 (String.length line - 5) in
+         let payload =
+           if String.length payload > 0 && Char.equal payload.[0] ' '
+           then String.sub payload 1 (String.length payload - 1)
+           else payload
+         in
+         if Buffer.length data_buf > 0 then Buffer.add_char data_buf '\n';
+         Buffer.add_string data_buf payload)
+       else () (* event:/id:/retry: read from the JSON body *));
+      `Sync)
   in
   let rec scan chunk i start =
     let len = String.length chunk in
     if i >= len
-    then (if start < len then Buffer.add_substring line_buf chunk start (len - start))
+    then (
+      if start < len then Buffer.add_substring line_buf chunk start (len - start);
+      Lwt.return_unit)
     else if Char.equal chunk.[i] '\n'
     then (
       Buffer.add_substring line_buf chunk start (i - start);
       let line = strip_trailing_cr (Buffer.contents line_buf) in
       Buffer.clear line_buf;
-      handle_line line;
-      scan chunk (i + 1) (i + 1))
+      match handle_line line with
+      | `Sync -> scan chunk (i + 1) (i + 1)
+      | `Await p -> p >>= fun () -> scan chunk (i + 1) (i + 1))
     else scan chunk (i + 1) start
   in
-  (* Chained [Lwt_stream.get] retains one Lwt node per chunk; [consume_stream] spawns each
-     iteration instead. *)
-  Concurrency.Lwt_util.consume_stream
+  Concurrency.Lwt_util.consume_stream_s
     (fun chunk ->
-      if Atomic.get stream_generation <> generation then raise Stream_superseded;
-      scan chunk 0 0)
+      if Atomic.get stream_generation <> generation
+      then Lwt.fail Stream_superseded
+      else scan chunk 0 0)
     stream
   >>= fun () ->
-  dispatch ();
-  Lwt.return_unit
+  let raw = String.trim (Buffer.contents data_buf) in
+  Buffer.clear data_buf;
+  if String.equal raw "" then Lwt.return_unit else dispatch_async raw
 ;;
 
 (** Opens the Events API SSE stream and consumes it until EOF. Supervised-feed contract:

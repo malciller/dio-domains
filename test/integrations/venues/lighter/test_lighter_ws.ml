@@ -225,6 +225,49 @@ let test_echoed_id_ack_consumes_frame () =
   | _ -> Alcotest.fail "expected one reply"
 ;;
 
+let test_echo_id_mismatch_does_not_consume_frame () =
+  Lighter.Ws.remember_pending_ack [ "frame_a" ];
+  let replies =
+    Lighter.Ws.parse_tx_ack
+      (Yojson.Safe.from_string
+         {|{"type":"jsonapi/sendtx","data":[{"id":"other","code":200}]}|})
+    |> Lighter.Ws.attribute_ack_ids
+  in
+  Alcotest.(check string)
+    "mismatched echo id left untouched"
+    "other"
+    (List.hd replies).Lighter.Ws.reply_id;
+  (* The mismatched frame must not consume the oldest pending frame. *)
+  let next =
+    Lighter.Ws.parse_tx_ack
+      (Yojson.Safe.from_string
+         {|{"type":"jsonapi/sendtxbatch","data":{"codes":[200],"messages":[""]}}|})
+    |> Lighter.Ws.attribute_ack_ids
+  in
+  match next with
+  | [ r ] -> Alcotest.(check string) "oldest frame still attributed" "frame_a" r.Lighter.Ws.reply_id
+  | _ -> Alcotest.fail "expected one reply"
+;;
+
+let test_cancel_verdict_wakes_waiter () =
+  Lighter.Ws.mark_ws_tx_verdict "9:cancel";
+  let wait = Lighter.Ws.await_ws_tx_verdict ~timeout_s:1.0 "9:cancel" in
+  let reply : Lighter.Ws.tx_reply =
+    { reply_id = "9:cancel"
+    ; reply_code = 21107
+    ; reply_message = "cancel rejected"
+    }
+  in
+  Lighter.Ws.apply_tx_reply reply;
+  match Lwt_main.run wait with
+  | Ok _ -> Alcotest.fail "rejected cancel verdict reported success"
+  | Error msg ->
+    Alcotest.(check bool)
+      "rejection carries the venue code"
+      true
+      (String.contains msg '2')
+;;
+
 let test_batch_ack_without_ids_is_unattributed () =
   (* Nothing remembered: a positional verdict must not invent an id. *)
   let replies =
@@ -420,6 +463,14 @@ let () =
             "echoed id ack consumes frame"
             `Quick
             test_echoed_id_ack_consumes_frame
+        ; Alcotest.test_case
+            "mismatched echoed id does not consume frame"
+            `Quick
+            test_echo_id_mismatch_does_not_consume_frame
+        ; Alcotest.test_case
+            "cancel verdict wakes waiter"
+            `Quick
+            test_cancel_verdict_wakes_waiter
         ; Alcotest.test_case
             "rejected batch placement retires order"
             `Quick

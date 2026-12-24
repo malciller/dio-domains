@@ -144,10 +144,6 @@ let replace_levels ~key ~(old : t) ~(new_ : t) =
   save_async ~key (sort_levels (List.rev_append new_ remaining))
 ;;
 
-let save_async ~key t =
-  Persistence_orchestrator.put_async orchestrator ~key (sort_levels t)
-;;
-
 (* -- Legacy migration ----------------------------------------------------- *)
 
 (** Import the legacy entry's "sell_levels" field under a full strategy key when exactly

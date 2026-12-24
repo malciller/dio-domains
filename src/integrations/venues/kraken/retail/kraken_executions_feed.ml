@@ -131,6 +131,7 @@ type execution_event =
   ; last_qty : float option
   ; last_price : float option
   ; fee : float option
+  ; is_maker : bool option
   ; trade_id : int64 option
   ; order_userref : int option
   ; cl_ord_id : string option
@@ -1135,6 +1136,18 @@ let parse_execution_event json =
            with
            | _ -> None)
       in
+      let is_maker =
+        match member "maker" json with
+        | `Bool b -> Some b
+        | _ ->
+          (match member "liquidity" json with
+           | `String s ->
+             (match String.lowercase_ascii s with
+              | "maker" -> Some true
+              | "taker" -> Some false
+              | _ -> None)
+           | _ -> None)
+      in
       let trade_id = parse_int64_opt json "trade_id" in
       let order_userref =
         match parse_int_opt json "order_userref" with
@@ -1193,6 +1206,7 @@ let parse_execution_event json =
         ; last_qty
         ; last_price
         ; fee
+        ; is_maker
         ; trade_id
         ; order_userref
         ; cl_ord_id

@@ -11,17 +11,18 @@
       Lwt fibers.
     - Run a memory reporter at 600s intervals in the main Lwt scheduler.
 
-    Shutdown: SIGINT/SIGTERM starts graceful shutdown (liquidate Hyperliquid hedge
-    positions, tear down feeds/domains) with forced exit after a 3s timeout;
-    SIGSEGV/SIGABRT/SIGBUS/SIGFPE handlers capture crash diagnostics. The process blocks
-    on a shutdown condition variable. *)
+    Shutdown: SIGINT/SIGTERM sets the shutdown flag; the main loop polls it and then stops
+    local processing and flushes state without cancelling live exchange orders (working
+    orders and hedges stay in place and are reconciled on restart), with forced exit after
+    a 3s timeout. SIGSEGV/SIGABRT/SIGBUS/SIGFPE handlers record the signal for the main
+    loop to log crash diagnostics on shutdown. *)
 
 open Lwt.Infix
 
 (* OxCaml marks [Sys.set_signal] as [unsafe_multidomain]. Handlers are installed once from
-   the main domain and touch only atomics, Lwt state, and logging; they close over
-   process-wide state and are not [portable], so [Sys.Safe.set_signal] cannot express
-   them. Acknowledged rather than rewritten. *)
+   the main domain and touch only atomics and logging; they close over process-wide state
+   and are not [portable], so [Sys.Safe.set_signal] cannot express them. Acknowledged
+   rather than rewritten. *)
 [@@@alert "-unsafe_multidomain"]
 
 (* Capital-oracle runtime; explicit alias avoids opening the whole Dio_oracle namespace. *)
@@ -67,57 +68,22 @@ let () =
 (** Atomic flag set to true when a graceful shutdown has been requested. *)
 let shutdown_requested = Atomic.make false
 
-let shutdown_condition = Lwt_condition.create ()
-
 (** Atomic flag for forced exit on a second SIGINT. *)
 let force_exit_requested = Atomic.make false
 
 (** Tracks fatal signal number. None until a fatal signal (SIGSEGV, etc.) is received. *)
 let fatal_signal_received = Atomic.make None
 
-(** Install SIGINT/SIGTERM handlers for graceful and forced shutdown sequences. *)
+(** Install SIGINT/SIGTERM handlers for graceful and forced shutdown sequences. Handlers
+    only set atomics: no logging, Lwt, mutexes or [exit] in signal context. The main loop
+    logs and acts on the flags. *)
 let setup_signal_handlers () =
-  let handle_force_exit _signum =
-    Logging.critical
-      ~section:"main"
-      "Force exit signal received - terminating immediately";
-    exit 1
+  let handle_shutdown _signum =
+    if not (Atomic.compare_and_set shutdown_requested false true)
+    then Atomic.set force_exit_requested true
   in
-  let handle_graceful_shutdown _signum =
-    if not (Atomic.get shutdown_requested)
-    then (
-      Atomic.set shutdown_requested true;
-      Logging.warn
-        ~section:"main"
-        "Shutdown signal received, initiating pre-flight cleanup...";
-      (* Replace handler so subsequent SIGINT triggers immediate exit. *)
-      Runtime_compat.set_signal Sys.sigint (Sys.Signal_handle handle_force_exit);
-      Lwt.async (fun () ->
-        (* Hedged positions stay open across shutdown: the carry overlay reconciles them
-           on restart, and unwinding here would unhedge the spot inventory while down. *)
-        (* Propagate shutdown signal to order executor and trading client. *)
-        Dio_engine.Order_executor.signal_shutdown ();
-        Kraken.Kraken_trading_client.signal_shutdown ();
-        (* Terminate all supervised asset-processing domains. *)
-        Dio_engine.Domain_spawner.stop_all_domains ();
-        (* Tear down all supervised websocket connections. *)
-        Supervisor.stop_all ();
-        (* Broadcast shutdown condition to unblock the main Lwt loop. *)
-        Lwt_condition.broadcast shutdown_condition ();
-        Logging.info
-          ~section:"main"
-          "Shutdown cleanup initiated, force exit available with second Ctrl+C...";
-        Lwt.return_unit))
-    else if not (Atomic.get force_exit_requested)
-    then (
-      Atomic.set force_exit_requested true;
-      Logging.critical
-        ~section:"main"
-        "Second shutdown signal received - forcing immediate exit";
-      exit 1)
-  in
-  Runtime_compat.set_signal Sys.sigint (Sys.Signal_handle handle_graceful_shutdown);
-  Runtime_compat.set_signal Sys.sigterm (Sys.Signal_handle handle_graceful_shutdown)
+  Runtime_compat.set_signal Sys.sigint (Sys.Signal_handle handle_shutdown);
+  Runtime_compat.set_signal Sys.sigterm (Sys.Signal_handle handle_shutdown)
 ;;
 
 (* Force module initialization to trigger exchange-implementation side-effect
@@ -129,64 +95,29 @@ let () = ignore Alpaca.Module.Alpaca_impl.name
 
 (** Register handlers for fatal signals (SIGSEGV, SIGABRT, SIGBUS, SIGFPE) to capture
     diagnostics before exit. *)
+let signal_name_of_number signum =
+  if signum = Sys.sigsegv
+  then "SIGSEGV (segmentation fault)"
+  else if signum = Sys.sigabrt
+  then "SIGABRT (abort)"
+  else if signum = Sys.sigbus
+  then "SIGBUS (bus error)"
+  else if signum = Sys.sigfpe
+  then "SIGFPE (floating point exception)"
+  else Printf.sprintf "signal %d" signum
+;;
+
 let setup_fatal_signal_handlers () =
   let handle_fatal_signal signum =
-    let signal_name =
-      match signum with
-      | 11 -> "SIGSEGV (segmentation fault)"
-      | 6 -> "SIGABRT (abort)"
-      | 7 -> "SIGBUS (bus error)"
-      | 10 ->
-        "SIGBUS/SIGUSR1 (bus error or user signal)"
-        (* Signal 10 maps to SIGBUS or SIGUSR1 depending on platform. *)
-      | 8 -> "SIGFPE (floating point exception)"
-      | _ -> Printf.sprintf "signal %d" signum
-    in
-    (* Emit diagnostic snapshot: signal identity, heap stats, and backtrace. *)
-    let backtrace = Printexc.get_backtrace () in
-    let gc_stats = Gc.stat () in
-    Logging.critical_f ~section:"main" "=== FATAL SIGNAL DIAGNOSTICS ===";
-    Logging.critical_f ~section:"main" "Signal: %s (signal number: %d)" signal_name signum;
-    Logging.critical_f
-      ~section:"main"
-      "Memory: heap=%dMB live=%dMB free=%dMB fragments=%d compactions=%d"
-      (gc_stats.heap_words * (Sys.word_size / 8) / 1048576)
-      (gc_stats.live_words * (Sys.word_size / 8) / 1048576)
-      ((gc_stats.heap_words - gc_stats.live_words) * (Sys.word_size / 8) / 1048576)
-      gc_stats.fragments
-      gc_stats.compactions;
-    Logging.critical_f ~section:"main" "Backtrace:\n%s" backtrace;
-    Logging.critical_f ~section:"main" "=== END DIAGNOSTICS ===";
-    Logging.critical_f
-      ~section:"main"
-      "Fatal signal received: %s - attempting emergency shutdown"
-      signal_name;
-    (* Record the fatal signal number for the main loop to consult at exit. *)
+    (* Record only; the main loop emits diagnostics and performs shutdown cleanup on the
+       main thread. No logging or allocation in the handler itself. *)
     Atomic.set fatal_signal_received (Some signum);
-    (* Attempt emergency shutdown: signal components and broadcast condition. *)
-    if not (Atomic.get shutdown_requested)
-    then (
-      Atomic.set shutdown_requested true;
-      (* Minimal synchronous cleanup: signal shutdown, stop domains, stop supervisors. *)
-      Dio_engine.Order_executor.signal_shutdown ();
-      Dio_engine.Domain_spawner.stop_all_domains ();
-      Supervisor.stop_all ();
-      Lwt_condition.broadcast shutdown_condition ();
-      Logging.critical ~section:"main" "Emergency shutdown initiated");
-    (* Brief delay to allow pending cleanup writes to flush. *)
-    Thread.delay 0.1;
-    Logging.critical_f
-      ~section:"main"
-      "Process terminating due to fatal signal: %s"
-      signal_name;
-    (* Return without exit; main loop will detect fatal_signal_received and terminate. *)
-    ()
+    Atomic.set shutdown_requested true
   in
-  (* Register handlers for fatal signals using raw signal numbers (not defined in Sys). *)
   List.iter
     (fun signal ->
       Runtime_compat.set_signal signal (Sys.Signal_handle handle_fatal_signal))
-    [ 11; 6; 7; 8; 10 ]
+    [ Sys.sigsegv; Sys.sigabrt; Sys.sigbus; Sys.sigfpe ]
 ;;
 
 (** Override Lwt.async_exception_hook to log unhandled async exceptions without
@@ -586,14 +517,13 @@ let () =
     (* Start Discord fill notifier as a background fiber. *)
     init_discord_notifier ();
     Logging.info ~section:"main" "Trading engine ready, waiting for shutdown signal...";
-    (* Enter main Lwt loop: run dashboard UDS server and block on shutdown condition.
-       The flag is rechecked before waiting: a SIGINT/SIGTERM that landed after the
-       handlers were installed but before this wait would have broadcast to no waiter and
-       be lost, leaving the engine running after an acknowledged shutdown. *)
-    let wait_for_shutdown () =
+    (* Enter main Lwt loop: run dashboard UDS server and poll the shutdown flag. Polling
+       keeps signal handlers free of Lwt/blocking work and cannot lose a signal that
+       arrived between handler installation and entering the wait. *)
+    let rec wait_for_shutdown () =
       if Atomic.get shutdown_requested
       then Lwt.return_unit
-      else Lwt_condition.wait shutdown_condition
+      else Lwt_unix.sleep 0.1 >>= wait_for_shutdown
     in
     (try Lwt_main.run (wait_for_shutdown ()) with
      | e ->
@@ -606,7 +536,40 @@ let () =
        exit 1);
     (* Remove dashboard UDS socket file. *)
     Dio_dashboard.Dashboard_server.shutdown ();
+    (match Atomic.get fatal_signal_received with
+     | Some signal_num ->
+       let backtrace = Printexc.get_backtrace () in
+       let gc_stats = Gc.stat () in
+       Logging.critical_f ~section:"main" "=== FATAL SIGNAL DIAGNOSTICS ===";
+       Logging.critical_f
+         ~section:"main"
+         "Signal: %s (signal number: %d)"
+         (signal_name_of_number signal_num)
+         signal_num;
+       Logging.critical_f
+         ~section:"main"
+         "Memory: heap=%dMB live=%dMB free=%dMB fragments=%d compactions=%d"
+         (gc_stats.heap_words * (Sys.word_size / 8) / 1048576)
+         (gc_stats.live_words * (Sys.word_size / 8) / 1048576)
+         ((gc_stats.heap_words - gc_stats.live_words) * (Sys.word_size / 8) / 1048576)
+         gc_stats.fragments
+         gc_stats.compactions;
+       Logging.critical_f ~section:"main" "Backtrace:\n%s" backtrace;
+       Logging.critical_f ~section:"main" "=== END DIAGNOSTICS ==="
+     | None ->
+       if Atomic.get force_exit_requested
+       then
+         Logging.warn
+           ~section:"main"
+           "Second shutdown signal received - continuing bounded cleanup");
     Logging.info ~section:"main" "Shutdown signal received, shutting down...";
+    (* Hedged positions and working orders stay in place across shutdown; the strategy
+       reconciles them on restart. This path only stops local processing and flushes
+       state, never cancels exchange orders. *)
+    Dio_engine.Order_executor.signal_shutdown ();
+    Kraken.Kraken_trading_client.signal_shutdown ();
+    Dio_engine.Domain_spawner.stop_all_domains ();
+    Supervisor.stop_all ();
     (* Start force-exit timer: terminate process after 3 seconds. *)
     let shutdown_start = Unix.gettimeofday () in
     let force_exit_timeout = 3.0 in

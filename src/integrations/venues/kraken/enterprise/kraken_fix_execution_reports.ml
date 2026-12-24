@@ -11,6 +11,8 @@
 
 let section = "kraken_fix_executions"
 
+open Lwt.Infix
+
 open Kraken_fix_codec
 
 (** [150 ExecType]. Drives lifecycle handling in the feed; [39 OrdStatus] carries the
@@ -99,6 +101,7 @@ let event_of_frame frame =
       ; last_qty = field_float frame 32
       ; last_price = field_float frame 31
       ; fee = field_float frame 137
+      ; is_maker = None
       ; trade_id =
           (match Option.bind (field frame 1003) Int64.of_string_opt with
            | Some id -> Some id
@@ -134,9 +137,22 @@ let handle_report raw =
 let () = Concurrency.Parse_worker.register "kraken_fix" handle_report
 
 (** Entry point from the session's read loop: copies the frame out of the session buffer
-    and hands it to the parse worker, falling back to an inline apply when the worker
-    queue is full so a fill is never dropped. *)
+    and queues it on the parse worker. Never decodes inline while the worker is running;
+    a full queue awaits capacity (socket backpressure) and a stalled queue fails the
+    session so reconnect/resend recovers the report. *)
 let ingest frame =
   let raw = span_string frame 0 (view_length frame) in
-  if not (Concurrency.Parse_worker.submit "kraken_fix" raw) then handle_report raw
+  match Concurrency.Parse_worker.try_submit "kraken_fix" raw with
+  | Queued -> Lwt.return_unit
+  | Unregistered ->
+    handle_report raw;
+    Lwt.return_unit
+  | Full ->
+    Concurrency.Parse_worker_lwt.await_submit ~timeout_s:5.0 "kraken_fix" raw
+    >>= (function
+     | Queued -> Lwt.return_unit
+     | Unregistered ->
+       handle_report raw;
+       Lwt.return_unit
+     | Stalled -> Lwt.fail (Failure "Kraken FIX execution-report parse queue stalled"))
 ;;

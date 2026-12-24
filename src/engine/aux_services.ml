@@ -286,6 +286,7 @@ type controller_input =
   ; stress_price : float
   ; position_margin : float
   ; account_margin : float
+  ; quote_free : float
   }
 
 type controller_reservation =
@@ -298,6 +299,8 @@ type controller_reservation =
   ; mutable ctl_input : controller_input
   ; mutable ctl_gen : float * float
   ; mutable ctl_ready : bool
+  ; ctl_version : int Atomic.t
+  ; ctl_compute_mutex : Mutex.t
   ; ctl_share : float Atomic.t
   }
 
@@ -378,10 +381,7 @@ let controller_sells_uncached r (i : controller_input) =
 
 let share_of_input r (i : controller_input) =
   let sells_top, sells_stress = controller_sells r i in
-  let free =
-    try r.ctl_quote_free () with
-    | _ -> nan
-  in
+  let free = i.quote_free in
   let req = requirement_of_input i ~sells_top ~sells_stress in
   let publish_zero () =
     Overlay_reserve.update_diag
@@ -435,6 +435,15 @@ let share_of_input r (i : controller_input) =
     else own_share)
 ;;
 
+(** Serialize cache-array access: [publish_controller] may compute inline while the
+    reserve domain is recomputing another/older snapshot for the same controller. *)
+let compute_controller_share r input =
+  Mutex.lock r.ctl_compute_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock r.ctl_compute_mutex)
+    (fun () -> share_of_input r input)
+;;
+
 (** Publish the controller's inputs and return its share. The first call computes inline
     so the first cycle after a restart does not size against a zero reserve; every later
     cycle reads the atomic unless an input moved. *)
@@ -459,8 +468,14 @@ let publish_controller
   =
   let i = r.ctl_input in
   let first = not r.ctl_ready in
+  let quote_free =
+    try r.ctl_quote_free () with
+    | _ -> nan
+  in
   (* A balance can move on a clearinghouse snapshot that leaves every published field
-     alone, so the store generations count as inputs too. *)
+     alone, so the store generations count as inputs too. Quote free is sampled directly
+     because fills/withdrawals can change it without touching the position/margin
+     generations. *)
   let gen = generations ~exchange:r.ctl_exchange in
   let changed =
     first
@@ -481,38 +496,67 @@ let publish_controller
           && same_float i.p_top_guess p_top_guess
           && same_float i.stress_price stress_price
           && same_float i.position_margin position_margin
-          && same_float i.account_margin account_margin)
+          && same_float i.account_margin account_margin
+          && same_float i.quote_free quote_free)
   in
-  if changed
+  let version =
+    if changed
+    then (
+      Mutex.lock reserve_mutex;
+      r.ctl_input
+      <- { target_qty
+         ; target_entry
+         ; target_mark
+         ; maintenance
+         ; max_qty
+         ; leverage
+         ; min_liq_mult
+         ; anchor
+         ; max_trail_pct
+         ; next_add
+         ; rungs
+         ; add_growth
+         ; p_top_guess
+         ; stress_price
+         ; position_margin
+         ; account_margin
+         ; quote_free
+         };
+      r.ctl_gen <- gen;
+      r.ctl_ready <- true;
+      let v = Atomic.fetch_and_add r.ctl_version 1 + 1 in
+      Atomic.incr reserve_epoch;
+      Condition.signal reserve_wake;
+      Mutex.unlock reserve_mutex;
+      v)
+    else Atomic.get r.ctl_version
+  in
+  if first || changed
   then (
-    Mutex.lock reserve_mutex;
-    r.ctl_input
-    <- { target_qty
-       ; target_entry
-       ; target_mark
-       ; maintenance
-       ; max_qty
-       ; leverage
-       ; min_liq_mult
-       ; anchor
-       ; max_trail_pct
-       ; next_add
-       ; rungs
-       ; add_growth
-       ; p_top_guess
-       ; stress_price
-       ; position_margin
-       ; account_margin
-       };
-    r.ctl_gen <- gen;
-    r.ctl_ready <- true;
-    Atomic.incr reserve_epoch;
-    Condition.signal reserve_wake;
-    Mutex.unlock reserve_mutex);
-  if first
-  then (
-    let share = share_of_input r r.ctl_input in
-    Atomic.set r.ctl_share share;
+    (* Return a share computed from the inputs just published, not last cycle's value.
+       The reservation domain still fans out to the other controllers. *)
+    let input =
+      { target_qty
+      ; target_entry
+      ; target_mark
+      ; maintenance
+      ; max_qty
+      ; leverage
+      ; min_liq_mult
+      ; anchor
+      ; max_trail_pct
+      ; next_add
+      ; rungs
+      ; add_growth
+      ; p_top_guess
+      ; stress_price
+      ; position_margin
+      ; account_margin
+      ; quote_free
+      }
+    in
+    let share = compute_controller_share r input in
+    if Atomic.get r.ctl_version = version then Atomic.set r.ctl_share share;
     share)
   else Atomic.get r.ctl_share
 ;;
@@ -727,7 +771,10 @@ let start_reserve_service () =
              in
              let ctl_work =
                List.filter_map
-                 (fun r -> if r.ctl_ready then Some (r, r.ctl_input) else None)
+                 (fun r ->
+                   if r.ctl_ready
+                   then Some (r, r.ctl_input, Atomic.get r.ctl_version)
+                   else None)
                  (Atomic.get controller_reservations)
              in
              seen_epoch := epoch;
@@ -749,8 +796,14 @@ let start_reserve_service () =
                      (Printexc.to_string exn))
                work;
              List.iter
-               (fun (r, input) ->
-                 try Atomic.set r.ctl_share (share_of_input r input) with
+               (fun (r, input, version) ->
+                 try
+                   let share = compute_controller_share r input in
+                   (* Discard a result computed from a snapshot superseded by a newer
+                      publish_controller call. *)
+                   if Atomic.get r.ctl_version = version
+                   then Atomic.set r.ctl_share share
+                 with
                  | exn ->
                    Logging.error_f
                      ~section
@@ -838,9 +891,12 @@ let register_controller ~exchange ~diag_key ~expected ~legs ~caches ~quote_free 
         ; stress_price = 0.0
         ; position_margin = nan
         ; account_margin = nan
+        ; quote_free = nan
         }
     ; ctl_gen = -1.0, -1.0
     ; ctl_ready = false
+    ; ctl_version = Atomic.make 0
+    ; ctl_compute_mutex = Mutex.create ()
     ; ctl_share = Atomic.make nan
     }
   in

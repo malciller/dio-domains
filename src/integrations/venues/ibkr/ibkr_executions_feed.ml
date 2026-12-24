@@ -245,6 +245,115 @@ let update_open_orders symbol (event : execution_event) =
   Concurrency.Oracle_wakeup.notify_exec ()
 ;;
 
+let normalize_side side =
+  let s = String.uppercase_ascii (String.trim side) in
+  if String.equal s "BOT" || String.equal s "BUY" then "BUY" else "SELL"
+;;
+
+let publish_fill_event
+  ~symbol
+  ~side
+  ~amount
+  ~fill_price
+  ~order_id
+  ~trade_id
+  =
+  if amount > 0.0
+     && Float.is_finite amount
+     && fill_price > 0.0
+     && Float.is_finite fill_price
+  then (
+    let fill_value = amount *. fill_price in
+    let fee_rate =
+      match Dio_exchange.Exchange_intf.Registry.get "ibkr" with
+      | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
+        (match Ex.get_fees ~symbol with
+         | Some f, _ -> f
+         | _ -> 0.0)
+      | None -> 0.0
+    in
+    let fee = fill_value *. fee_rate in
+    let side_str = if String.equal side "BUY" then "buy" else "sell" in
+    Concurrency.Fill_event_bus.publish_fill
+      { venue = "ibkr"
+      ; symbol
+      ; side = side_str
+      ; amount
+      ; fill_price
+      ; value = fill_value
+      ; fee
+      ; timestamp = Unix.gettimeofday ()
+      ; order_id
+      ; trade_id
+      ; market = "equity"
+      ; intent = (if String.equal side_str "buy" then "buy_equity" else "sell_equity")
+      ; strategy = "grid"
+      ; realized_pnl = None
+      ; note = None
+      })
+;;
+
+(* IBKR commonly delivers execDetails before the terminal orderStatus. Publish the fill
+   from whichever arrives first and dedupe by cumulative executed quantity (plus execId),
+   bounded so long-running processes do not retain every historical order id. *)
+let fill_publish_mutex = Mutex.create ()
+let published_cum : (string, float) Hashtbl.t = Hashtbl.create 256
+let published_exec_ids : (string, unit) Hashtbl.t = Hashtbl.create 1024
+let max_fill_dedupe_entries = 65536
+
+let prune_fill_dedupe () =
+  if Hashtbl.length published_cum > max_fill_dedupe_entries
+  then Hashtbl.reset published_cum;
+  if Hashtbl.length published_exec_ids > max_fill_dedupe_entries
+  then Hashtbl.reset published_exec_ids
+;;
+
+let record_execution_fill_delta ~order_id ~exec_id ~shares ~cum_qty =
+  Mutex.lock fill_publish_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock fill_publish_mutex)
+    (fun () ->
+      let seen =
+        if String.equal exec_id ""
+        then false
+        else Hashtbl.mem published_exec_ids exec_id
+      in
+      if seen
+      then None
+      else (
+        if not (String.equal exec_id "") then Hashtbl.replace published_exec_ids exec_id ();
+        let prev = Option.value (Hashtbl.find_opt published_cum order_id) ~default:0.0 in
+        let new_cum =
+          if cum_qty > prev
+          then cum_qty
+          else if cum_qty > 0.0
+          then prev
+          else prev +. max 0.0 shares
+        in
+        let delta = new_cum -. prev in
+        if delta > 1e-12
+        then (
+          Hashtbl.replace published_cum order_id new_cum;
+          prune_fill_dedupe ();
+          Some delta)
+        else None))
+;;
+
+let record_terminal_fill_delta ~order_id ~filled =
+  Mutex.lock fill_publish_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock fill_publish_mutex)
+    (fun () ->
+      let prev = Option.value (Hashtbl.find_opt published_cum order_id) ~default:0.0 in
+      let delta = filled -. prev in
+      if delta > 1e-12 && Float.is_finite delta
+      then (
+        Hashtbl.replace published_cum order_id filled;
+        prune_fill_dedupe ();
+        Some delta)
+      else None)
+;;
+
 (** orderStatus handler. Fields: orderId, status, filled, remaining, avgFillPrice, permId,
     parentId, lastFillPrice, clientId, whyHeld. *)
 let handle_order_status fields =
@@ -296,36 +405,20 @@ let handle_order_status fields =
       avg_fill_price;
     if status = Ibkr_types.Filled
     then (
-      let fill_value = filled *. avg_fill_price in
-      let maker_fee_rate =
-        match Dio_exchange.Exchange_intf.Registry.get "ibkr" with
-        | Some (module Ex : Dio_exchange.Exchange_intf.S) ->
-          (match Ex.get_fees ~symbol with
-           | Some f, _ -> f
-           | _ -> 0.0)
-        | None -> 0.0
-      in
-      let fee = fill_value *. maker_fee_rate in
-      let side_str = if side = "BUY" then "buy" else "sell" in
-      Concurrency.Fill_event_bus.publish_fill
-        { venue = "ibkr"
-        ; symbol
-        ; side = side_str
-        ; amount = filled
-        ; fill_price = avg_fill_price
-        ; value = fill_value
-        ; fee
-        ; timestamp = Unix.gettimeofday ()
-        ; order_id = string_of_int order_id
-        ; trade_id =
-            string_of_int order_id
-            (* No per-trade id in the API; the order id stands in. *)
-        ; market = "equity"
-        ; intent = (if side_str = "buy" then "buy_equity" else "sell_equity")
-        ; strategy = "grid"
-        ; realized_pnl = None
-        ; note = None
-        })
+      (* If execDetails already published part/all of this order, publish only the
+         remaining cumulative quantity; if execDetails arrives later it will see the
+         updated cumulative mark and stay quiet. *)
+      let order_id_str = string_of_int order_id in
+      match record_terminal_fill_delta ~order_id:order_id_str ~filled with
+      | None -> ()
+      | Some delta ->
+        publish_fill_event
+          ~symbol
+          ~side
+          ~amount:delta
+          ~fill_price:avg_fill_price
+          ~order_id:order_id_str
+          ~trade_id:(Printf.sprintf "%d:status" order_id))
   | None ->
     Logging.debug_f
       ~section
@@ -467,12 +560,15 @@ let handle_exec_details fields =
      indexed nor retained: permIds are large sparse integers, so a permId-keyed table
      would allocate a directory sized by the id, not by the number of orders. *)
   let order_id = if order_id > 0 then order_id else perm_id in
+  let order_id_str = string_of_int order_id in
+  let normalized_side = normalize_side side in
+  let effective_filled = if cum_qty > 0.0 then cum_qty else Float.max 0.0 shares in
   let event : execution_event =
-    { order_id = string_of_int order_id
+    { order_id = order_id_str
     ; symbol
-    ; side = (if side = "BOT" then "BUY" else "SELL")
+    ; side = normalized_side
     ; status = Ibkr_types.Filled
-    ; filled_qty = cum_qty
+    ; filled_qty = effective_filled
     ; remaining_qty = 0.0
     ; avg_fill_price = avg_price
     ; last_fill_price = price
@@ -481,6 +577,20 @@ let handle_exec_details fields =
     }
   in
   update_open_orders symbol event;
+  (* Publish the execution before any later orderStatus can remove the order->symbol
+     mapping. The cumulative/execId dedupe keeps the terminal orderStatus from
+     publishing the same fill a second time. *)
+  (match record_execution_fill_delta ~order_id:order_id_str ~exec_id ~shares ~cum_qty with
+   | None -> ()
+   | Some delta ->
+     let fill_price = if price > 0.0 then price else avg_price in
+     publish_fill_event
+       ~symbol
+       ~side:normalized_side
+       ~amount:delta
+       ~fill_price
+       ~order_id:order_id_str
+       ~trade_id:(if String.equal exec_id "" then order_id_str else exec_id));
   let execution : Ibkr_types.execution =
     { exec_id
     ; exec_order_id = order_id

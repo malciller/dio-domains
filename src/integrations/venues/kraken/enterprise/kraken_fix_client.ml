@@ -238,10 +238,8 @@ let emit_locked st cfg ~msg_type ~(fill : builder -> unit) =
     reset builder;
     fill builder;
     let seq = st.seq_out in
-    st.seq_out <- seq + 1;
     let sending_time = utc_timestamp_of_unix (Unix.gettimeofday ()) in
     let body = Buffer.contents builder.body in
-    journal_add st { seq; msg_type; body; sending_time };
     let raw =
       finish
         builder
@@ -252,7 +250,15 @@ let emit_locked st cfg ~msg_type ~(fill : builder -> unit) =
         ~sending_time
         ()
     in
-    write_raw st conn raw
+    (* Advance the sequence/journal only after the frame reached the socket. A failed
+       write must not leave an order frame in the resend journal for the gateway to replay
+       later as a live order the caller was told had failed. *)
+    write_raw st conn raw >|= function
+    | Ok () ->
+      st.seq_out <- seq + 1;
+      journal_add st { seq; msg_type; body; sending_time };
+      Ok ()
+    | Error e -> Error e
 ;;
 
 let emit st cfg ~msg_type ~fill ~require_logon =
@@ -281,9 +287,7 @@ let send_sequence_reset_locked st cfg ~seq ~new_seq =
   bool builder 123 true;
   int builder 36 new_seq;
   let sending_time = utc_timestamp_of_unix (Unix.gettimeofday ()) in
-  journal_add
-    st
-    { seq; msg_type = '4'; body = Buffer.contents builder.body; sending_time };
+  let body = Buffer.contents builder.body in
   let raw =
     finish
       builder
@@ -296,7 +300,12 @@ let send_sequence_reset_locked st cfg ~seq ~new_seq =
   in
   match st.conn with
   | None -> Lwt.return (Error "FIX session not connected")
-  | Some conn -> write_raw st conn raw
+  | Some conn ->
+    write_raw st conn raw >|= function
+    | Ok () ->
+      journal_add st { seq; msg_type = '4'; body; sending_time };
+      Ok ()
+    | Error e -> Error e
 ;;
 
 (** Answers a [ResendRequest]: replay everything still journalled, and close the numbers
@@ -586,7 +595,8 @@ and handle_message st cfg (frame : view) =
     Lwt.return_unit
   | Some "8" ->
     resolve_ack frame;
-    Kraken_fix_execution_reports.ingest frame;
+    Kraken_fix_execution_reports.ingest frame
+    >>= fun () ->
     notify_heartbeat ();
     Lwt.return_unit
   | Some "9" ->

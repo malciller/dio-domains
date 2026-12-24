@@ -186,18 +186,49 @@ let of_list values =
   stream
 ;;
 
-let rec iter f stream =
-  get stream
-  >>= function
-  | None -> Lwt.return_unit
-  | Some value ->
-    f value;
-    iter f stream
+let iter f stream =
+  let done_p, done_u = Lwt.wait () in
+  let rec loop () =
+    Lwt.catch
+      (fun () ->
+        get stream
+        >>= function
+        | None ->
+          Lwt.wakeup_later done_u ();
+          Lwt.return_unit
+        | Some value ->
+          f value;
+          (* Sever the promise chain: chaining each element's promise retains one node
+             per item until the stream closes. *)
+          Lwt.async loop;
+          Lwt.return_unit)
+      (fun exn ->
+        Lwt.wakeup_later_exn done_u exn;
+        Lwt.return_unit)
+  in
+  Lwt.async loop;
+  done_p
 ;;
 
-let rec iter_s f stream =
-  get stream
-  >>= function
-  | None -> Lwt.return_unit
-  | Some value -> f value >>= fun () -> iter_s f stream
+let iter_s f stream =
+  let done_p, done_u = Lwt.wait () in
+  let rec loop () =
+    Lwt.catch
+      (fun () ->
+        get stream
+        >>= function
+        | None ->
+          Lwt.wakeup_later done_u ();
+          Lwt.return_unit
+        | Some value ->
+          f value
+          >>= fun () ->
+          Lwt.async loop;
+          Lwt.return_unit)
+      (fun exn ->
+        Lwt.wakeup_later_exn done_u exn;
+        Lwt.return_unit)
+  in
+  Lwt.async loop;
+  done_p
 ;;

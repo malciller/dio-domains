@@ -29,12 +29,40 @@
     does not build a second copy of the document just to append one character. The helper
     answers a flush with one byte so an orderly restart cannot lose the last save. *)
 
-let default_socket = "/tmp/dio-persist.sock"
+(* Default socket lives in a per-uid 0700 directory so another local user cannot race a
+   predictable /tmp socket name or connect to the helper. *)
+let default_socket_dir () =
+  match Sys.getenv_opt "XDG_RUNTIME_DIR" with
+  | Some dir when dir <> "" -> Filename.concat dir (Printf.sprintf "dio-persist-%d" (Unix.getuid ()))
+  | _ ->
+    Filename.concat
+      (Filename.get_temp_dir_name ())
+      (Printf.sprintf "dio-persist-%d" (Unix.getuid ()))
+;;
+
+let ensure_private_socket_dir dir =
+  match Unix.lstat dir with
+  | st ->
+    if st.Unix.st_kind <> Unix.S_DIR || st.Unix.st_uid <> Unix.getuid ()
+    then failwith (Printf.sprintf "persist socket directory %s is not a private directory" dir);
+    (try Unix.chmod dir 0o700 with
+     | _ -> ())
+  | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+    Unix.mkdir dir 0o700
+;;
+
+let default_socket_path () =
+  let dir = default_socket_dir () in
+  ensure_private_socket_dir dir;
+  Filename.concat dir "persist.sock"
+;;
 
 (* Test hook: overrides the environment lookup so a test does not have to mutate the
    process environment (which is unsafe under OCaml 5 multi-domain). *)
 let socket_override : string option ref = ref None
 let set_socket_path path = socket_override := Some path
+let state_dir_override : string option ref = ref None
+let set_state_dir path = state_dir_override := Some path
 
 let socket_path () =
   match !socket_override with
@@ -42,7 +70,7 @@ let socket_path () =
   | None ->
     (match Sys.getenv_opt "DIO_PERSIST_SOCK" with
      | Some path when path <> "" -> path
-     | _ -> default_socket)
+     | _ -> default_socket_path ())
 ;;
 
 type client =
@@ -208,6 +236,52 @@ let rec read_exactly fd buf off len =
     | exception _ -> false)
 ;;
 
+(** Best-effort directory fsync after rename. Some filesystems reject fsync on a
+    directory; the file contents are already durable, so only unsupported errors are
+    ignored. *)
+let fsync_dir dir =
+  try
+    let fd = Unix.openfile dir [ Unix.O_RDONLY ] 0 in
+    Fun.protect
+      ~finally:(fun () ->
+        try Unix.close fd with
+        | _ -> ())
+      (fun () ->
+        try Unix.fsync fd with
+        | Unix.Unix_error ((Unix.EINVAL | Unix.EOPNOTSUPP | Unix.EBADF), _, _) -> ())
+  with
+  | Unix.Unix_error ((Unix.EINVAL | Unix.EOPNOTSUPP | Unix.EBADF | Unix.EACCES), _, _) -> ()
+;;
+
+let state_dir () =
+  match !state_dir_override with
+  | Some dir -> dir
+  | None ->
+    (match Sys.getenv_opt "DIO_DATA_DIR" with
+     | Some dir when dir <> "" -> dir
+     | _ -> if Sys.file_exists "/app" then "/app/data" else "data")
+;;
+
+(** Only store JSON files directly inside the configured state directory. The helper
+    shares the engine's user context, but refusing arbitrary paths keeps a broken client
+    from turning the socket into a general file writer. *)
+let safe_state_filename name =
+  let len = String.length name in
+  len > 0
+  && len <= 1024
+  && (not (String.contains name '\000'))
+  && String.ends_with ~suffix:".json" name
+  && (let base = Filename.basename name in
+      String.length base > 5
+      && base <> "."
+      && base <> ".."
+      &&
+      let dir = Filename.dirname name in
+      let root = state_dir () in
+      try Unix.realpath dir = Unix.realpath root with
+      | _ -> dir = root)
+;;
+
 (** Atomic write: temp file -> flush -> fsync -> rename, byte-identical to what the engine
     used to do in process, including the newline terminator the engine no longer sends. *)
 let write_atomic path contents =
@@ -219,9 +293,9 @@ let write_atomic path contents =
       output_string oc contents;
       output_char oc '\n';
       Stdlib.flush oc;
-      try Unix.fsync (Unix.descr_of_out_channel oc) with
-      | _ -> ());
-  Sys.rename tmp path
+      Unix.fsync (Unix.descr_of_out_channel oc));
+  Sys.rename tmp path;
+  fsync_dir (Filename.dirname path)
 ;;
 
 let handle_connection fd =
@@ -248,13 +322,16 @@ let handle_connection fd =
                let contents =
                  Bytes.sub_string body (5 + name_len) (body_len - 5 - name_len)
                in
-               try write_atomic name contents with
-               | exn ->
-                 prerr_endline
-                   (Printf.sprintf
-                      "dio-persist: failed to write %s: %s"
-                      name
-                      (Printexc.to_string exn)))
+               if not (safe_state_filename name)
+               then prerr_endline "dio-persist: rejected unsafe state path"
+               else
+                 try write_atomic name contents with
+                 | exn ->
+                   prerr_endline
+                     (Printf.sprintf
+                        "dio-persist: failed to write %s: %s"
+                        name
+                        (Printexc.to_string exn)))
            | '\001' ->
              (* Flush ack. *)
              (try ignore (Unix.write fd (Bytes.make 1 '\001') 0 1) with
@@ -272,6 +349,8 @@ let serve () =
    | _ -> ());
   let sock = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   Unix.bind sock (Unix.ADDR_UNIX path);
+  (try Unix.chmod path 0o600 with
+   | _ -> ());
   Unix.listen sock 8;
   prerr_endline (Printf.sprintf "dio-persist: listening on %s" path);
   let rec accept_loop () =

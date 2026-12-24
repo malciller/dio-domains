@@ -1852,16 +1852,19 @@ let asset_domain_worker
        can execute immediately rather than waiting for the next incoming update. *)
     (match Ex.get_top_of_book ~symbol:asset_with_fees.symbol with
      | Some (bid_price, bid_size, ask_price, ask_size) ->
-       tob_bid := bid_price;
-       tob_ask := ask_price;
-       tob_bsize := bid_size;
-       tob_asize := ask_size;
-       current_price := (bid_price +. ask_price) /. 2.0;
-       Logging.debug_f
-         ~section
-         "Seeded initial price for %s from cache: %.4f"
-         asset_with_fees.symbol
-         !current_price
+       let mid = (bid_price +. ask_price) /. 2.0 in
+       if Float.is_finite mid && mid > 0.0
+       then (
+         tob_bid := bid_price;
+         tob_ask := ask_price;
+         tob_bsize := bid_size;
+         tob_asize := ask_size;
+         current_price := mid;
+         Logging.debug_f
+           ~section
+           "Seeded initial price for %s from cache: %.4f"
+           asset_with_fees.symbol
+           !current_price)
      | None -> ());
     Logging.debug_f
       ~section
@@ -2200,6 +2203,13 @@ let asset_domain_worker
                  Queue.push id st.processed_fills_queue;
                  Hashtbl.replace st.processed_fills id ()))
              st.applied_fill_ids;
+           Hashtbl.reset st.fill_booked_qty;
+           List.iter
+             (fun (oid, qty) ->
+               if (not (String.equal oid "")) && Float.is_finite qty && qty > 0.0
+               then Hashtbl.replace st.fill_booked_qty oid qty)
+             a.Dio_persistence.Base_accumulation_store.fill_progress;
+           st.last_fill_ts <- a.Dio_persistence.Base_accumulation_store.last_fill_ts;
            let default_maker, default_taker =
              Dio_oracle.Oracle_fees.default_or_configured_fees
                ~exchange:c.oc_hedge_exchange
@@ -3491,7 +3501,7 @@ let asset_domain_worker
           tob_bsize := bid_size;
           tob_asize := ask_size;
           let mid = (bid_price +. ask_price) /. 2.0 in
-          current_price := mid;
+          if Float.is_finite mid && mid > 0.0 then current_price := mid;
           if changed
           then (
             should_execute_strategy := true;
@@ -3748,6 +3758,8 @@ let asset_domain_worker
                        (match side with
                         | Dio_strategies.Strategy_common.Buy -> "buy"
                         | Dio_strategies.Strategy_common.Sell -> "sell")
+                     ~price:event.avg_price
+                     ~qty:event.filled_qty
                      ~cl_ord_id:event.cl_ord_id
                      ();
                  if grid_event
@@ -3760,14 +3772,28 @@ let asset_domain_worker
                        (match side with
                         | Dio_strategies.Strategy_common.Buy -> "buy"
                         | Dio_strategies.Strategy_common.Sell -> "sell")
+                     ~price:event.avg_price
+                     ~qty:event.filled_qty
                      ~cl_ord_id:event.cl_ord_id
                      ~ref_call:(fun () ->
-                       Dio_strategies.Strategy_api.Strategy.handle_order_cancelled
-                         ~now:now_exec
-                         asset_with_fees.symbol
-                         event.order_id
-                         side
-                         event.cl_ord_id)
+                       if event.filled_qty > 0.0 && event.avg_price > 0.0
+                       then
+                         Dio_strategies.Strategy_api.Strategy.handle_order_cancelled_with_fill
+                           ~now:now_exec
+                           ~event_ts:event.timestamp
+                           asset_with_fees.symbol
+                           event.order_id
+                           side
+                           ~filled_qty:event.filled_qty
+                           ~avg_price:event.avg_price
+                           event.cl_ord_id
+                       else
+                         Dio_strategies.Strategy_api.Strategy.handle_order_cancelled
+                           ~now:now_exec
+                           asset_with_fees.symbol
+                           event.order_id
+                           side
+                           event.cl_ord_id)
                      ()
                | Types.Filled ->
                  should_execute_strategy := true;
@@ -3886,6 +3912,7 @@ let asset_domain_worker
                      ~ref_call:(fun () ->
                        Dio_strategies.Strategy_api.Strategy.handle_order_filled
                          ~now:now_exec
+                         ~event_ts:event.timestamp
                          asset_with_fees.symbol
                          event.order_id
                          side
@@ -3995,7 +4022,58 @@ let asset_domain_worker
                              price)
                          ()
                    | Some _ -> ()
-                   | None -> ())
+                   | None -> ());
+                 (* Partial fills are live orders: keep the order acknowledged/tracked and
+                    book only the new cumulative-fill delta so inventory and P&L are
+                    never delayed to the terminal event (which a cancel may never send). *)
+                 if event.order_status = Types.PartiallyFilled
+                    && event.filled_qty > 0.0
+                    && event.avg_price > 0.0
+                 then (
+                   let side =
+                     match event.side with
+                     | Types.Buy -> Dio_strategies.Strategy_common.Buy
+                     | Types.Sell -> Dio_strategies.Strategy_common.Sell
+                   in
+                   if grid_event
+                   then
+                     Dio_strategies.Strategy_api.Strategy.record_exec_event
+                       asset_with_fees.symbol
+                       ~kind:"partially_filled"
+                       ~now:now_exec
+                       ~order_id:event.order_id
+                       ~side:
+                         (match side with
+                          | Dio_strategies.Strategy_common.Buy -> "buy"
+                          | Dio_strategies.Strategy_common.Sell -> "sell")
+                       ~price:event.avg_price
+                       ~qty:event.filled_qty
+                       ~cl_ord_id:event.cl_ord_id
+                       ();
+                   if grid_event
+                   then
+                     route_exec
+                       ~kind:"partially_filled"
+                       ~now:now_exec
+                       ~order_id:event.order_id
+                       ~side:
+                         (match side with
+                          | Dio_strategies.Strategy_common.Buy -> "buy"
+                          | Dio_strategies.Strategy_common.Sell -> "sell")
+                       ~price:event.avg_price
+                       ~qty:event.filled_qty
+                       ~cl_ord_id:event.cl_ord_id
+                       ~ref_call:(fun () ->
+                         Dio_strategies.Strategy_api.Strategy.handle_order_partially_filled
+                           ~now:now_exec
+                           ~event_ts:event.timestamp
+                           asset_with_fees.symbol
+                           event.order_id
+                           side
+                           ~fill_price:event.avg_price
+                           ~cum_fill_qty:event.filled_qty
+                           event.cl_ord_id)
+                       ())
                | _ -> ())
         in
         if !event_count > 0
@@ -4137,37 +4215,55 @@ let asset_domain_worker
           !oracle_decision_cached)
         else !oracle_decision_cached
       in
-      (* One snapshot read + two compares. Runs outside the execution gate so a cap that
-         clears on a price move wakes the next pass. Unknown denominators fail open. *)
-      let exposure_high =
+      (* A configured cap fails closed when valuation is unavailable;
+         [exposure_breach_known] gates resting-order cancellation so missing valuation
+         pauses buys without touching live orders. *)
+      let exposure_high, exposure_breach_known =
         match exposure_limits, cached_grid_state with
-        | Some _, Some _ when exposure_venue_idx >= 0 && !current_price > 0.0 ->
+        | Some limits, Some _ ->
           let snapshot = Exposure.current () in
-          let total_qty =
-            if exposure_asset_idx >= 0
-               && exposure_asset_idx < Array.length snapshot.asset_quantities
-            then snapshot.asset_quantities.(exposure_asset_idx)
-            else 0.0
+          let price_ok = Float.is_finite !current_price && !current_price > 0.0 in
+          let indices_ok =
+            exposure_venue_idx >= 0
+            && exposure_venue_idx < Array.length snapshot.venue_values
+            && exposure_asset_idx >= 0
+            && exposure_asset_idx < Array.length snapshot.asset_quantities
+            && exposure_asset_idx < Array.length snapshot.venue_asset_quantities
           in
-          let venue_qty =
-            if exposure_asset_idx >= 0
-               && exposure_asset_idx < Array.length snapshot.venue_asset_quantities
-            then snapshot.venue_asset_quantities.(exposure_asset_idx)
-            else 0.0
-          in
-          let venue_value =
-            if exposure_venue_idx < Array.length snapshot.venue_values
-            then snapshot.venue_values.(exposure_venue_idx)
-            else 0.0
-          in
-          Exposure.breached
-            ~previously_breached:!exposure_high_prev
-            ~venue_position_value:(venue_qty *. !current_price)
-            ~portfolio_position_value:(total_qty *. !current_price)
-            ~portfolio_value:snapshot.portfolio_value
-            ~venue_value
-            ~limits:exposure_limits
-        | _ -> false
+          if (not price_ok) || not indices_ok
+          then true, false
+          else (
+            let total_qty = snapshot.asset_quantities.(exposure_asset_idx) in
+            let venue_qty = snapshot.venue_asset_quantities.(exposure_asset_idx) in
+            let venue_value = snapshot.venue_values.(exposure_venue_idx) in
+            let venue_position_value = venue_qty *. !current_price in
+            let portfolio_position_value = total_qty *. !current_price in
+            let breached =
+              Exposure.breached
+                ~previously_breached:!exposure_high_prev
+                ~venue_position_value
+                ~portfolio_position_value
+                ~portfolio_value:snapshot.portfolio_value
+                ~venue_value
+                ~limits:exposure_limits
+            in
+            let valuation_known =
+              (match limits.Dio_strategies.Strategy_common.portfolio_pct with
+               | None -> true
+               | Some _ ->
+                 Float.is_finite snapshot.portfolio_value
+                 && snapshot.portfolio_value > 0.0
+                 && Float.is_finite portfolio_position_value)
+              &&
+              match limits.Dio_strategies.Strategy_common.venue_pct with
+              | None -> true
+              | Some _ ->
+                Float.is_finite venue_value
+                && venue_value > 0.0
+                && Float.is_finite venue_position_value
+            in
+            breached, breached && valuation_known)
+        | _ -> false, false
       in
       (match cached_grid_state with
        | Some st -> st.exposure_high <- exposure_high
@@ -4179,7 +4275,11 @@ let asset_domain_worker
         match cached_grid_state with
         | Some _ ->
           let snapshot = Exposure.current () in
-          let price = if Float.is_nan !current_price then 0.0 else !current_price in
+          let price =
+            if Float.is_finite !current_price && !current_price > 0.0
+            then !current_price
+            else 0.0
+          in
           let total_qty =
             if exposure_asset_idx >= 0
                && exposure_asset_idx < Array.length snapshot.asset_quantities
@@ -4264,7 +4364,11 @@ let asset_domain_worker
                   && Dio_strategies.Strategy_common.is_grid_order userref
                then has_open_buy := true);
           not !has_open_buy
-        | _ -> false
+        | None ->
+          (* If a decision was previously published and now disappeared (skipped/
+             removed task), fail closed on buys instead of treating absence as active. *)
+          !oracle_gate_open
+        | Some _ -> false
       in
       (match oracle_decision, !grid_strategy_asset_ref with
        | Some d, None ->
@@ -4448,13 +4552,20 @@ let asset_domain_worker
          stops being a reclaim. Without the retry, a single failed cancel leaves the asset
          paused permanently. Wakes the oracle ([request_pass]) so released capital is
          recognized even if the exchange WS cancel event is missed. *)
-      (match oracle_decision with
-       | Some d when d.cancel_resting_buys ->
-         let now = Unix.gettimeofday () in
-         (* Eligible = cancellable resting buys (not mid-amendment). [any_buy]
-            distinguishes "store clean" from "only buys stuck mid-amendment": a mid-amend
-            buy cannot be cancelled and is expected to resolve into a cancellable
-            replacement. *)
+      let oracle_wants_cancel =
+        match oracle_decision with
+        | Some d -> d.cancel_resting_buys
+        | None -> false
+      in
+      let exposure_cancel = exposure_high && exposure_breach_known in
+      let cancel_resting_buys = exposure_cancel || oracle_wants_cancel in
+      if cancel_resting_buys
+      then (
+        let now = Unix.gettimeofday () in
+        (* Eligible = cancellable resting buys (not mid-amendment). [any_buy]
+           distinguishes "store clean" from "only buys stuck mid-amendment": a mid-amend
+           buy cannot be cancelled and is expected to resolve into a cancellable
+           replacement. *)
          let eligible = ref 0 in
          let any_buy = ref false in
          (* Allocation-free: primitives only, no [Types.open_order] record. *)
@@ -4484,7 +4595,7 @@ let asset_domain_worker
                with the released capital. *)
             reclaim_cancel_issued := false;
             reclaim_cancel_at := 0.0;
-            Oracle_runtime.request_pass ()
+            if oracle_wants_cancel then Oracle_runtime.request_pass ()
           | Dio_strategies.Strategy_api.Reclaim_cancel _ ->
             let n = ref 0 in
             Ex.iter_open_orders_fast
@@ -4510,18 +4621,20 @@ let asset_domain_worker
             reclaim_cancel_at := now;
             (* Wake the capital oracle so it re-sizes as soon as the release lands; the
                reclaim cycle does not depend on the exchange WS cancel event. *)
-            Oracle_runtime.request_pass ();
+            if oracle_wants_cancel then Oracle_runtime.request_pass ();
             Logging.warn_f
               ~section
-              "[%s/%s] Capital oracle cancellation cascade: canceling %d resting buy(s) \
-               to free quote for a higher-priority strategy"
+              "[%s/%s] Canceling %d resting buy(s): %s"
               asset_with_fees.exchange
               asset_with_fees.symbol
               !n
-          | Dio_strategies.Strategy_api.Reclaim_deferred -> ())
-       | _ ->
-         reclaim_cancel_issued := false;
-         reclaim_cancel_at := 0.0);
+              (if exposure_cancel
+               then "max exposure cap breached; hard cap freezes new buy exposure"
+               else "capital oracle cascade for a higher-priority strategy")
+          | Dio_strategies.Strategy_api.Reclaim_deferred -> ()))
+      else (
+        reclaim_cancel_issued := false;
+        reclaim_cancel_at := 0.0);
       (* Oracle startup gate. Opens once, monotonically, on the first capital-oracle
          decision for this asset (ACTIVE or INACTIVE; an INACTIVE decision halts new
          orders through oracle_halted above). There is no F&G or config fallback sizing
@@ -4628,7 +4741,11 @@ let asset_domain_worker
        then (
          last_open_orders_gen := orders_gen;
          incr intent_gen));
-      let tradable = (not (Float.is_nan !current_price)) && not equity_market_closed in
+      let tradable =
+        Float.is_finite !current_price
+        && !current_price > 0.0
+        && not equity_market_closed
+      in
       (* A wake at or past the armed deadline is a timer edge and must run a pass; a plain
          producer wake still needs book/exec/intent work. Skip an untradable price: the
          pass would act on a NaN quote. *)
@@ -5007,6 +5124,7 @@ let asset_domain_worker
                ; stress_price
                ; position_margin = pos_margin_used
                ; account_margin = acct_margin_used
+               ; quote_free = nan
                }
            in
            let pool =
@@ -5198,7 +5316,7 @@ let asset_domain_worker
              | None -> true)
         in
         (* Trigger async Fear & Greed refresh on significant price movement *)
-        if not (Float.is_nan !current_price)
+        if Float.is_finite !current_price && !current_price > 0.0
         then (
           let cp = !current_price in
           match !baseline_price with
@@ -5773,7 +5891,7 @@ let asset_domain_worker
             let spread_bps = if mid > 0.0 then (ask -. bid) /. mid *. 10000.0 else nan in
             let imb = if bsz +. asz > 0.0 then bsz /. (bsz +. asz) else nan in
             let book =
-              if Float.is_nan mid
+              if not (Float.is_finite mid) || mid <= 0.0
               then "no book yet"
               else
                 Printf.sprintf
@@ -6071,8 +6189,9 @@ let start_domain config state fee_fetcher =
     true)
 ;;
 
-(** Stop a running domain: set is_running to false, clean up strategy state, signal
-    blocked workers via Exchange_wakeup, and join the domain handle. *)
+(** Stop a running domain: set is_running to false, signal blocked workers via
+    Exchange_wakeup, and join through a helper thread so shutdown can bound its wait.
+    Live exchange orders are deliberately untouched; only local processing stops. *)
 let stop_domain state =
   let key = domain_key state.asset in
   Mutex.lock state.mutex;
@@ -6081,25 +6200,34 @@ let stop_domain state =
   (* Unblock workers in Exchange_wakeup.wait_since so they observe is_running=false and
      exit the main loop. *)
   Concurrency.Exchange_wakeup.signal_all ();
-  (match Atomic.get state.domain_handle with
-   | Some handle ->
-     Logging.info_f ~section "Stopping domain %s..." key;
-     (* Join synchronously; domain exits promptly after is_running is cleared *)
-     (try Domain.join handle with
-      | exn ->
-        Logging.warn_f
-          ~section
-          "Exception joining domain %s: %s"
-          key
-          (Printexc.to_string exn));
-     Atomic.set state.domain_handle None
-   | None -> ());
-  (* Release strategy state only after the domain has exited. Cleaning first yanked the
-     state out from under the still-running loop and its final persistence flush, which
-     both read it and had nothing left to write. *)
-  if is_strategy_file_asset state.asset
-  then Dio_strategies.Strategy_api.Strategy.cleanup_strategy_state symbol;
-  Mutex.unlock state.mutex
+  let handle = Atomic.get state.domain_handle in
+  Mutex.unlock state.mutex;
+  let cleanup_strategy_state () =
+    (* Release strategy state only after the domain has exited. Cleaning first yanked
+       the state out from under the still-running loop and its final persistence flush,
+       which both read it and had nothing left to write. *)
+    if is_strategy_file_asset state.asset
+    then Dio_strategies.Strategy_api.Strategy.cleanup_strategy_state symbol
+  in
+  match handle with
+  | Some handle ->
+    Logging.info_f ~section "Stopping domain %s..." key;
+    ignore
+      (Thread.create
+         (fun () ->
+           (try Domain.join handle with
+            | exn ->
+              Logging.warn_f
+                ~section
+                "Exception joining domain %s: %s"
+                key
+                (Printexc.to_string exn));
+           cleanup_strategy_state ();
+           Mutex.lock state.mutex;
+           Atomic.set state.domain_handle None;
+           Mutex.unlock state.mutex)
+         ())
+  | None -> cleanup_strategy_state ()
 ;;
 
 (** Returns true if the domain is stopped and no shutdown has been requested. *)
@@ -6316,25 +6444,26 @@ let stop_all_domains () =
   in
   Mutex.unlock registry_mutex;
   List.iter stop_domain all_states;
-  (* Poll until all domains have stopped or timeout expires *)
-  let rec wait_for_stop max_wait =
-    if max_wait <= 0.0
+  (* Poll until every domain actually exited (its joiner clears domain_handle) or the
+     bounded deadline expires. A wedged domain must not block shutdown forever. *)
+  let deadline = Unix.gettimeofday () +. 10.0 in
+  let rec wait_for_stop () =
+    let all_stopped =
+      List.for_all (fun state -> Atomic.get state.domain_handle = None) all_states
+    in
+    if all_stopped
+    then (
+      Logging.info ~section "All domains stopped successfully";
+      true)
+    else if Unix.gettimeofday () >= deadline
     then (
       Logging.warn ~section "Timeout waiting for domains to stop";
       false)
     else (
-      let all_stopped =
-        List.for_all (fun state -> not (Atomic.get state.is_running)) all_states
-      in
-      if all_stopped
-      then (
-        Logging.info ~section "All domains stopped successfully";
-        true)
-      else (
-        Thread.delay 0.1;
-        wait_for_stop (max_wait -. 0.1)))
+      Thread.delay 0.05;
+      wait_for_stop ())
   in
-  let all_stopped = wait_for_stop 10.0 in
+  let all_stopped = wait_for_stop () in
   (* Final persistence flush. Each asset domain is the sole writer of its state, so the
      flush must not run while one is still alive: a wedged domain would race it. *)
   if all_stopped

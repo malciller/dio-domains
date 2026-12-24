@@ -47,6 +47,9 @@ and distributed in this repository:
   - native/lighter-signer-darwin-arm64.dylib  (macOS ARM64)
   - native/lighter-signer-linux-amd64.so      (Linux x86_64)
 
+Checksums for both binaries are recorded in native/SHA256SUMS; verify with
+`sha256sum -c native/SHA256SUMS` before building or mounting a signer.
+
 Source:  https://github.com/elliottech/lighter-go
 License: Apache License, Version 2.0
 
@@ -122,6 +125,11 @@ dio.mtime, dio.msgpck, dio.yojson, dio.json_scan, dio.uutf, dio.uri,
 dio.ipaddr, dio.conduit-lwt-unix, dio.cohttp, dio.cohttp-lwt,
 dio.cohttp-lwt-unix, dio.websocket, alcotest, dio.mirage-crypto-rng,
 dio.notty, dio.ssl, dio.lwt_ssl, dio.secp256k1 and dio.lighter_ffi.
+
+Provenance note for dio.lwt_ssl: it is an in-tree wrapper written for dio over
+the OpenSSL binding, but its public API follows the upstream OCaml `lwt_ssl`
+library (LGPL-2.1 with the OpenSSL linking exception). The upstream license text
+is retained at `third_party/lwt_ssl-COPYING` for provenance.
 
 The secp256k1 binding in src/foundation/crypto/secp256k1 and the Go-signer binding in
 src/foundation/crypto/lighter_ffi are original code written for dio. The native

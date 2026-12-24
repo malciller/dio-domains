@@ -1,12 +1,12 @@
 (** In-tree stand-in for the mirage-crypto-rng package.
 
-    The engine's only direct use is [Mirage_crypto_rng_unix.use_default ()] in
-    [bin/main.ml]. WebSocket masking keys are produced by [Websocket.Rng], which is backed
-    by OCaml's [Random] state in the vendored websocket module.
+    [Mirage_crypto_rng_unix.use_default ()] is called in [bin/main.ml]. WebSocket masking
+    keys and handshake nonces are produced by [Websocket.Rng], which reads from
+    [generate] below (the OS CSPRNG).
 
     No cryptographic primitive in this tree uses this module: secp256k1 and OpenSSL keep
-    their own CSPRNGs. [generate] nevertheless reads from the OS CSPRNG so any future
-    caller gets real entropy. *)
+    their own CSPRNGs. [generate] reads from the OS CSPRNG so any caller gets real
+    entropy. *)
 
 let generate ~len =
   let ic = open_in_bin "/dev/urandom" in

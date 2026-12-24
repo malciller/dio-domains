@@ -95,6 +95,32 @@ let heap_pop () =
 
 let heap_peek () = if !heap_len = 0 then None else Some !heap.(0)
 
+let cancelled_timers = ref 0
+
+let note_dead_timer_popped () =
+  if !cancelled_timers > 0 then decr cancelled_timers
+;;
+
+(** Drop cancelled timers that are not yet at the top of the heap, so a long-lived timer
+    that is cancelled early does not pin its closure/action until its deadline. *)
+let compact_heap () =
+  let live = ref [] in
+  for i = 0 to !heap_len - 1 do
+    let tm = !heap.(i) in
+    if Hashtbl.mem events tm.t_id then live := tm :: !live
+  done;
+  let sorted =
+    List.sort (fun a b -> Float.compare a.t_at b.t_at) !live
+  in
+  let len = List.length sorted in
+  let cap = max 32 (len * 2) in
+  let next = Array.make cap dummy_timer in
+  List.iteri (fun i tm -> next.(i) <- tm) sorted;
+  heap := next;
+  heap_len := len;
+  cancelled_timers := 0
+;;
+
 (* Skips entries whose timer was cancelled while it sat in the heap. Because the heap is
    ordered by [t_at] over live *and* dead entries, a dead entry at the top is always safe
    to drop: it is the smallest pending deadline. *)
@@ -106,6 +132,7 @@ let rec next_timer_time () =
     then Some tm.t_at
     else (
       ignore (heap_pop ());
+      note_dead_timer_popped ();
       next_timer_time ())
 ;;
 
@@ -118,7 +145,9 @@ let pop_expired now =
       then (
         Hashtbl.remove events tm.t_id;
         loop ((tm.t_id, tm.t_action) :: acc))
-      else loop acc
+      else (
+        note_dead_timer_popped ();
+        loop acc)
     | _ -> List.rev acc
   in
   loop []
@@ -335,6 +364,8 @@ let on_timer delay action =
   let at = Unix.gettimeofday () +. max 0.0 delay in
   Hashtbl.replace events id (Timer (at, action));
   heap_push { t_at = at; t_id = id; t_action = action };
+  if !cancelled_timers > 64 && !cancelled_timers * 2 > !heap_len
+  then compact_heap ();
   id
 ;;
 
@@ -377,7 +408,9 @@ let remove_watcher index fd id =
 let stop_event id =
   match Hashtbl.find_opt events id with
   | None -> ()
-  | Some (Timer _) -> Hashtbl.remove events id
+  | Some (Timer _) ->
+    Hashtbl.remove events id;
+    incr cancelled_timers
   | Some (Readable (fd, _)) ->
     Hashtbl.remove events id;
     remove_watcher read_index fd id;

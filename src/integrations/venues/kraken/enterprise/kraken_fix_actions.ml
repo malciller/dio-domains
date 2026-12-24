@@ -452,14 +452,18 @@ let cancel_orders ~token ?order_ids ?cl_ord_ids ?order_userrefs ?retry_config:_ 
   in
   Lwt_list.map_p cancel_one targets
   >|= fun results ->
-  let results =
-    List.filter_map
+  let successes, failures =
+    List.partition_map
       (function
-        | Ok r -> Some r
+        | Ok r -> Left r
         | Error e ->
           Logging.error_f ~section "FIX cancel failed: %s" e;
-          None)
+          Right e)
       results
   in
-  if results <> [] then Ok results else Error "Failed to cancel orders"
+  match failures, successes with
+  | [], [] -> Error "Failed to cancel orders"
+  | [], oks -> Ok oks
+  | errs, _ ->
+    Error (Printf.sprintf "Failed to cancel %d order(s): %s" (List.length errs) (String.concat "; " errs))
 ;;

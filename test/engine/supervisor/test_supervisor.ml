@@ -392,6 +392,25 @@ let test_carry_place_ok_releases_inflight_key () =
     (Dio_strategies.Strategy_common.InFlightOrders.is_in_flight key)
 ;;
 
+let test_place_error_ambiguity () =
+  Alcotest.(check bool)
+    "timeout is ambiguous"
+    false
+    (Supervisor_orders.place_error_is_definitive "request timed out");
+  Alcotest.(check bool)
+    "connection error is ambiguous"
+    false
+    (Supervisor_orders.place_error_is_definitive "connection reset by peer");
+  Alcotest.(check bool)
+    "post-only rejection is definitive"
+    true
+    (Supervisor_orders.place_error_is_definitive "post only order would cross");
+  Alcotest.(check bool)
+    "validation failure is definitive"
+    true
+    (Supervisor_orders.place_error_is_definitive "Order validation failed: bad qty")
+;;
+
 let test_carry_place_fail_releases_inflight_key () =
   let key = "carry:entry|hyperliquid|BTC" in
   let order = carry_place_order key in
@@ -545,6 +564,10 @@ let () =
             "retry budget covers every attempt"
             `Quick
             test_retry_budget_covers_every_attempt
+        ; Alcotest.test_case
+            "place error ambiguity classification"
+            `Quick
+            test_place_error_ambiguity
         ] )
     ; ( "carry_inflight"
       , [ Alcotest.test_case

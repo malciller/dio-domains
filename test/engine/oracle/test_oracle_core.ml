@@ -212,7 +212,19 @@ let test_d_surv () =
       ~quote:423.0
       ~fees:{ maker_fee = 0.01; fee_in_base_buy = false }
   in
-  near ~eps:1e-6 "fees drop survival below one" dfee ((100.0 -. 59.049) /. 50.0)
+  near ~eps:1e-6 "fees drop survival below one" dfee ((100.0 -. 59.049) /. 50.0);
+  (* Fee-in-base buys spend only the notional in quote, so survival matches the fee-free
+     walk even when maker_fee is non-zero. *)
+  let dbase =
+    Dio_oracle.Oracle_core.d_surv_of
+      ~current:100.0
+      ~funded_floor:50.0
+      ~gi:10.0
+      ~buy_qty:1.0
+      ~quote:423.0
+      ~fees:{ maker_fee = 0.01; fee_in_base_buy = true }
+  in
+  near ~eps:1e-6 "fee-in-base survival matches fee-free quote walk" dbase dfree
 ;;
 
 (* ------------------------------------------------------------------ *)

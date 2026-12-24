@@ -11,12 +11,11 @@
     active venue, spawned lazily on the first submission.
 
     Contract:
-    - Producers call [submit ~handler payload] from any thread/domain. Returns [false]
-      when the queue is full (or no handler is registered); the caller MUST then handle
-      the payload synchronously (inline fallback). Dropping is not an option for
-      incremental feeds (book deltas): a lost delta desyncs the local book until the next
-      snapshot, so the fallback preserves correctness under overload at the cost of the
-      offload benefit.
+    - Producers call [try_submit ~handler payload] from any thread/domain. It never
+      blocks: [Queued], [Full] (caller applies feed-appropriate backpressure/drop and
+      must not decode inline while the worker runs), or [Unregistered] (safe to decode
+      inline: no handler/worker owns the handler). [submit] is the bool form for legacy
+      callers and returns true only when queued.
     - Handlers run sequentially per shard, preserving per-venue frame order. They MUST NOT
       touch Lwt primitives (promises, streams, [Lwt_condition], [Lwt_mvar]): those are
       single-domain. Mutexes, Condition variables, Atomics and Logging are domain-safe.
@@ -130,17 +129,18 @@ let handler_stats_snapshot () =
 ;;
 
 (* Per-shard work queue: (handler name, raw frame, receive time in Unix seconds). Bounded;
-   overflow is reported via [submit] -> false, so no frame is dropped silently. *)
+   producers observe [Full] and apply feed-level backpressure rather than blocking. *)
 let queue_capacity = 65536
 
-(* Observability counters for diagnostics/dashboards. [submit_fallbacks] counts [submit]
-   -> false (queue full or unregistered), i.e. frames the caller had to parse inline on
-   its own thread; a non-zero rate means a parse domain is saturated and hot paths are
-   paying parse cost. [queue_high_water] is the peak depth across all shards. *)
+(* Observability counters for diagnostics/dashboards. [submit_fallbacks] counts
+   unregistered submissions handled inline on the caller's thread; [submit_full] counts
+   submissions rejected because the shard queue was full. [queue_high_water] is the peak
+   depth across all shards. *)
 let batches_drained = Atomic.make 0
 let frames_submitted = Atomic.make 0
 let frames_processed = Atomic.make 0
 let submit_fallbacks = Atomic.make 0
+let submit_full = Atomic.make 0
 let max_batch = 64
 
 let update_max cell v =
@@ -226,34 +226,47 @@ let ensure_worker shard =
          worker_loop shard))
 ;;
 
-(** Submit a raw frame for asynchronous parsing.
-    @return
-      [true] if queued, [false] if the queue is full or [handler] is not registered (the
-      caller must then process synchronously). *)
-let submit handler payload =
+(** Result of a non-blocking frame submission. [Full] means a worker owns the handler
+    and the queue is at capacity. *)
+type submit_status =
+  | Queued
+  | Full
+  | Unregistered
+
+(** Non-blocking submit. Never waits: the caller chooses feed-specific backpressure or
+    drop/resync policy on [Full]. Decoding inline while a worker is running races the
+    single-writer feed state, so [Full] must never fall back to inline decoding. *)
+let try_submit handler payload : submit_status =
   (* Receive time before any queueing, so one-way feed latency excludes our backlog. *)
   let recv = Unix.gettimeofday () in
   match StringMap.find_opt handler (Atomic.get handlers) with
   | None ->
     ignore (Atomic.fetch_and_add submit_fallbacks 1);
-    false
+    Unregistered
   | Some (shard, _, _) ->
     ensure_worker shard;
     ignore (Atomic.fetch_and_add frames_submitted 1);
     Mutex.lock shard.mutex;
-    let depth = Queue.length shard.queue in
-    let ok =
-      if depth >= queue_capacity
-      then false
-      else (
-        Queue.push (handler, payload, recv) shard.queue;
-        true)
-    in
-    if ok then Condition.signal shard.condition;
-    Mutex.unlock shard.mutex;
-    update_max shard.high_water (if ok then depth + 1 else depth);
-    if not ok then ignore (Atomic.fetch_and_add submit_fallbacks 1);
-    ok
+    if Queue.length shard.queue >= queue_capacity
+    then (
+      Mutex.unlock shard.mutex;
+      ignore (Atomic.fetch_and_add submit_full 1);
+      Full)
+    else (
+      Queue.push (handler, payload, recv) shard.queue;
+      let depth = Queue.length shard.queue in
+      Condition.signal shard.condition;
+      Mutex.unlock shard.mutex;
+      update_max shard.high_water depth;
+      Queued)
+;;
+
+(** Bool form: [true] only when queued. [false] can mean [Full] or [Unregistered];
+    callers that might decode inline must use {!try_submit} to distinguish them. *)
+let submit handler payload =
+  match try_submit handler payload with
+  | Queued -> true
+  | Full | Unregistered -> false
 ;;
 
 (** Number of batch drains completed across shards (diagnostics). *)
@@ -265,10 +278,11 @@ let frames_submitted () = Atomic.get frames_submitted
 (** Frames the parse domains have run handlers for (diagnostics). *)
 let frames_processed () = Atomic.get frames_processed
 
-(** [submit] failures: frames the caller parsed inline because the queue was full or no
-    handler was registered. A non-zero rate means a parse domain is saturated and hot
-    paths are paying parse cost (diagnostics). *)
+(** Unregistered submissions handled inline on the caller's thread (diagnostics). *)
 let fallbacks () = Atomic.get submit_fallbacks
+
+(** Submissions that observed a full shard queue (diagnostics). *)
+let queue_full_count () = Atomic.get submit_full
 
 (** Current queued frames across all shards (diagnostics). *)
 let queue_length () =
@@ -312,14 +326,15 @@ let venue_handler_name venue = "decode:" ^ venue
     one. *)
 let register_venue_decoder ~venue decoder = register (venue_handler_name venue) decoder
 
-(** Submit a raw [payload] for [venue] to its parse domain.
-    @return
-      [true] if queued; [false] if the queue is full OR no decoder has been registered for
-      [venue] yet. Either way the caller MUST decode inline: a [false] never means the
-      frame was handled. *)
-let submit_frame venue payload =
+let try_submit_frame venue payload : submit_status =
   let name = venue_handler_name venue in
-  if StringMap.mem name (Atomic.get handlers) then submit name payload else false
+  if StringMap.mem name (Atomic.get handlers) then try_submit name payload else Unregistered
+;;
+
+let submit_frame venue payload =
+  match try_submit_frame venue payload with
+  | Queued -> true
+  | Full | Unregistered -> false
 ;;
 
 (** Whether [venue]'s decoder is registered, i.e. whether [submit_frame] can ever queue a

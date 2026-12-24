@@ -191,6 +191,20 @@ let publish_balance_update storage_key balance =
     }
 ;;
 
+(** Zero balances that were present in a previous authoritative snapshot but are
+    omitted from the new one. Omitted keys in incremental [update] frames are not
+    touched; only full snapshots replace the whole balance map. *)
+let clear_omitted_balances ~keep =
+  List.iter
+    (fun asset ->
+      if not (Hashtbl.mem keep asset)
+      then (
+        let store = get_balance_store asset in
+        if BalanceStore.get_balance store <> 0.0
+        then publish_balance_update asset 0.0))
+    (get_all_assets ())
+;;
+
 let process_asset_balances json =
   let open Yojson.Safe.Util in
   let account_data =
@@ -210,32 +224,56 @@ let process_asset_balances json =
     else None
   in
   let val_of o = Option.value o ~default:0.0 in
-  let acct_collateral = val_of (extract_float_opt "collateral") in
-  let acct_available = val_of (extract_float_opt "available_balance") in
-  let acct_margin = val_of (extract_float_opt "margin_balance") in
+  let acct_collateral_opt = extract_float_opt "collateral" in
+  let acct_available_opt = extract_float_opt "available_balance" in
+  let acct_margin_opt = extract_float_opt "margin_balance" in
+  let acct_collateral = val_of acct_collateral_opt in
+  let acct_available = val_of acct_available_opt in
+  let acct_margin = val_of acct_margin_opt in
   let unified_usdc = max acct_collateral (max acct_available acct_margin) in
-  if unified_usdc > 0.0
+  let updated_keys : (string, unit) Hashtbl.t = Hashtbl.create 8 in
+  let published_any = ref false in
+  (* Publish zero too when the account-level fields are present: an all-zero snapshot
+     must clear the previous positive collateral rather than leaving stale buying power. *)
+  if Option.is_some acct_collateral_opt
+     || Option.is_some acct_available_opt
+     || Option.is_some acct_margin_opt
   then (
     publish_balance_update "USDC" unified_usdc;
+    Hashtbl.replace updated_keys "USDC" ();
+    published_any := true;
     Logging.debug_f
       ~section
       "Unified USDC updated from account_all: %.6f (col:%.2f avail:%.2f)"
       unified_usdc
       acct_collateral
       acct_available);
-  let assets =
-    try member "assets" account_data |> to_assoc with
-    | _ -> []
+  let assets_node = member "assets" account_data in
+  let assets_present =
+    match assets_node with
+    | `Assoc _ -> true
+    | _ -> false
   in
-  if assets = []
+  let assets =
+    if assets_present then assets_node |> to_assoc else []
+  in
+  let raw_type =
+    try member "type" json |> to_string with
+    | _ -> "unknown"
+  in
+  let is_full_snapshot =
+    String.starts_with ~prefix:"snapshot" raw_type
+    || String.starts_with ~prefix:"subscribed" raw_type
+  in
+  if (not assets_present) || assets = []
   then
     Logging.debug_f
       ~section
       "Balance update has no assets field (type=%s, content=%s)"
-      (try member "type" json |> to_string with
-       | _ -> "unknown")
+      raw_type
       (Yojson.Safe.to_string account_data)
   else (
+    published_any := true;
     List.iter
       (fun (asset_id, balance_json) ->
         try
@@ -276,6 +314,7 @@ let process_asset_balances json =
           (match balance with
            | Some balance ->
              publish_balance_update normalized_key balance;
+             Hashtbl.replace updated_keys normalized_key ();
              Logging.debug_f ~section "Balance update: %s = %.8f" normalized_key balance
            | None ->
              Logging.warn_f
@@ -290,8 +329,14 @@ let process_asset_balances json =
             "Failed to parse balance for %s: %s"
             asset_id
             (Printexc.to_string exn))
-      assets;
-    notify_ready ())
+      assets);
+  (* A full snapshot is authoritative for the whole asset map: an asset withdrawn to
+     zero and therefore omitted must clear its previous positive balance. *)
+  if is_full_snapshot && assets_present
+  then (
+    clear_omitted_balances ~keep:updated_keys;
+    published_any := true);
+  if !published_any then notify_ready ()
 [@@ocaml.doc
   " Handles [account_all]/[account_all_assets] payloads: extracts account-level USDC\n\
   \    collateral (unified accounts) plus the per-asset balances map. "]
@@ -321,14 +366,25 @@ let process_user_stats json =
         | _ -> None)
       else None
     in
+    let c_opt = extract_float_opt "collateral" in
+    let m_opt = extract_float_opt "margin_balance" in
+    let w_opt = extract_float_opt "wallet_balance" in
+    let a_opt = extract_float_opt "account_value" in
+    let fields_present =
+      Option.is_some c_opt
+      || Option.is_some m_opt
+      || Option.is_some w_opt
+      || Option.is_some a_opt
+    in
     let val_of o = Option.value o ~default:0.0 in
-    let c = val_of (extract_float_opt "collateral") in
-    let m = val_of (extract_float_opt "margin_balance") in
-    let w = val_of (extract_float_opt "wallet_balance") in
-    let a = val_of (extract_float_opt "account_value") in
+    let c = val_of c_opt in
+    let m = val_of m_opt in
+    let w = val_of w_opt in
+    let a = val_of a_opt in
     let usdc_balance = max (max c m) (max w a) in
-    if usdc_balance > 0.0
+    if fields_present
     then (
+      (* An authoritative all-zero snapshot clears prior collateral. *)
       publish_balance_update "USDC" usdc_balance;
       Logging.debug_f
         ~section
@@ -338,21 +394,7 @@ let process_user_stats json =
         m
         w
         a;
-      notify_ready ())
-    else (
-      let existing = get_balance "USDC" in
-      if existing <= 0.0
-      then (
-        publish_balance_update "USDC" 0.0;
-        notify_ready ());
-      Logging.debug_f
-        ~section
-        "user_stats zero balance (existing=%.2f, col:%.2f mb:%.2f wb:%.2f av:%.2f)"
-        existing
-        c
-        m
-        w
-        a))
+      notify_ready ()))
 [@@ocaml.doc
   " Processes user_stats to maintain USDC balance for unified accounts. In\n\
   \    unified/cross-margin mode, USDC collateral lives at the account level (reported via\n\
@@ -488,41 +530,52 @@ let do_balance_refresh () =
                           asset_id, asset_json)
                         assets
                     in
-                    let has_usdc_in_assets =
+                    let is_usdc_asset aj =
+                      try member "symbol" aj |> to_string = "USDC" with
+                      | _ -> false
+                    in
+                    let has_positive_usdc_in_assets =
                       List.exists
                         (fun (_id, aj) ->
-                          let sym =
-                            try member "symbol" aj |> to_string with
-                            | _ -> ""
-                          in
-                          let bal =
-                            try Lighter_types.parse_json_float (member "balance" aj) with
-                            | _ -> 0.0
-                          in
-                          sym = "USDC" && bal > 0.0)
+                          is_usdc_asset aj
+                          &&
+                          (try
+                             Lighter_types.parse_json_float (member "balance" aj) > 0.0
+                           with
+                           | _ -> false))
                         assets_assoc
                     in
                     let final_assets =
-                      if has_usdc_in_assets
+                      if has_positive_usdc_in_assets
                       then assets_assoc
                       else (
-                        let collateral =
-                          try
-                            Lighter_types.parse_json_float (member "collateral" account)
-                          with
-                          | _ -> 0.0
+                        let collateral_opt =
+                          match member "collateral" account with
+                          | `Null -> None
+                          | v ->
+                            (try Some (Lighter_types.parse_json_float v) with
+                             | _ -> None)
                         in
-                        let available =
-                          try
-                            Lighter_types.parse_json_float
-                              (member "available_balance" account)
-                          with
-                          | _ -> 0.0
+                        let available_opt =
+                          match member "available_balance" account with
+                          | `Null -> None
+                          | v ->
+                            (try Some (Lighter_types.parse_json_float v) with
+                             | _ -> None)
                         in
-                        let usdc_balance = max collateral available in
-                        if usdc_balance > 0.0
-                        then
-                          assets_assoc
+                        let usdc_balance =
+                          max
+                            (Option.value collateral_opt ~default:0.0)
+                            (Option.value available_opt ~default:0.0)
+                        in
+                        if Option.is_some collateral_opt || Option.is_some available_opt
+                        then (
+                          (* Include zero so a fully withdrawn unified balance clears
+                             the cached USDC instead of keeping the old value. *)
+                          let other_assets =
+                            List.filter (fun (_id, aj) -> not (is_usdc_asset aj)) assets_assoc
+                          in
+                          other_assets
                           @ [ ( "3"
                               , `Assoc
                                   [ "symbol", `String "USDC"
@@ -531,7 +584,7 @@ let do_balance_refresh () =
                                     , `String (Printf.sprintf "%.6f" usdc_balance) )
                                   ; "locked_balance", `String "0.000000"
                                   ] )
-                            ]
+                            ])
                         else assets_assoc)
                     in
                     let synthetic_json =

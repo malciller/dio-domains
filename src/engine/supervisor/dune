@@ -15,6 +15,7 @@
   threads
   dio.lwt.unix
   dio.engine
+  dio.error_handling
   dio.oracle
   dio.strategies
   dio.kraken

@@ -12,9 +12,23 @@ let b64_encoded_sha1sum s =
   Base64.encode_exn Digestif.SHA1.(digest_string s |> to_raw_string)
 ;;
 
+let max_frame_bytes = 64 * 1024 * 1024
+
 module Rng = struct
-  let init ?(state = Random.get_state ()) () len =
-    String.init len (fun _ -> Char.chr (Random.State.bits state land 0xff))
+  let init ?state:_ () =
+    let pool = ref "" in
+    let pos = ref 0 in
+    fun len ->
+      if len <= 0
+      then ""
+      else (
+        if !pos + len > String.length !pool
+        then (
+          pool := Mirage_crypto_rng.generate ~len:(max 4096 len);
+          pos := 0);
+        let s = String.sub !pool !pos len in
+        pos := !pos + len;
+        s)
   ;;
 end
 
@@ -242,7 +256,7 @@ module Make (IO : IO) = struct
                        (Int64.shift_left (byte 5) 16)
                        (Int64.logor (Int64.shift_left (byte 6) 8) (byte 7)))))))
     in
-    if Int64.compare v (Int64.of_int max_int) > 0
+    if v < 0L || Int64.compare v (Int64.of_int max_int) > 0
     then failwith "websocket frame too large"
     else Int64.to_int v
   ;;
@@ -283,23 +297,32 @@ module Make (IO : IO) = struct
      than a string so the frame payload can be unmasked in place and only converted once,
      instead of Buffer -> string -> Bytes -> string. *)
   let read_exactly_bytes ic n =
-    let b = Bytes.create n in
-    let rec loop off remaining =
-      if remaining = 0
-      then Lwt.return b
-      else
-        IO.read_into ic b off remaining
-        >>= fun got ->
-        if got = 0 then Lwt.fail End_of_file else loop (off + got) (remaining - got)
-    in
-    loop 0 n
+    if n < 0 || n > max_frame_bytes
+    then
+      Lwt.fail
+        (Protocol_error
+           (Printf.sprintf
+              "websocket frame of %d bytes exceeds the %d byte cap"
+              n
+              max_frame_bytes))
+    else (
+      let b = Bytes.create n in
+      let rec loop off remaining =
+        if remaining = 0
+        then Lwt.return b
+        else
+          IO.read_into ic b off remaining
+          >>= fun got ->
+          if got = 0 then Lwt.fail End_of_file else loop (off + got) (remaining - got)
+      in
+      loop 0 n)
   ;;
 
   let read_exactly ic n =
     if n <= 0 then Lwt.return "" else read_exactly_bytes ic n >|= Bytes.unsafe_to_string
   ;;
 
-  let make_read_frame ?buf:_ ~mode:_ ic _oc () =
+  let make_read_frame ?buf:_ ~mode ic _oc () =
     read_exactly_bytes ic 2
     >>= fun hdr ->
     let b0 = Char.code (Bytes.unsafe_get hdr 0) in
@@ -318,6 +341,33 @@ module Make (IO : IO) = struct
     in
     read_len ()
     >>= fun payload_len ->
+    let opcode_ok =
+      match opcode with
+      | Frame.Opcode.Continuation
+      | Text
+      | Binary
+      | Close
+      | Ping
+      | Pong -> true
+      | Ctrl _ | Nonctrl _ -> false
+    in
+    let mask_ok =
+      match mode with
+      | Client _ -> not masked (* RFC 6455 §5.1: server frames must not be masked *)
+      | Server -> masked (* RFC 6455 §5.1: client frames must be masked *)
+    in
+    if extension <> 0
+    then Lwt.fail (Protocol_error "websocket frame has reserved bits set")
+    else if not opcode_ok
+    then Lwt.fail (Protocol_error "websocket frame has reserved opcode")
+    else if Frame.Opcode.is_ctrl opcode && ((not final) || payload_len > 125)
+    then Lwt.fail (Protocol_error "invalid websocket control frame")
+    else if not mask_ok
+    then
+      Lwt.fail
+        (Protocol_error
+           (if masked then "server sent a masked websocket frame" else "unmasked client websocket frame"))
+    else
     (if masked then read_exactly_bytes ic 4 else Lwt.return (Bytes.create 0))
     >>= fun key ->
     (if payload_len = 0

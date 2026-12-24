@@ -380,15 +380,15 @@ let prepare_init c =
 (** Fine path step 1c: resolve the effective bid/ask (fall back to the last price).
     Returns whether the cycle should continue. *)
 let resolve_book c =
-  if Float.is_nan c.cg_price
+  if (not (Float.is_finite c.cg_price)) || c.cg_price <= 0.0
   then (
     c.cg_continue <- false;
     false)
   else (
     let bid_price, ask_price =
-      if (not (Float.is_nan c.cg_bid))
+      if Float.is_finite c.cg_bid
          && c.cg_bid > 0.0
-         && (not (Float.is_nan c.cg_ask))
+         && Float.is_finite c.cg_ask
          && c.cg_ask > 0.0
       then c.cg_bid, c.cg_ask
       else c.cg_price, c.cg_price
@@ -594,7 +594,10 @@ let early_facts c (t : Strategy_runtime.t) =
     | Some s -> s.maker_fee > 0.0
     | None -> false
   in
-  Strategy_runtime.set_platform_bool t Slots.price_nan (Float.is_nan c.cg_price);
+  Strategy_runtime.set_platform_bool
+    t
+    Slots.price_nan
+    (not (Float.is_finite c.cg_price) || c.cg_price <= 0.0);
   Strategy_runtime.set_platform_bool t Slots.check_stale_balance check_stale_balance;
   Strategy_runtime.set_platform_bool t Slots.asset_balance_nan (Float.is_nan c.cg_abal);
   Strategy_runtime.set_platform_bool t Slots.quote_balance_nan (Float.is_nan c.cg_qbal);
@@ -695,7 +698,10 @@ let cycle_facts c (t : Strategy_runtime.t) =
   Strategy_runtime.set_platform_bool t Slots.oracle_halted c.cg_oracle_halted;
   Strategy_runtime.set_platform_bool t Slots.tif_recovery_pending pending;
   Strategy_runtime.set_platform_float t Slots.tif_recovery_since since;
-  Strategy_runtime.set_platform_bool t Slots.price_nan (Float.is_nan c.cg_price);
+  Strategy_runtime.set_platform_bool
+    t
+    Slots.price_nan
+    (not (Float.is_finite c.cg_price) || c.cg_price <= 0.0);
   Strategy_runtime.set_platform_bool t Slots.maker_fee_set maker_fee_set;
   Strategy_runtime.set_platform_bool t Slots.fee_refresh_due (c.cg_cycle land 0x3ff = 0);
   Strategy_runtime.set_platform_bool t Slots.check_stale_balance check_stale_balance;

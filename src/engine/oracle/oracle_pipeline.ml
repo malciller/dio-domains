@@ -37,7 +37,11 @@ type outcome =
 (** Current price of a series: the last bar's close. *)
 let current_price_of_series (s : Oracle_types.series) : float option =
   let n = Array.length s.bars in
-  if n = 0 then None else Some s.bars.(n - 1).close
+  if n = 0
+  then None
+  else
+    let close = s.bars.(n - 1).close in
+    if Float.is_finite close && close > 0.0 then Some close else None
 ;;
 
 (** All-time merged history for one asset: registry-backed venue series delta-fetched

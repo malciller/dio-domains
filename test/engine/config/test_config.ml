@@ -800,7 +800,15 @@ let test_read_config_keeps_last_good () =
       during_copy.cycle_mod;
     write {|{"trading": [], "cycle_mod": 4242}|};
     let recovered = Dio_engine.Config.read_config () in
-    Alcotest.(check int) "complete file replaces the fallback" 4242 recovered.cycle_mod)
+    Alcotest.(check int) "complete file replaces the fallback" 4242 recovered.cycle_mod;
+    (* A schema violation on hot reload must keep the last good config instead of
+       terminating the running engine. *)
+    write {|{"trading": [], "cycle_mod": 9999, "unknown_top_key": true}|};
+    let after_schema_error = Dio_engine.Config.read_config () in
+    Alcotest.(check int)
+      "schema violation on reload keeps last known good"
+      4242
+      after_schema_error.cycle_mod)
 ;;
 
 let test_flow_short_instance () =

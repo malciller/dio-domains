@@ -126,7 +126,9 @@ CAMLprim value dio_ssl_set_default_verify_paths(value vctx) {
 
 CAMLprim value dio_ssl_set_verify(value vctx, value vmodes, value vcallback) {
   CAMLparam3(vctx, vmodes, vcallback);
-  (void)vcallback;
+  if (Is_block(vcallback)) {
+    caml_failwith("SSL custom verify callbacks are not supported; pass None");
+  }
   int flags = 0;
   for (value l = vmodes; l != Val_emptylist; l = Field(l, 1)) {
     if (Int_val(Field(l, 0)) == 1) {

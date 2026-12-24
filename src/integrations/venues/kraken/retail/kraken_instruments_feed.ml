@@ -357,11 +357,23 @@ let fetch_from_rest symbols =
 (** Rounds [value] to the nearest multiple of [increment]. *)
 let round_to_increment value increment = Float.round (value /. increment) *. increment
 
-(** Rounds [qty] to the nearest valid quantity step for [info]. *)
-let round_quantity info qty = round_to_increment qty info.qty_increment
+(** Floors [value] to a multiple of [increment], tolerating floating-point drift such as
+    0.29 / 0.01 = 28.999999999999996 without rounding quantity upward past inventory. *)
+let floor_to_increment value increment =
+  if increment <= 0.0
+  then value
+  else (
+    let scaled = value /. increment in
+    let eps = Float.max 1e-9 (Float.abs scaled *. 1e-12) in
+    (if scaled >= 0.0 then Float.floor (scaled +. eps) else Float.ceil (scaled -. eps))
+    *. increment)
+;;
 
-(** Rounds [price] to the nearest valid tick for [info]. *)
-let round_price info price = round_to_increment price info.price_increment
+(** Floors [qty] to a valid quantity step for [info]. *)
+let round_quantity info qty = floor_to_increment qty info.qty_increment
+
+(** Floors [price] to a valid tick for [info]. *)
+let round_price info price = floor_to_increment price info.price_increment
 
 (** Validates [qty] and [price] against the constraints in [info]. Rounds both values to
     their respective increments, then checks minimum quantity, minimum cost (qty * price),

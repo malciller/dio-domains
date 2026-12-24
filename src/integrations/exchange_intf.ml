@@ -165,6 +165,12 @@ module Types = struct
     ; cl_ord_id : string option
     (** Client order id when the venue provides one (Hyperliquid cloid, Lighter
         client_order_id). *)
+    ; fee : float option
+    (** Venue-reported fee for the execution, in quote currency, when available. *)
+    ; is_maker : bool option
+    (** True when the venue classifies the fill as maker, false when taker, None when
+        the feed cannot tell. Used to charge the correct maker/taker fee in the oracle's
+        in-process balance projection. *)
     }
 
   (** Parameters controlling exponential backoff retry behavior. Canonical definition

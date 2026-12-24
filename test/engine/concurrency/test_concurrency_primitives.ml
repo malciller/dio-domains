@@ -240,6 +240,61 @@ let test_parse_worker_uniform_route () =
   Alcotest.(check string) "payload delivered to venue decoder" "uniform-frame" !last
 ;;
 
+
+let test_parse_worker_try_submit_statuses () =
+  let venue = "fullq_status" in
+  Alcotest.(check bool)
+    "unregistered reported distinctly"
+    true
+    (Concurrency.Parse_worker.try_submit_frame "definitely_unregistered_status" "x"
+     = Concurrency.Parse_worker.Unregistered);
+  Concurrency.Parse_worker.register_venue_decoder ~venue (fun _ -> ());
+  Alcotest.(check bool)
+    "registered submits queued"
+    true
+    (Concurrency.Parse_worker.try_submit_frame venue "frame"
+     = Concurrency.Parse_worker.Queued)
+;;
+
+let test_parse_worker_full_does_not_block () =
+  let name = "fullq:blocked_handler" in
+  let gate_mutex = Mutex.create () in
+  let gate_cond = Condition.create () in
+  let entered = Atomic.make false in
+  let release = ref false in
+  Concurrency.Parse_worker.register name (fun _ ->
+    Atomic.set entered true;
+    Mutex.lock gate_mutex;
+    while not !release do
+      Condition.wait gate_cond gate_mutex
+    done;
+    Mutex.unlock gate_mutex);
+  let rec wait_entered n =
+    if Atomic.get entered
+    then ()
+    else if n <= 0
+    then Alcotest.fail "worker never entered handler"
+    else (
+      Thread.delay 0.001;
+      wait_entered (n - 1))
+  in
+  let first = Concurrency.Parse_worker.try_submit name "first" in
+  Alcotest.(check bool) "first frame queued" true (first = Concurrency.Parse_worker.Queued);
+  wait_entered 500;
+  let rec fill accepted =
+    match Concurrency.Parse_worker.try_submit name "fill" with
+    | Concurrency.Parse_worker.Queued -> fill (accepted + 1)
+    | Concurrency.Parse_worker.Full -> accepted
+    | Concurrency.Parse_worker.Unregistered -> Alcotest.fail "handler disappeared"
+  in
+  let accepted = fill 0 in
+  Alcotest.(check bool) "queue reached capacity" true (accepted > 0);
+  Mutex.lock gate_mutex;
+  release := true;
+  Condition.broadcast gate_cond;
+  Mutex.unlock gate_mutex
+;;
+
 let test_parse_worker_records_feed_stages () =
   let venue = "instr" in
   let hits = Atomic.make 0 in
@@ -354,6 +409,14 @@ let () =
     ; ( "parse_worker"
       , [ Alcotest.test_case "roundtrip" `Quick test_parse_worker_roundtrip
         ; Alcotest.test_case "uniform_route" `Quick test_parse_worker_uniform_route
+        ; Alcotest.test_case
+            "try_submit statuses"
+            `Quick
+            test_parse_worker_try_submit_statuses
+        ; Alcotest.test_case
+            "full queue is nonblocking"
+            `Quick
+            test_parse_worker_full_does_not_block
         ; Alcotest.test_case
             "feed stages recorded"
             `Quick

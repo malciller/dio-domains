@@ -1218,12 +1218,35 @@ module type S = sig
     -> unit
 
   val handle_order_filled
-    :  now:float
+    :  ?event_ts:float
+    -> now:float
     -> string
     -> string
     -> order_side
     -> fill_price:float
     -> fill_qty:float
+    -> string option
+    -> unit
+
+  val handle_order_partially_filled
+    :  ?event_ts:float
+    -> now:float
+    -> string
+    -> string
+    -> order_side
+    -> fill_price:float
+    -> cum_fill_qty:float
+    -> string option
+    -> unit
+
+  val handle_order_cancelled_with_fill
+    :  ?event_ts:float
+    -> now:float
+    -> string
+    -> string
+    -> order_side
+    -> filled_qty:float
+    -> avg_price:float
     -> string option
     -> unit
 

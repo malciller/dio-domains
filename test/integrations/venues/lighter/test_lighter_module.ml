@@ -92,9 +92,13 @@ let test_classify_send_tx_reply () =
     true
     (is_ok (Lighter.Actions.classify_send_tx_reply {|{"code":200,"tx_hash":"0xabc"}|}));
   Alcotest.(check bool)
-    "non-JSON body falls back to the HTTP status"
-    true
+    "non-JSON body fails closed"
+    false
     (is_ok (Lighter.Actions.classify_send_tx_reply "ok"));
+  Alcotest.(check bool)
+    "JSON without code fails closed"
+    false
+    (is_ok (Lighter.Actions.classify_send_tx_reply {|{"tx_hash":"0xabc"}|}));
   match
     Lighter.Actions.classify_send_tx_reply
       {|{"code":21107,"message":"reduce only would not reduce position"}|}

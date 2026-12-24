@@ -103,6 +103,60 @@ let forget_userref client_order_id =
   Mutex.unlock user_refs_mutex
 ;;
 
+(** Order attributes the account stream does not echo back reliably (post-only, order
+    type, time in force). Registered at placement keyed by client order id and transferred
+    to the venue order id on adoption so cancel/replace flows such as TIF renewal can
+    rebuild the exact safety semantics. *)
+type order_attributes =
+  { post_only : bool
+  ; order_type : Dio_exchange.Exchange_intf.Types.order_type
+  ; time_in_force : Dio_exchange.Exchange_intf.Types.time_in_force
+  }
+
+let order_attributes : (string, order_attributes) Hashtbl.t = Hashtbl.create 64
+let order_attributes_mutex = Mutex.create ()
+
+let register_order_attributes
+  ~client_order_id
+  ~post_only
+  ~order_type
+  ~time_in_force
+  =
+  if not (String.equal client_order_id "")
+  then (
+    Mutex.lock order_attributes_mutex;
+    Hashtbl.replace
+      order_attributes
+      client_order_id
+      { post_only; order_type; time_in_force };
+    Mutex.unlock order_attributes_mutex)
+;;
+
+let lookup_order_attributes order_id =
+  Mutex.lock order_attributes_mutex;
+  let attrs = Hashtbl.find_opt order_attributes order_id in
+  Mutex.unlock order_attributes_mutex;
+  attrs
+;;
+
+let forget_order_attributes order_id =
+  Mutex.lock order_attributes_mutex;
+  Hashtbl.remove order_attributes order_id;
+  Mutex.unlock order_attributes_mutex
+;;
+
+let transfer_order_attributes ~from_id ~to_id =
+  if (not (String.equal from_id to_id)) && not (String.equal from_id "")
+  then (
+    Mutex.lock order_attributes_mutex;
+    (match Hashtbl.find_opt order_attributes from_id with
+     | Some a ->
+       Hashtbl.replace order_attributes to_id a;
+       Hashtbl.remove order_attributes from_id
+     | None -> ());
+    Mutex.unlock order_attributes_mutex)
+;;
+
 (** Lock-free ring buffer of execution events, one per symbol. *)
 module RingBuffer = Concurrency.Ring_buffer.RingBuffer
 
@@ -128,6 +182,9 @@ type store =
   (** Order id -> first snapshot time that omitted it. A missing order is cancelled only
       on a later snapshot, so a transient or partial REST snapshot cannot wipe live
       tracking. Cleared whenever the order is seen again. *)
+  ; terminal_filled : (string, float) Hashtbl.t
+  (** Order id -> cumulative fill quantity at its terminal event. Bounded; used by TIF
+      renewal to avoid replacing an order that filled while the cancel propagated. *)
   }
 
 let stores = Ds.Cow_table.create ~shard_count:32 ()
@@ -230,6 +287,7 @@ let get_symbol_store symbol =
             ; changes = Atomic.make []
             ; changes_overflow = Atomic.make false
             ; missing_since = Hashtbl.create 8
+            ; terminal_filled = Hashtbl.create 32
             }
           in
           Ds.Cow_table.set stores symbol store;
@@ -329,11 +387,17 @@ let update_orders_internal store (event : execution_event) =
         forget_fill_increment ~order_id:event.order_id;
         Hashtbl.remove store.open_orders event.order_id;
         Hashtbl.remove store.missing_since event.order_id;
+        if Hashtbl.length store.terminal_filled > 4096
+        then Hashtbl.reset store.terminal_filled;
+        Hashtbl.replace store.terminal_filled event.order_id event.cum_qty;
         note_change store event.order_id None;
         publish_open_orders_cache store;
         forget_userref event.order_id;
+        forget_order_attributes event.order_id;
         (match resolved_cl_ord_id with
-         | Some c when not (String.equal c event.order_id) -> forget_userref c
+         | Some c when not (String.equal c event.order_id) ->
+           forget_userref c;
+           forget_order_attributes c
          | _ -> ());
         Mutex.lock initialization_mutex;
         Fun.protect
@@ -356,6 +420,9 @@ let update_orders_internal store (event : execution_event) =
              | Some o -> o.order_reduce_only
              | None -> None)
         in
+        (match resolved_cl_ord_id with
+         | Some c -> transfer_order_attributes ~from_id:c ~to_id:event.order_id
+         | None -> ());
         let order : open_order =
           { order_id = event.order_id
           ; symbol = event.symbol
@@ -375,6 +442,7 @@ let update_orders_internal store (event : execution_event) =
         in
         Hashtbl.replace store.open_orders event.order_id order;
         Hashtbl.remove store.missing_since event.order_id;
+        Hashtbl.remove store.terminal_filled event.order_id;
         note_change store event.order_id (Some order);
         publish_open_orders_cache store;
         Mutex.lock initialization_mutex;
@@ -390,6 +458,14 @@ let update_orders_internal store (event : execution_event) =
 (* --- Public query interface --- *)
 
 (** Lock-free read of a single open order by ID from the atomic cache. *)
+let get_terminal_filled_qty symbol order_id =
+  let store = get_symbol_store symbol in
+  Mutex.lock store.orders_mutex;
+  let r = Hashtbl.find_opt store.terminal_filled order_id in
+  Mutex.unlock store.orders_mutex;
+  r
+;;
+
 let[@inline always] get_open_order symbol order_id =
   let store = get_symbol_store symbol in
   let orders = Atomic.get store.open_orders_cache in
@@ -489,6 +565,7 @@ let clear_all_open_orders () =
           total_removed := !total_removed + count;
           Hashtbl.clear store.open_orders;
           Hashtbl.clear store.missing_since;
+          Hashtbl.clear store.terminal_filled;
           Atomic.set store.changes_overflow true;
           publish_open_orders_cache store;
           Atomic.set store.ready false))
@@ -514,8 +591,21 @@ let inject_order
   ?cl_ord_id
   ?order_userref
   ?reduce_only
+  ?(post_only = false)
+  ?(order_type = Dio_exchange.Exchange_intf.Types.Limit)
+  ?(time_in_force = Dio_exchange.Exchange_intf.Types.GTC)
   ()
   =
+  (* Preserve the attributes registered at placement for this client order id; only
+     synthesize defaults when [inject_order] is called without a prior registration. *)
+  (match lookup_order_attributes order_id with
+   | Some _ -> ()
+   | None ->
+     register_order_attributes
+       ~client_order_id:order_id
+       ~post_only
+       ~order_type
+       ~time_in_force);
   let store = get_symbol_store symbol in
   let now = Unix.gettimeofday () in
   let event : execution_event =
@@ -944,6 +1034,22 @@ let process_account_orders_update json =
                     adopted_client_id
                     order_id
                     symbol));
+              (* Carry the local userref forward when the venue omitted
+                 client_order_id and we adopted the optimistic copy. Transfer the lookup
+                 to the venue order id so later deltas retain attribution too. *)
+              let adopted_userref =
+                if adopted_client_id <> ""
+                then (
+                  transfer_order_attributes
+                    ~from_id:adopted_client_id
+                    ~to_id:order_id;
+                  match lookup_userref adopted_client_id with
+                  | Some u ->
+                    register_userref ~client_order_id:order_id ~userref:u;
+                    Some u
+                  | None -> lookup_userref order_id)
+                else None
+              in
               let event : execution_event =
                 { order_id
                 ; symbol
@@ -961,7 +1067,20 @@ let process_account_orders_update json =
                        try member "order_userref" order_json |> to_int with
                        | _ -> 0
                      with
-                     | 0 -> lookup_userref client_order_id
+                     | 0 ->
+                       (match adopted_userref with
+                        | Some _ as u -> u
+                        | None ->
+                          (match
+                             List.find_map
+                               (fun key ->
+                                 if String.equal key ""
+                                 then None
+                                 else lookup_userref key)
+                               [ client_order_id; adopted_client_id; order_id ]
+                           with
+                           | Some _ as u -> u
+                           | None -> lookup_userref client_order_id))
                      | n -> Some n)
                 ; reduce_only = parse_reduce_only order_json
                 }

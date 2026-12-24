@@ -155,8 +155,21 @@ let record_fill
       let entry =
         if st.pending_close && st.close_entry > 0.0 then st.close_entry else st.entry
       in
-      let realized = realized_close ~entry ~price ~qty ~fee_rate in
-      Store.record_close_fill st ~price ~qty ~realized ~fee ~kind ~ts:now
+      let entry_fee = Store.entry_fee_for_close st ~qty in
+      (* Net the close PnL of both legs' fees: the closing fee plus the proportional
+         entry fee carried for the quantity being closed. *)
+      let realized = realized_close ~entry ~price ~qty ~fee_rate -. entry_fee in
+      Store.record_close_fill
+        st
+        ~price
+        ~qty
+        ~realized
+        ~fee
+        ~entry_fee
+        ~kind
+        ~ts:now
+    | Common.Carry_perp, Common.Sell ->
+      Store.record_entry_fill st ~qty ~fee ~kind ~ts:now
     | Common.Carry_spot, Common.Buy ->
       Store.record_spot_fill st ~price ~qty ~realized:0.0 ~fee ~kind ~ts:now
     | _ -> st

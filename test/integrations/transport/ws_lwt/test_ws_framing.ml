@@ -50,12 +50,15 @@ let key_fn _ = key
 let encode content =
   let frame = Websocket.Frame.create ~content () in
   let buf = Buffer.create 64 in
-  Wire.write_frame_to_buf ~mode:(Wire.Client key_fn) buf frame;
+  Wire.write_frame_to_buf ~mode:Wire.Server buf frame;
   Buffer.contents buf
 ;;
 
 let test_encoder_bytes () =
-  let wire = encode "A" in
+  let frame = Websocket.Frame.create ~content:"A" () in
+  let buf = Buffer.create 64 in
+  Wire.write_frame_to_buf ~mode:(Wire.Client key_fn) buf frame;
+  let wire = Buffer.contents buf in
   let expected = "\x81\x81" ^ key ^ String.make 1 (Char.chr (Char.code 'A' lxor 0x01)) in
   Alcotest.(check string) "known frame bytes" expected wire
 ;;
@@ -72,6 +75,30 @@ let roundtrip len =
     decoded.Websocket.Frame.content;
   Alcotest.(check bool) "final" true decoded.Websocket.Frame.final;
   Alcotest.(check int) "consumed exactly the frame" (String.length wire) ic.Mem.pos
+;;
+
+let expect_protocol_error name wire mode =
+  let ic = { Mem.src = wire; pos = 0 } in
+  let oc = Buffer.create 0 in
+  match Lwt_main.run (Wire.make_read_frame ~mode ic oc ()) with
+  | _ -> Alcotest.fail name
+  | exception Websocket.Protocol_error _ -> ()
+;;
+
+let test_mask_policy () =
+  (* A masked server frame must be rejected by the client, and an unmasked client frame
+     must be rejected by the server. *)
+  let frame = Websocket.Frame.create ~content:"hi" () in
+  let client_buf = Buffer.create 32 in
+  Wire.write_frame_to_buf ~mode:(Wire.Client key_fn) client_buf frame;
+  expect_protocol_error
+    "client accepted masked server frame"
+    (Buffer.contents client_buf)
+    (Wire.Client key_fn);
+  expect_protocol_error
+    "server accepted unmasked client frame"
+    (encode "hi")
+    Wire.Server
 ;;
 
 let test_lengths () =
@@ -91,6 +118,7 @@ let () =
       , [ Alcotest.test_case "encoder bytes" `Quick test_encoder_bytes
         ; Alcotest.test_case "roundtrip lengths" `Quick test_lengths
         ; Alcotest.test_case "mask tails" `Quick test_mask_tails
+        ; Alcotest.test_case "mask policy" `Quick test_mask_policy
         ] )
     ]
 ;;
