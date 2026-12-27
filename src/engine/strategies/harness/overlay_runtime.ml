@@ -236,7 +236,10 @@ let record_execution_fill
 (** Apply one actual venue funding payment. Returns false for a duplicate event. *)
 let record_funding ~exchange ~symbol ~id ~amount ~now (r : Store.t ref) =
   let st = !r in
-  if st.entry_fee_qty <= 1e-12
+  let before_episode =
+    st.episode_started_at > 0.0 && now +. 1.0 < st.episode_started_at
+  in
+  if st.entry_fee_qty <= 1e-12 || before_episode
   then (
     (* Funding while flat belongs to no short episode, but remember the event ID so a
        later entry cannot accidentally consume it. *)

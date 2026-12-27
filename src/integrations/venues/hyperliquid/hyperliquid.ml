@@ -39,6 +39,8 @@ module Positions = Hyperliquid_positions
 
 module Dex_positions = Hyperliquid_dex_positions
 
+module Funding_history = Hyperliquid_funding_history
+
 (** Account abstraction mode ([unifiedAccount] / [portfolioMargin] / standard). *)
 module Account_mode = Hyperliquid_account_mode
 

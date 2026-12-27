@@ -75,6 +75,9 @@ let[@inline] note_lookup hit =
 
 let stores = Atomic.make 0
 let sweeps = Atomic.make 0
+let generation = Atomic.make 0
+
+let get_generation () = Atomic.get generation
 
 (** Default entry TTL in seconds (600s = 10 minutes). *)
 let default_ttl = Concurrency.Cache_limits.fee_cache_ttl
@@ -156,6 +159,7 @@ let store_fees ~exchange ~symbol ~maker_fee ~taker_fee ~ttl_seconds =
     if Atomic.compare_and_set fee_cache map new_map then () else loop ()
   in
   loop ();
+  Atomic.incr generation;
   Logging.debug_f
     ~section
     "Cached fees for %s: maker=%.6f, taker=%.6f (TTL: %.0fs, cache size: %d)"

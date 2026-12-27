@@ -10,7 +10,7 @@ type funding_event =
   ; id : string
   }
 
-let buffer : funding_event RingBuffer.t = RingBuffer.create 256
+let buffer : funding_event RingBuffer.t = RingBuffer.create 16384
 let write_lock = Atomic.make false
 
 let rec acquire_write () =

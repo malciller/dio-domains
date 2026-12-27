@@ -162,7 +162,10 @@ let initialize_feeds () : (Dio_engine.Config.trading_config list * string) Lwt.t
     | None -> "iex"
   in
   if has_hyperliquid
-  then Hyperliquid.Module.Hyperliquid_impl.set_testnet hyperliquid_testnet;
+  then (
+    Hyperliquid.Module.Hyperliquid_impl.set_testnet hyperliquid_testnet;
+    Lwt.async (fun () ->
+      Hyperliquid.Funding_history.backfill ~testnet:hyperliquid_testnet ()));
   if has_ibkr then Ibkr.Module.Config.set_testnet ibkr_testnet;
   if has_alpaca
   then (

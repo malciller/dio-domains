@@ -68,6 +68,8 @@ type t =
   (** Advances on every recycle close fill. *)
   ; recycle_credit_seen : int
   (** Credit cursor; prevents double credit after a crash. *)
+  ; episode_started_at : float
+  (** Open-short fill timestamp; funding earlier than this belongs to no live episode. *)
   ; funding_unallocated : float
   (** Signed funding not yet allocated to a closed quantity. Positive = received. *)
   ; funding_total : float
@@ -114,6 +116,7 @@ let default =
   ; close_campaign = None
   ; recycle_credit_seq = 0
   ; recycle_credit_seen = 0
+  ; episode_started_at = 0.0
   ; funding_unallocated = 0.0
   ; funding_total = 0.0
   ; funding_seen_ids = []
@@ -269,6 +272,7 @@ let of_json json =
   ; close_campaign = campaign_of_json json
   ; recycle_credit_seq = 0
   ; recycle_credit_seen = 0
+  ; episode_started_at = 0.0
   ; funding_unallocated = get_float json "funding_unallocated" 0.0
   ; funding_total = get_float json "funding_total" 0.0
   ; funding_seen_ids = get_string_list json "funding_seen_ids"
@@ -281,7 +285,12 @@ let of_json json =
   let recycle_credit_seen =
     get_int json "recycle_credit_seen" recycle_credit_seq
   in
-  { base with recycle_credit_seq; recycle_credit_seen }
+  let episode_started_at =
+    match get_float json "episode_started_at" (-1.0) with
+    | x when x >= 0.0 -> x
+    | _ -> if base.entry_fee_qty > 1e-12 then base.updated_at else 0.0
+  in
+  { base with recycle_credit_seq; recycle_credit_seen; episode_started_at }
 ;;
 
 let fill_field name = function
@@ -325,6 +334,7 @@ let to_json (x : t) =
      ; "full_balance_ref", `Bool x.full_balance_ref
      ; "recycle_credit_seq", `Int x.recycle_credit_seq
      ; "recycle_credit_seen", `Int x.recycle_credit_seen
+     ; "episode_started_at", `Float x.episode_started_at
      ; "funding_unallocated", `Float x.funding_unallocated
      ; "funding_total", `Float x.funding_total
      ; ( "fill_progress"
@@ -437,7 +447,7 @@ let remember_funding_id t ~id =
   then t
   else if List.mem id t.funding_seen_ids
   then t
-  else { t with funding_seen_ids = id :: List.filteri (fun i _ -> i < 255) t.funding_seen_ids }
+  else { t with funding_seen_ids = id :: List.filteri (fun i _ -> i < 4095) t.funding_seen_ids }
 ;;
 
 let apply_funding_payment t ~id ~amount ~ts =
@@ -456,9 +466,15 @@ let record_entry_fill t ~qty ~fee ~kind:_ ~ts =
     | Some c -> Some { c with cc_target_qty = c.cc_target_qty +. added }
     | None -> None
   in
+  let episode_started_at =
+    if t.entry_fee_qty <= 1e-12 && added > 0.0
+    then ts
+    else t.episode_started_at
+  in
   { t with
     entry_fee_total = t.entry_fee_total +. Float.max 0.0 fee
   ; entry_fee_qty = t.entry_fee_qty +. added
+  ; episode_started_at
   ; close_campaign
   ; updated_at = ts
   }
@@ -529,6 +545,8 @@ let record_close_fill
       (t.recycle_realized_total +. if is_recycle then realized else 0.0)
   ; entry_fee_total = remaining_fee
   ; entry_fee_qty = remaining_qty
+  ; episode_started_at =
+      (if remaining_qty <= 1e-12 then 0.0 else t.episode_started_at)
   ; close_campaign = campaign
   ; funding_unallocated = remaining_funding
   ; last_close = Some { price; qty; realized; fee; market = "perp"; kind; ts }

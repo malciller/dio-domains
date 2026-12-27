@@ -1740,52 +1740,11 @@ let process_user_events data_json =
       }
 ;;
 
-let float_of_json = function
-  | `Float f -> Some f
-  | `Int i -> Some (float_of_int i)
-  | `Intlit s | `String s -> (try Some (float_of_string s) with | _ -> None)
-  | _ -> None
-;;
-
 let process_user_fundings data =
   let open Yojson.Safe.Util in
-  let push row =
-    try
-      let coin = row |> member "coin" |> to_string in
-      let amount =
-        match float_of_json (row |> member "funding") with
-        | Some f -> f
-        | None -> 0.0
-      in
-      let time_s =
-        match float_of_json (row |> member "time") with
-        | Some t when t > 1e12 -> t /. 1000.0
-        | Some t -> t
-        | None -> Unix.gettimeofday ()
-      in
-      let id =
-        Printf.sprintf
-          "hl:%s:%.3f:%.12g"
-          coin
-          time_s
-          amount
-      in
-      Concurrency.Funding_event_bus.publish
-        { Concurrency.Funding_event_bus.venue = "hyperliquid"
-        ; coin
-        ; amount
-        ; timestamp = time_s
-        ; id
-        }
-    with
-    | _ -> ()
-  in
   match data |> member "fundings" with
-  | `List rows -> List.iter push rows
-  | _ ->
-    (match data with
-     | `List rows -> List.iter push rows
-     | _ -> ())
+  | `List rows -> ignore (Hyperliquid_funding_history.publish_rows (`List rows))
+  | _ -> ignore (Hyperliquid_funding_history.publish_rows data)
 ;;
 
 let process_market_data json =

@@ -2895,21 +2895,32 @@ let asset_domain_worker
                 ~symbol:asset_with_fees.symbol))
       | None -> None
     in
-    let carry_exit_fee_rate =
+    let carry_exit_fee_source =
       match overlay_controller with
-      | Some c ->
-        let exchange, symbol = c.oc_hedge_exchange, c.oc_hedge_symbol in
-        let default_maker, _ =
-          Dio_oracle.Oracle_fees.default_or_configured_fees
-            ~exchange
-            ~symbol
-            ~configured:None
-        in
-        Dio_strategies.Strategy_venue.resolve_fee_rate
-          ~configured:None
-          ~cached:(Dio_strategies.Fee_cache.get_maker_fee ~exchange ~symbol)
-          ~current:default_maker
-      | None -> 0.0
+      | Some c -> Some (c.oc_hedge_exchange, c.oc_hedge_symbol)
+      | None -> None
+    in
+    let carry_exit_fee_gen = ref (-1) in
+    let carry_exit_fee_rate = ref 0.0 in
+    let refresh_carry_exit_fee () =
+      match carry_exit_fee_source with
+      | Some (exchange, symbol) ->
+        let gen = Dio_strategies.Fee_cache.get_generation () in
+        if gen <> !carry_exit_fee_gen
+        then (
+          let default_maker, _ =
+            Dio_oracle.Oracle_fees.default_or_configured_fees
+              ~exchange
+              ~symbol
+              ~configured:None
+          in
+          carry_exit_fee_rate
+          := Dio_strategies.Strategy_venue.resolve_fee_rate
+               ~configured:None
+               ~cached:(Dio_strategies.Fee_cache.get_maker_fee ~exchange ~symbol)
+               ~current:default_maker;
+          carry_exit_fee_gen := gen)
+      | None -> ()
     in
     let carry_funding_match =
       match overlay_controller with
@@ -3901,8 +3912,9 @@ let asset_domain_worker
                      octx.cg_ask <- event.avg_price;
                      octx.cg_overlay_accumulated <- -1.0;
                      drain_overlay_funding ();
+                     refresh_carry_exit_fee ();
                      octx.cg_carry <- Option.map (fun r -> !r) overlay_carry;
-                     octx.cg_carry_exit_fee_rate <- carry_exit_fee_rate;
+                     octx.cg_carry_exit_fee_rate <- !carry_exit_fee_rate;
                      let fields =
                        [ "now", Dio_strategies.Strategy_expr.V_float now_exec
                        ; "order_id", Dio_strategies.Strategy_expr.V_string event.order_id
@@ -5034,8 +5046,9 @@ let asset_domain_worker
          in
          ctx.cg_reserve_share <- share;
          drain_overlay_funding ();
+         refresh_carry_exit_fee ();
          ctx.cg_carry <- Option.map (fun r -> !r) overlay_carry;
-         ctx.cg_carry_exit_fee_rate <- carry_exit_fee_rate;
+         ctx.cg_carry_exit_fee_rate <- !carry_exit_fee_rate;
          let t_ctl_prep =
            if latency_this_cycle && t_overlay > 0 then Monotonic_clock.now_ns () else 0
          in
