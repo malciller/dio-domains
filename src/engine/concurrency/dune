@@ -19,6 +19,7 @@
   Exchange_wakeup
   Lwt_util
   Fill_event_bus
+  Funding_event_bus
   Oracle_wakeup
   Parse_worker
   Parse_worker_lwt

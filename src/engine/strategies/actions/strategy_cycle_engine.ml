@@ -64,6 +64,7 @@ type ctx =
       here would be sized against a book the venue no longer has. The hold lifts as soon
       as a position snapshot newer than the fill is published - never by a clock. *)
   ; mutable cg_perp_fill_at : float
+  ; mutable cg_carry_exit_fee_rate : float
   ; mutable cg_hold_active : bool
   (** Last order attempt was held, so the transition logs once with no clock. *)
   ; mutable cg_price : float
@@ -203,6 +204,7 @@ let create () =
   ; cg_overlay_spot_symbol = ""
   ; cg_last_leverage = 0.0
   ; cg_perp_fill_at = 0.0
+  ; cg_carry_exit_fee_rate = 0.0
   ; cg_hold_active = false
   ; cg_price = nan
   ; cg_bid = nan
@@ -996,6 +998,23 @@ let market_facts_io (io : Strategy_runtime.facts_io) c =
        Slots.carry_recycle_realized_total
        cs.Dio_persistence.Overlay_state_store.recycle_realized_total;
      seti Slots.carry_recycle_seq cs.Dio_persistence.Overlay_state_store.recycle_seq;
+     seti
+       Slots.carry_recycle_credit_seq
+       cs.Dio_persistence.Overlay_state_store.recycle_credit_seq;
+     setf
+       Slots.carry_close_remaining
+       (match cs.Dio_persistence.Overlay_state_store.close_campaign with
+        | Some c ->
+          Float.max 0.0 (c.cc_target_qty -. c.cc_closed_qty)
+        | None -> 0.0);
+     setf
+       Slots.carry_entry_fee_per_unit
+       (if cs.Dio_persistence.Overlay_state_store.entry_fee_qty > 1e-12
+        then
+          cs.Dio_persistence.Overlay_state_store.entry_fee_total
+          /. cs.Dio_persistence.Overlay_state_store.entry_fee_qty
+        else 0.0);
+     setf Slots.carry_exit_fee_rate c.cg_carry_exit_fee_rate;
      setf Slots.carry_spot_price spot_price;
      setf Slots.carry_spot_qty spot_qty;
      seti Slots.carry_spot_seq cs.Dio_persistence.Overlay_state_store.spot_seq
@@ -1009,6 +1028,10 @@ let market_facts_io (io : Strategy_runtime.facts_io) c =
      seti Slots.carry_close_seq 0;
      setf Slots.carry_recycle_realized_total 0.0;
      seti Slots.carry_recycle_seq 0;
+     seti Slots.carry_recycle_credit_seq 0;
+     setf Slots.carry_close_remaining 0.0;
+     setf Slots.carry_entry_fee_per_unit 0.0;
+     setf Slots.carry_exit_fee_rate 0.0;
      setf Slots.carry_spot_price 0.0;
      setf Slots.carry_spot_qty 0.0;
      seti Slots.carry_spot_seq 0);

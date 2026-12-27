@@ -2296,6 +2296,11 @@ let asset_domain_worker
                ; ( "min_entry_margin_ratio"
                  , Dio_strategies.Strategy_expr.V_float p.min_entry_margin_ratio )
                ; "min_liq_mult", Dio_strategies.Strategy_expr.V_float p.min_liq_mult
+               ; "min_funding_apr", Dio_strategies.Strategy_expr.V_float p.min_funding_apr
+               ; ( "min_basis_premium"
+                 , Dio_strategies.Strategy_expr.V_float p.min_basis_premium )
+               ; "stress_rise", Dio_strategies.Strategy_expr.V_float p.stress_rise
+               ; "stress_buffer", Dio_strategies.Strategy_expr.V_float p.stress_buffer
                ]
              in
              Logging.info_f
@@ -2890,6 +2895,50 @@ let asset_domain_worker
                 ~symbol:asset_with_fees.symbol))
       | None -> None
     in
+    let carry_exit_fee_rate =
+      match overlay_controller with
+      | Some c ->
+        let exchange, symbol = c.oc_hedge_exchange, c.oc_hedge_symbol in
+        let default_maker, _ =
+          Dio_oracle.Oracle_fees.default_or_configured_fees
+            ~exchange
+            ~symbol
+            ~configured:None
+        in
+        Dio_strategies.Strategy_venue.resolve_fee_rate
+          ~configured:None
+          ~cached:(Dio_strategies.Fee_cache.get_maker_fee ~exchange ~symbol)
+          ~current:default_maker
+      | None -> 0.0
+    in
+    let carry_funding_match =
+      match overlay_controller with
+      | Some c ->
+        Some
+          ( c.oc_hedge_exchange
+          , Config.base_coin_of_symbol c.oc_hedge_symbol )
+      | None -> None
+    in
+    let funding_cursor = ref 0 in
+    let drain_overlay_funding () =
+      match overlay_carry, carry_funding_match with
+      | Some r, Some (venue, coin) ->
+        funding_cursor
+        := Concurrency.Funding_event_bus.iter_since
+             !funding_cursor
+             (fun (ev : Concurrency.Funding_event_bus.funding_event) ->
+               if String.equal ev.venue venue && String.equal ev.coin coin
+               then
+                 ignore
+                   (Dio_strategies.Overlay_runtime.record_funding
+                      ~exchange:asset_with_fees.exchange
+                      ~symbol:asset_with_fees.symbol
+                      ~id:ev.id
+                      ~amount:ev.amount
+                      ~now:ev.timestamp
+                      r))
+      | _ -> ()
+    in
     (match overlay_rt, overlay_ctx, overlay_controller, overlay_carry with
      | Some ort, Some ctx, Some controller, Some st ->
        Dio_strategies.Overlay_runtime.seed ort !st;
@@ -3159,35 +3208,14 @@ let asset_domain_worker
            let terminal =
              Dio_strategies.Strategy_common.carry_order_terminal event.order_status
            in
-           if terminal
-           then
-             if event.filled_qty > 0.0
-             then (
-               let side =
-                 match event.side with
-                 | Types.Buy -> Dio_strategies.Strategy_common.Buy
-                 | Types.Sell -> Dio_strategies.Strategy_common.Sell
-               in
-               (* Publish the latest perp entry fill so the overlay can place the TP from
-                  the fill event, before the next webData2 position snapshot. A perp buy
-                  closes the short and clears the fallback. *)
-               if market = Types.Perp
-               then (
-                 let setf key v =
-                   Dio_strategies.Strategy_runtime.set_platform
-                     rt
-                     key
-                     (Dio_strategies.Strategy_expr.V_float v)
-                 in
-                 match side with
-                 | Dio_strategies.Strategy_common.Sell ->
-                   setf "carry_entry_fill_price" event.avg_price;
-                   setf "carry_entry_fill_qty" event.filled_qty;
-                   setf "carry_entry_fill_at" now_exec
-                 | Dio_strategies.Strategy_common.Buy ->
-                   setf "carry_entry_fill_price" 0.0;
-                   setf "carry_entry_fill_qty" 0.0;
-                   setf "carry_entry_fill_at" 0.0);
+           if event.filled_qty > 0.0
+           then (
+             let side =
+               match event.side with
+               | Types.Buy -> Dio_strategies.Strategy_common.Buy
+               | Types.Sell -> Dio_strategies.Strategy_common.Sell
+             in
+             let completed_before = (!r).Dio_persistence.Overlay_state_store.recycle_seq in
                (* Perp fills use the hedge venue's schedule; spot fills use the inventory
                   leg's. *)
                let fee_exchange, fee_symbol, fee_configured_maker, fee_configured_taker =
@@ -3232,37 +3260,62 @@ let asset_domain_worker
                         ~symbol:fee_symbol)
                    ~current:default_taker
                in
-               Dio_strategies.Overlay_runtime.record_fill
-                 ~exchange:asset_with_fees.exchange
-                 ~symbol:asset_with_fees.symbol
-                 ~market:
-                   (if market = Types.Perp
-                    then Dio_strategies.Strategy_common.Carry_perp
-                    else Dio_strategies.Strategy_common.Carry_spot)
-                 ~maker:meta.Dio_strategies.Strategy_common.com_maker
-                 ~kind:meta.Dio_strategies.Strategy_common.com_kind
-                 ~side
-                 ~price:event.avg_price
-                 ~qty:event.filled_qty
-                 ~now:now_exec
-                 ~maker_fee
-                 ~taker_fee
-                 r;
-               (* Fill visibility: the position snapshot can lag the venue and is dropped
-                  entirely during a user-stream resync, so log the booked fill itself.
-                  This is the line to check when a re-hedge or take-profit appears not to
-                  have executed. *)
-               Logging.info_f
-                 ~section
-                 "carry fill: %s %s %.8g @ %.8f (%s)"
-                 (Types.string_of_market market)
-                 (match side with
-                  | Dio_strategies.Strategy_common.Buy -> "buy"
-                  | Dio_strategies.Strategy_common.Sell -> "sell")
-                 event.filled_qty
-                 event.avg_price
-                 meta.Dio_strategies.Strategy_common.com_kind);
-           if not synthetic
+               let delta =
+                 Dio_strategies.Overlay_runtime.record_execution_fill
+                   ~exchange:asset_with_fees.exchange
+                   ~symbol:asset_with_fees.symbol
+                   ~order_id:event.order_id
+                   ~cum_qty:event.filled_qty
+                   ~terminal
+                   ~market:
+                     (if market = Types.Perp
+                      then Dio_strategies.Strategy_common.Carry_perp
+                      else Dio_strategies.Strategy_common.Carry_spot)
+                   ~maker:meta.Dio_strategies.Strategy_common.com_maker
+                   ~kind:meta.Dio_strategies.Strategy_common.com_kind
+                   ~side
+                   ~price:event.avg_price
+                   ~now:now_exec
+                   ~maker_fee
+                   ~taker_fee
+                   r
+               in
+               if delta > 1e-12
+               then (
+                 let completed_after =
+                   (!r).Dio_persistence.Overlay_state_store.recycle_seq
+                 in
+                 if market = Types.Perp
+                 then (
+                   let setf key v =
+                     Dio_strategies.Strategy_runtime.set_platform
+                       rt
+                       key
+                       (Dio_strategies.Strategy_expr.V_float v)
+                   in
+                   match side with
+                   | Dio_strategies.Strategy_common.Sell ->
+                     setf "carry_entry_fill_price" event.avg_price;
+                     setf "carry_entry_fill_qty" event.filled_qty;
+                     setf "carry_entry_fill_at" now_exec
+                   | Dio_strategies.Strategy_common.Buy ->
+                     if completed_after > completed_before
+                     then (
+                       setf "carry_entry_fill_price" 0.0;
+                       setf "carry_entry_fill_qty" 0.0;
+                       setf "carry_entry_fill_at" 0.0));
+                 Logging.info_f
+                   ~section
+                   "carry fill delta: %s %s %.8g @ %.8f (%s, terminal=%b)"
+                   (Types.string_of_market market)
+                   (match side with
+                    | Dio_strategies.Strategy_common.Buy -> "buy"
+                    | Dio_strategies.Strategy_common.Sell -> "sell")
+                   delta
+                   event.avg_price
+                   meta.Dio_strategies.Strategy_common.com_kind
+                   terminal));
+           if terminal && not synthetic
            then (
              Dio_strategies.Strategy_common.retire_carry_order ~order_id:event.order_id;
              (* Terminal fill/cancel releases the placement latch, like the grid's
@@ -3847,7 +3900,9 @@ let asset_domain_worker
                      octx.cg_bid <- event.avg_price;
                      octx.cg_ask <- event.avg_price;
                      octx.cg_overlay_accumulated <- -1.0;
+                     drain_overlay_funding ();
                      octx.cg_carry <- Option.map (fun r -> !r) overlay_carry;
+                     octx.cg_carry_exit_fee_rate <- carry_exit_fee_rate;
                      let fields =
                        [ "now", Dio_strategies.Strategy_expr.V_float now_exec
                        ; "order_id", Dio_strategies.Strategy_expr.V_string event.order_id
@@ -3922,6 +3977,21 @@ let asset_domain_worker
                      ()
                | Types.New | Types.PartiallyFilled ->
                  should_execute_strategy := true;
+                 if event.order_status = Types.PartiallyFilled && overlay_event
+                 then (
+                   record_overlay_fill ~now_exec ~market:event.market event;
+                   if event.market = Types.Perp && event.filled_qty > 0.0
+                   then (
+                     (match overlay_ctx with
+                      | Some ctx ->
+                        ctx.Dio_strategies.Strategy_cycle_engine.cg_perp_fill_at
+                        <- now_exec
+                      | None -> ());
+                     List.iter
+                       (fun (ov : overlay_instance_rt) ->
+                         ov.oir_ctx.Dio_strategies.Strategy_cycle_engine.cg_perp_fill_at
+                         <- now_exec)
+                       overlay_instances));
                  (* Skip handle_order_acknowledged for in-place amendment confirmations
                     (Kraken exec_type=amended, status=new). The amendment lifecycle runs
                     through the supervisor's handle_order_amended callback on the REST
@@ -4963,7 +5033,9 @@ let asset_domain_worker
            && Float.abs (share -. !overlay_last_reserve_share) > 1e-6
          in
          ctx.cg_reserve_share <- share;
+         drain_overlay_funding ();
          ctx.cg_carry <- Option.map (fun r -> !r) overlay_carry;
+         ctx.cg_carry_exit_fee_rate <- carry_exit_fee_rate;
          let t_ctl_prep =
            if latency_this_cycle && t_overlay > 0 then Monotonic_clock.now_ns () else 0
          in

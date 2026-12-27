@@ -16,6 +16,13 @@ type fill =
   ; ts : float
   }
 
+type close_campaign =
+  { cc_id : int
+  ; cc_target_qty : float
+  ; cc_closed_qty : float
+  ; cc_started_at : float
+  }
+
 type t =
   { entry : float
   ; anchor : float
@@ -53,6 +60,18 @@ type t =
   ; last_spot : fill option
   ; last_leverage : float
   ; full_balance_ref : bool
+  ; fill_progress : (string * float) list
+  (** Highest cumulative filled quantity booked for each live overlay order. *)
+  ; close_campaign : close_campaign option
+  (** Quantity-complete close; advances [recycle_seq] once across replacements. *)
+  ; recycle_credit_seq : int
+  (** Advances on every recycle close fill. *)
+  ; recycle_credit_seen : int
+  (** Credit cursor; prevents double credit after a crash. *)
+  ; funding_unallocated : float
+  (** Signed funding not yet allocated to a closed quantity. Positive = received. *)
+  ; funding_total : float
+  ; funding_seen_ids : string list
   ; updated_at : float
   }
 
@@ -91,6 +110,13 @@ let default =
   ; last_spot = None
   ; last_leverage = 0.0
   ; full_balance_ref = false
+  ; fill_progress = []
+  ; close_campaign = None
+  ; recycle_credit_seq = 0
+  ; recycle_credit_seen = 0
+  ; funding_unallocated = 0.0
+  ; funding_total = 0.0
+  ; funding_seen_ids = []
   ; updated_at = 0.0
   }
 ;;
@@ -143,8 +169,54 @@ let fill_to_json (x : fill) =
     ]
 ;;
 
+let get_float_list_pairs json field =
+  try
+    Yojson.Basic.Util.(json |> member field |> to_list)
+    |> List.filter_map (fun row ->
+      try
+        match Yojson.Basic.Util.to_list row with
+        | `String id :: q :: _ -> Some (id, Yojson.Basic.Util.to_float q)
+        | _ -> None
+      with
+      | _ -> None)
+  with
+  | _ -> []
+;;
+
+let get_string_list json field =
+  try
+    Yojson.Basic.Util.(json |> member field |> to_list)
+    |> List.filter_map (fun row ->
+      try Some (Yojson.Basic.Util.to_string row) with
+      | _ -> None)
+  with
+  | _ -> []
+;;
+
+let campaign_of_json json =
+  match Yojson.Basic.Util.member "close_campaign" json with
+  | `Assoc _ as v ->
+    Some
+      { cc_id = get_int v "id" 0
+      ; cc_target_qty = get_float v "target_qty" 0.0
+      ; cc_closed_qty = get_float v "closed_qty" 0.0
+      ; cc_started_at = get_float v "started_at" 0.0
+      }
+  | _ -> None
+;;
+
+let campaign_to_json (c : close_campaign) =
+  `Assoc
+    [ "id", `Int c.cc_id
+    ; "target_qty", `Float c.cc_target_qty
+    ; "closed_qty", `Float c.cc_closed_qty
+    ; "started_at", `Float c.cc_started_at
+    ]
+;;
+
 let of_json json =
-  { entry = get_float json "entry" 0.0
+  let base =
+    { entry = get_float json "entry" 0.0
   ; anchor = get_float json "anchor" 0.0
   ; ladder_ratio = get_float json "ladder_ratio" 0.0
   ; add_index = get_int json "add_index" 0
@@ -193,8 +265,23 @@ let of_json json =
        | _ -> None)
   ; last_leverage = get_float json "last_leverage" 0.0
   ; full_balance_ref = get_bool json "full_balance_ref" false
+  ; fill_progress = get_float_list_pairs json "fill_progress"
+  ; close_campaign = campaign_of_json json
+  ; recycle_credit_seq = 0
+  ; recycle_credit_seen = 0
+  ; funding_unallocated = get_float json "funding_unallocated" 0.0
+  ; funding_total = get_float json "funding_total" 0.0
+  ; funding_seen_ids = get_string_list json "funding_seen_ids"
   ; updated_at = get_float json "updated_at" 0.0
   }
+  in
+  let recycle_credit_seq =
+    get_int json "recycle_credit_seq" base.recycle_seq
+  in
+  let recycle_credit_seen =
+    get_int json "recycle_credit_seen" recycle_credit_seq
+  in
+  { base with recycle_credit_seq; recycle_credit_seen }
 ;;
 
 let fill_field name = function
@@ -236,8 +323,22 @@ let to_json (x : t) =
      ; "last_recycle_base", `Float x.last_recycle_base
      ; "last_leverage", `Float x.last_leverage
      ; "full_balance_ref", `Bool x.full_balance_ref
+     ; "recycle_credit_seq", `Int x.recycle_credit_seq
+     ; "recycle_credit_seen", `Int x.recycle_credit_seen
+     ; "funding_unallocated", `Float x.funding_unallocated
+     ; "funding_total", `Float x.funding_total
+     ; ( "fill_progress"
+       , `List
+           (List.map
+              (fun (id, q) -> `List [ `String id; `Float q ])
+              x.fill_progress) )
+     ; ( "funding_seen_ids"
+       , `List (List.map (fun id -> `String id) x.funding_seen_ids) )
      ; "updated_at", `Float x.updated_at
      ]
+     @ (match x.close_campaign with
+        | Some c -> [ "close_campaign", campaign_to_json c ]
+        | None -> [])
      @ fill_field "last_close" x.last_close
      @ fill_field "last_spot" x.last_spot)
 ;;
@@ -281,37 +382,155 @@ let entry_fee_for_close t ~qty =
     t.entry_fee_total *. frac
 ;;
 
+let qty_eps qty = Float.max 1e-9 (Float.abs qty *. 1e-8)
+
+(** Book a cumulative order fill and return the previously unbooked quantity. *)
+let book_order_fill t ~order_id ~cum_qty =
+  let prev =
+    match List.assoc_opt order_id t.fill_progress with
+    | Some q -> q
+    | None -> 0.0
+  in
+  let cum = Float.max 0.0 cum_qty in
+  let delta = Float.max 0.0 (cum -. prev) in
+  let progress =
+    if cum > prev
+    then
+      (order_id, cum)
+      :: List.filter (fun (id, _) -> not (String.equal id order_id)) t.fill_progress
+    else t.fill_progress
+  in
+  { t with fill_progress = progress }, delta
+;;
+
+let finish_order_fill t ~order_id =
+  let progress =
+    List.filter (fun (id, _) -> not (String.equal id order_id)) t.fill_progress
+  in
+  if List.length progress = List.length t.fill_progress
+  then t
+  else { t with fill_progress = progress }
+;;
+
+(** Signed funding allocated to closing [qty] of the currently open short. *)
+let funding_for_close t ~qty =
+  if t.funding_unallocated = 0.0 || t.entry_fee_qty <= 1e-12 || qty <= 0.0
+  then 0.0
+  else
+    let frac = Float.min 1.0 (Float.max 0.0 (qty /. t.entry_fee_qty)) in
+    t.funding_unallocated *. frac
+;;
+
+let record_funding t ~amount ~ts =
+  if not (Float.is_finite amount) || amount = 0.0
+  then t
+  else
+    { t with
+      funding_unallocated = t.funding_unallocated +. amount
+    ; funding_total = t.funding_total +. amount
+    ; updated_at = ts
+    }
+;;
+
+let remember_funding_id t ~id =
+  if String.equal id ""
+  then t
+  else if List.mem id t.funding_seen_ids
+  then t
+  else { t with funding_seen_ids = id :: List.filteri (fun i _ -> i < 255) t.funding_seen_ids }
+;;
+
+let apply_funding_payment t ~id ~amount ~ts =
+  if List.mem id t.funding_seen_ids
+  then t, false
+  else
+    (record_funding (remember_funding_id t ~id) ~amount ~ts, true)
+;;
+
 (** Record a perp short entry/add fill: its fee is carried and amortized into the close
     PnL of the quantity it opened. *)
 let record_entry_fill t ~qty ~fee ~kind:_ ~ts =
+  let added = Float.max 0.0 qty in
+  let close_campaign =
+    match t.close_campaign with
+    | Some c -> Some { c with cc_target_qty = c.cc_target_qty +. added }
+    | None -> None
+  in
   { t with
     entry_fee_total = t.entry_fee_total +. Float.max 0.0 fee
-  ; entry_fee_qty = t.entry_fee_qty +. Float.max 0.0 qty
+  ; entry_fee_qty = t.entry_fee_qty +. added
+  ; close_campaign
   ; updated_at = ts
   }
 ;;
 
-(** Record an actual close fill. [realized] is net of fees, in quote terms. [recycle_seq]
-    / [recycle_realized_total] advance only for the profit-recycle close kind; the other
-    reduce-only buys (risk exits, resize) are counted in the all-close fields but ignored
-    by the recycle split. *)
-let record_close_fill t ~price ~qty ~realized ~fee ~entry_fee ~kind ~ts =
+(** Record a close fill; [realized] is net of fees and allocated funding. Partial fills
+    keep the campaign open; [recycle_seq] advances only at quantity completion. *)
+let record_close_fill
+  t
+  ~price
+  ~qty
+  ~realized
+  ~fee
+  ~entry_fee
+  ~funding_alloc
+  ~kind
+  ~ts
+  =
   let is_recycle = is_recycle_close_kind kind in
-  let closed_qty = Float.min (Float.max 0.0 qty) t.entry_fee_qty in
-  let remaining_qty = Float.max 0.0 (t.entry_fee_qty -. closed_qty) in
+  let open_before = t.entry_fee_qty in
+  let closed_qty = Float.min (Float.max 0.0 qty) open_before in
+  let remaining_qty = Float.max 0.0 (open_before -. closed_qty) in
   let remaining_fee =
     if remaining_qty <= 1e-12
     then 0.0
     else Float.max 0.0 (t.entry_fee_total -. entry_fee)
   in
+  let campaign, completed =
+    if not is_recycle
+    then
+      (match t.close_campaign with
+       | None -> None, false
+       | Some c ->
+         let target = c.cc_target_qty -. closed_qty in
+         if target <= qty_eps c.cc_target_qty
+         then None, false
+         else Some { c with cc_target_qty = target }, false)
+    else
+      let c =
+        match t.close_campaign with
+        | Some c -> c
+        | None ->
+          { cc_id = t.recycle_seq + 1
+          ; cc_target_qty = open_before
+          ; cc_closed_qty = 0.0
+          ; cc_started_at = ts
+          }
+      in
+      let closed = c.cc_closed_qty +. closed_qty in
+      let done_ = closed >= c.cc_target_qty -. qty_eps c.cc_target_qty in
+      ( (if done_ then None else Some { c with cc_closed_qty = closed })
+      , done_ )
+  in
+  let remaining_funding =
+    if remaining_qty <= 1e-12
+    then 0.0
+    else t.funding_unallocated -. funding_alloc
+  in
+  let remaining_qty, remaining_fee, remaining_funding =
+    if completed then 0.0, 0.0, 0.0 else remaining_qty, remaining_fee, remaining_funding
+  in
   { t with
     close_seq = t.close_seq + 1
   ; close_realized_total = t.close_realized_total +. realized
-  ; recycle_seq = (t.recycle_seq + if is_recycle then 1 else 0)
+  ; recycle_credit_seq = t.recycle_credit_seq + (if is_recycle then 1 else 0)
+  ; recycle_seq = t.recycle_seq + (if completed then 1 else 0)
   ; recycle_realized_total =
       (t.recycle_realized_total +. if is_recycle then realized else 0.0)
   ; entry_fee_total = remaining_fee
   ; entry_fee_qty = remaining_qty
+  ; close_campaign = campaign
+  ; funding_unallocated = remaining_funding
   ; last_close = Some { price; qty; realized; fee; market = "perp"; kind; ts }
   ; updated_at = ts
   }

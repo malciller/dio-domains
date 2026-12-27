@@ -206,6 +206,7 @@ let test_overlay_entry_fee_amortized () =
       ~realized:9.0
       ~fee:0.9
       ~entry_fee:share
+      ~funding_alloc:0.0
       ~kind:"carry:recycle:close|ro"
       ~ts:2.0
   in
@@ -222,10 +223,97 @@ let test_overlay_entry_fee_amortized () =
       ~realized:9.0
       ~fee:0.9
       ~entry_fee:(O.entry_fee_for_close closed ~qty:1.0)
+      ~funding_alloc:0.0
       ~kind:"carry:recycle:close|ro"
       ~ts:3.0
   in
   check "flat clears entry fee" 0.0 flat.O.entry_fee_total
+;;
+
+let test_overlay_close_campaign_and_funding () =
+  let module O = Dio_persistence.Overlay_state_store in
+  let check name expected actual = Alcotest.(check (float 1e-12)) name expected actual in
+  let st = O.record_entry_fill O.default ~qty:2.0 ~fee:2.0 ~kind:"carry:entry" ~ts:1.0 in
+  let st, applied = O.apply_funding_payment st ~id:"f1" ~amount:0.5 ~ts:1.5 in
+  Alcotest.(check bool) "funding applied" true applied;
+  let _, duplicate = O.apply_funding_payment st ~id:"f1" ~amount:0.5 ~ts:1.5 in
+  Alcotest.(check bool) "duplicate funding ignored" false duplicate;
+  check "funding unallocated" 0.5 st.O.funding_unallocated;
+  let st, d1 = O.book_order_fill st ~order_id:"o1" ~cum_qty:0.5 in
+  let st, d2 = O.book_order_fill st ~order_id:"o1" ~cum_qty:1.0 in
+  check "first cumulative delta" 0.5 d1;
+  check "second cumulative delta" 0.5 d2;
+  let st = O.finish_order_fill st ~order_id:"o1" in
+  Alcotest.(check int) "terminal order retired" 0 (List.length st.O.fill_progress);
+  let close qty st =
+    let funding_alloc = O.funding_for_close st ~qty in
+    let entry_fee = O.entry_fee_for_close st ~qty in
+    let realized = (10.0 *. qty) -. entry_fee -. (0.1 *. qty) +. funding_alloc in
+    ( O.record_close_fill
+        st
+        ~price:90.0
+        ~qty
+        ~realized
+        ~fee:(0.1 *. qty)
+        ~entry_fee
+        ~funding_alloc
+        ~kind:"carry:recycle:close|ro"
+        ~ts:2.0
+      , funding_alloc
+      , realized )
+  in
+  let st, f1, r1 = close 0.5 st in
+  Alcotest.(check int) "first partial does not complete" 0 st.O.recycle_seq;
+  Alcotest.(check int) "credit advances per fill" 1 st.O.recycle_credit_seq;
+  check "first funding allocation" 0.125 f1;
+  let st, f2, r2 = close 1.0 st in
+  Alcotest.(check int) "second partial does not complete" 0 st.O.recycle_seq;
+  Alcotest.(check int) "second credit sequence" 2 st.O.recycle_credit_seq;
+  check "second funding allocation" 0.25 f2;
+  let st = O.record_entry_fill st ~qty:0.5 ~fee:0.5 ~kind:"carry:entry" ~ts:2.1 in
+  let f_non = O.funding_for_close st ~qty:0.25 in
+  let st =
+    O.record_close_fill
+      st
+      ~price:90.0
+      ~qty:0.25
+      ~realized:0.0
+      ~fee:0.0
+      ~entry_fee:(O.entry_fee_for_close st ~qty:0.25)
+      ~funding_alloc:f_non
+      ~kind:"carry:close:unmapped"
+      ~ts:2.2
+  in
+  check "campaign remaining before final" 0.75
+    (match st.O.close_campaign with
+     | Some c -> c.cc_target_qty -. c.cc_closed_qty
+     | None -> 0.0);
+  let persisted = O.of_json (O.to_json st) in
+  check "campaign survives serialization" 0.75
+    (match persisted.O.close_campaign with
+     | Some c -> c.cc_target_qty -. c.cc_closed_qty
+     | None -> 0.0);
+  let st, f3, r3 = close 0.75 st in
+  Alcotest.(check int) "final partial completes once" 1 st.O.recycle_seq;
+  Alcotest.(check int) "three credits recorded" 3 st.O.recycle_credit_seq;
+  Alcotest.(check bool) "campaign closed" true (st.O.close_campaign = None);
+  check "funding fully allocated" 0.0 st.O.funding_unallocated;
+  check "all funding allocated" 0.5 (f1 +. f2 +. f_non +. f3);
+  check "remaining qty flat" 0.0 st.O.entry_fee_qty;
+  let st' =
+    O.record_close_fill
+      st
+      ~price:90.0
+      ~qty:0.1
+      ~realized:0.0
+      ~fee:0.0
+      ~entry_fee:0.0
+      ~funding_alloc:0.0
+      ~kind:"carry:close:unmapped"
+      ~ts:3.0
+  in
+  Alcotest.(check int) "non-recycle close leaves completion alone" 1 st'.O.recycle_seq;
+  Alcotest.(check bool) "realized total includes credits" true (r1 +. r2 +. r3 > 0.0)
 ;;
 
 let test_persistence_versions_monotonic () =
@@ -623,6 +711,9 @@ let () =
         ; ( "overlay entry fee amortized"
           , `Quick
           , test_overlay_entry_fee_amortized )
+        ; ( "overlay close campaign and funding"
+          , `Quick
+          , test_overlay_close_campaign_and_funding )
         ; "reconcile lots", `Quick, test_reconcile_lots
         ; "lots survive serialization", `Quick, test_lots_survive_serialization
         ; "credit_profit persists and adds", `Quick, test_credit_profit_persists_and_adds

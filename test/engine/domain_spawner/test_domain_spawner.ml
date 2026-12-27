@@ -288,6 +288,10 @@ let ladder_params : Dio_engine.Config.overlay_params =
   ; recycle_base_share_pct = 50.0
   ; min_entry_margin_ratio = 1.0
   ; min_liq_mult = 1.0
+  ; min_funding_apr = 0.0
+  ; min_basis_premium = 0.0
+  ; stress_rise = 0.10
+  ; stress_buffer = 0.02
   ; full_balance_ref = true
   }
 ;;

@@ -835,6 +835,10 @@ let known_overlay_param_keys =
   ; "recycle_base_share_pct"
   ; "min_entry_margin_ratio"
   ; "min_liq_mult"
+  ; "min_funding_apr"
+  ; "min_basis_premium"
+  ; "stress_rise"
+  ; "stress_buffer"
   ; "full_balance_ref"
   ]
 ;;
@@ -860,6 +864,10 @@ type overlay_params =
   ; recycle_base_share_pct : float
   ; min_entry_margin_ratio : float
   ; min_liq_mult : float
+  ; min_funding_apr : float
+  ; min_basis_premium : float
+  ; stress_rise : float
+  ; stress_buffer : float
   ; full_balance_ref : bool
   (** Reference total spot holdings instead of the accumulated basis. *)
   }
@@ -872,6 +880,10 @@ let default_overlay_params =
   ; recycle_base_share_pct = 50.0
   ; min_entry_margin_ratio = 2.0
   ; min_liq_mult = 2.5
+  ; min_funding_apr = 0.0
+  ; min_basis_premium = 0.0
+  ; stress_rise = 0.10
+  ; stress_buffer = 0.02
   ; full_balance_ref = false
   }
 ;;
@@ -1047,6 +1059,10 @@ let params_equal a b =
   && eq a.recycle_base_share_pct b.recycle_base_share_pct
   && eq a.min_entry_margin_ratio b.min_entry_margin_ratio
   && eq a.min_liq_mult b.min_liq_mult
+  && eq a.min_funding_apr b.min_funding_apr
+  && eq a.min_basis_premium b.min_basis_premium
+  && eq a.stress_rise b.stress_rise
+  && eq a.stress_buffer b.stress_buffer
   && Bool.equal a.full_balance_ref b.full_balance_ref
 ;;
 
@@ -1560,6 +1576,12 @@ let parse_overlays_from_trading trading_json =
     ; min_entry_margin_ratio =
         p "min_entry_margin_ratio" default_overlay_params.min_entry_margin_ratio
     ; min_liq_mult = p "min_liq_mult" default_overlay_params.min_liq_mult
+    ; min_funding_apr =
+        p "min_funding_apr" default_overlay_params.min_funding_apr
+    ; min_basis_premium =
+        p "min_basis_premium" default_overlay_params.min_basis_premium
+    ; stress_rise = p "stress_rise" default_overlay_params.stress_rise
+    ; stress_buffer = p "stress_buffer" default_overlay_params.stress_buffer
     ; full_balance_ref = b "full_balance_ref" default_overlay_params.full_balance_ref
     }
   in

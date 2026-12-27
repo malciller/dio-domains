@@ -73,6 +73,7 @@ let seed rt (st : Store.t) =
   seti rt "close_seq_seen" st.close_seq_seen;
   setf rt "close_realized_seen" st.close_realized_seen;
   seti rt "recycle_seq_seen" st.recycle_seq_seen;
+  seti rt "credit_seq_seen" st.recycle_credit_seen;
   setf rt "recycle_realized_seen" st.recycle_realized_seen;
   seti rt "spot_seq_seen" st.spot_seq_seen;
   setf rt "last_recycle_base" st.last_recycle_base
@@ -106,6 +107,7 @@ let snapshot rt (st : Store.t) ~now =
     ; close_seq_seen = geti rt "close_seq_seen" st.close_seq_seen
     ; close_realized_seen = getf rt "close_realized_seen" st.close_realized_seen
     ; recycle_seq_seen = geti rt "recycle_seq_seen" st.recycle_seq_seen
+    ; recycle_credit_seen = geti rt "credit_seq_seen" st.recycle_credit_seen
     ; recycle_realized_seen = getf rt "recycle_realized_seen" st.recycle_realized_seen
     ; spot_seq_seen = geti rt "spot_seq_seen" st.spot_seq_seen
     ; last_recycle_base = getf rt "last_recycle_base" st.last_recycle_base
@@ -156,9 +158,12 @@ let record_fill
         if st.pending_close && st.close_entry > 0.0 then st.close_entry else st.entry
       in
       let entry_fee = Store.entry_fee_for_close st ~qty in
-      (* Net the close PnL of both legs' fees: the closing fee plus the proportional
-         entry fee carried for the quantity being closed. *)
-      let realized = realized_close ~entry ~price ~qty ~fee_rate -. entry_fee in
+      let funding_alloc = Store.funding_for_close st ~qty in
+      (* Net the close PnL of price, both fee legs and the funding allocated to the closed
+         quantity. Spread is already in the fill price. *)
+      let realized =
+        realized_close ~entry ~price ~qty ~fee_rate -. entry_fee +. funding_alloc
+      in
       Store.record_close_fill
         st
         ~price
@@ -166,6 +171,7 @@ let record_fill
         ~realized
         ~fee
         ~entry_fee
+        ~funding_alloc
         ~kind
         ~ts:now
     | Common.Carry_perp, Common.Sell ->
@@ -178,6 +184,75 @@ let record_fill
   then (
     r := next;
     Store.save_async ~exchange ~base_coin:(base_coin_of_symbol symbol) next)
+;;
+
+(** Book one order event through the cumulative fill ledger and return the newly booked
+    execution quantity. Partial events and replacements share the same close campaign. *)
+let record_execution_fill
+  ~exchange
+  ~symbol
+  ~order_id
+  ~cum_qty
+  ~terminal
+  ~(market : Common.carry_market)
+  ~maker
+  ~kind
+  ~(side : Common.order_side)
+  ~price
+  ~now
+  ~maker_fee
+  ~taker_fee
+  (r : Store.t ref)
+  =
+  let st, delta = Store.book_order_fill !r ~order_id ~cum_qty in
+  r := st;
+  if delta > 1e-12
+  then
+    record_fill
+      ~exchange
+      ~symbol
+      ~market
+      ~maker
+      ~kind
+      ~side
+      ~price
+      ~qty:delta
+      ~now
+      ~maker_fee
+      ~taker_fee
+      r;
+  if terminal
+  then (
+    let retired = Store.finish_order_fill !r ~order_id in
+    if retired <> !r
+    then (
+      r := retired;
+      Store.save_async ~exchange ~base_coin:(base_coin_of_symbol symbol) retired))
+  else if delta > 1e-12
+  then Store.save_async ~exchange ~base_coin:(base_coin_of_symbol symbol) !r;
+  delta
+;;
+
+(** Apply one actual venue funding payment. Returns false for a duplicate event. *)
+let record_funding ~exchange ~symbol ~id ~amount ~now (r : Store.t ref) =
+  let st = !r in
+  if st.entry_fee_qty <= 1e-12
+  then (
+    (* Funding while flat belongs to no short episode, but remember the event ID so a
+       later entry cannot accidentally consume it. *)
+    let next = Store.remember_funding_id st ~id in
+    if next <> st
+    then (
+      r := next;
+      Store.save_async ~exchange ~base_coin:(base_coin_of_symbol symbol) next);
+    false)
+  else (
+    let next, applied = Store.apply_funding_payment st ~id ~amount ~ts:now in
+    if applied
+    then (
+      r := next;
+      Store.save_async ~exchange ~base_coin:(base_coin_of_symbol symbol) next);
+    applied)
 ;;
 
 (** Reset the ladder to the configured start. Used when the basis mode changes so the old
