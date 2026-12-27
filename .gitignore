@@ -74,6 +74,8 @@ id_rsa*
 id_ed25519*
 credentials*
 .DS_Store
+.cloc-exclude
+.cloc-lang
 strategies/*.private.strategy
 docs/carry-overlay-design.md
 # Any `private/` directory at any depth is local-only.
