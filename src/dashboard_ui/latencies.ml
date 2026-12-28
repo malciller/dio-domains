@@ -360,7 +360,11 @@ let render_latencies w (snapshot : Snapshot.t) =
      controller's legs. Nest them under the grid row for the same base asset. A
      builder-deployed dex instrument is keyed "<dex>:<coin>" (xyz:SPCX), so the dex prefix
      has to come off before the base asset is compared - otherwise the leg matched no
-     parent and rendered as a top-level row beside its own grid. *)
+     parent and rendered as a top-level row beside its own grid.
+     The perp does not always share its parent's ticker (QQQ is hedged on xyz:XYZ100), so
+     match the strategy's own perp identity first: the snapshot pairs each grid with the
+     exchange/coin it actually trades. Base-asset matching stays as the fallback for
+     venue-only overlay rows (e.g. a Lighter long beside a Hyperliquid short). *)
   let base_of_symbol symbol =
     let coin =
       match String.rindex_opt symbol ':' with
@@ -373,18 +377,31 @@ let render_latencies w (snapshot : Snapshot.t) =
     | None -> coin
   in
   let grid_symbols = List.map fst snapshot.strategies in
-  let parent_of symbol =
-    if List.mem symbol grid_symbols
+  let perp_parent_of ~venue symbol =
+    List.find_map
+      (fun (grid, (s : Snapshot.strategy)) ->
+        match s.perp with
+        | Some p
+          when String.equal (String.lowercase_ascii p.exchange) venue
+               && String.equal p.coin symbol -> Some grid
+        | _ -> None)
+      snapshot.strategies
+  in
+  let parent_of ~venue symbol =
+    if venue = "" && List.mem symbol grid_symbols
     then None
     else (
-      let base = base_of_symbol symbol in
-      List.find_opt (fun grid -> String.equal (base_of_symbol grid) base) grid_symbols)
+      match perp_parent_of ~venue symbol with
+      | Some parent -> Some parent
+      | None ->
+        let base = base_of_symbol symbol in
+        List.find_opt (fun grid -> String.equal (base_of_symbol grid) base) grid_symbols)
   in
   let child_rows = Hashtbl.create 8 in
   List.iter
     (fun ((key, _) as row) ->
-      let _, symbol = split_row_key key in
-      match parent_of symbol with
+      let venue, symbol = split_row_key key in
+      match parent_of ~venue symbol with
       | Some parent ->
         let previous =
           try Hashtbl.find child_rows parent with
@@ -404,8 +421,8 @@ let render_latencies w (snapshot : Snapshot.t) =
     in
     List.iter
       (fun ((key, _) as row) ->
-        let _, symbol = split_row_key key in
-        match parent_of symbol with
+        let venue, symbol = split_row_key key in
+        match parent_of ~venue symbol with
         | Some _ -> ()
         | None ->
           add row false;
@@ -675,7 +692,7 @@ let render_latencies w (snapshot : Snapshot.t) =
           let sym_attr = if exch <> "" then exch_sym_attr exch else a_bright in
           let display_symbol =
             if is_child
-            then " ↳" ^ truncate_string 8 symbol
+            then " ↳" ^ truncate_string 8 (base_of_symbol symbol)
             else truncate_string 10 symbol
           in
           close_row

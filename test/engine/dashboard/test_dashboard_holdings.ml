@@ -489,6 +489,45 @@ let test_overlay_latency_row () =
     2
 ;;
 
+(** A hedge perp whose ticker differs from the owner (QQQ -> xyz:XYZ100) must still nest
+    under the owning grid; base-asset name matching alone leaves it as a root row. *)
+let test_renamed_perp_latency_row () =
+  let open Dashboard_ui in
+  let snap = latency_snapshot () in
+  Latencies.set_page 0;
+  let json =
+    `Assoc
+      [ "timestamp", `Float 1000.0
+      ; ( "strategies"
+        , `Assoc
+            [ ( "QQQ"
+              , `Assoc
+                  [ "exchange", `String "alpaca"
+                  ; ( "perp"
+                    , `Assoc
+                        [ "exchange", `String "hyperliquid"
+                        ; "coin", `String "xyz:XYZ100"
+                        ] )
+                  ] )
+            ] )
+      ; ( "latencies"
+        , `Assoc
+            [ "QQQ", `Assoc [ "cycle", snap ]
+            ; "hyperliquid:xyz:XYZ100", `Assoc [ "strategy", snap ]
+            ] )
+      ]
+  in
+  let text = render_to_text (Latencies.render_latencies 180 (Snapshot.of_json json)) in
+  Alcotest.(check bool)
+    "renamed perp nests under its owning grid"
+    (contains_sub text "\226\134\179XYZ100")
+    true;
+  Alcotest.(check bool)
+    "renamed perp no longer renders as a root row"
+    (contains_sub text "xyz:XYZ100")
+    false
+;;
+
 (** The trend sparkline holds [history_len] samples per (symbol, metric). The table is
     shared by every domain and every metric, so a wide deployment must not reset it: one
     wholesale clear leaves each row drawing a single bar that restarts every snapshot. *)
@@ -993,6 +1032,10 @@ let () =
             "overlay instance gets a nested row"
             `Quick
             test_overlay_latency_row
+        ; Alcotest.test_case
+            "renamed hedge perp gets a nested row"
+            `Quick
+            test_renamed_perp_latency_row
         ; Alcotest.test_case
             "trend history survives a wide snapshot"
             `Quick
