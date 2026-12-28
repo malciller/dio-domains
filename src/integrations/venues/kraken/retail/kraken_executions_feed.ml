@@ -180,7 +180,8 @@ let write_execution_event buffer event = RingBuffer.write buffer event
 
 (** Per-symbol execution store holding events, open orders, and readiness state. *)
 type symbol_store =
-  { events_buffer : execution_event RingBuffer.t
+  { symbol : string
+  ; events_buffer : execution_event RingBuffer.t
   ; open_orders : (string, open_order) Hashtbl.t
   ; open_orders_cache : open_order list Atomic.t
   (** Lock-free atomic snapshot cache of active open orders for the domain hotpath. *)
@@ -195,10 +196,65 @@ type symbol_store =
   ; changes_overflow : bool Atomic.t
   (** Set when the change log cannot represent the delta (a full clear), forcing the
       consumer to do a full rescan. *)
+  ; mutable last_sell_hold_qty : float
+  ; mutable last_buy_hold_quote : float
+  (** Previous per-symbol hold contributions, protected by [orders_mutex]. *)
   }
 
 (** Global symbol-to-store mapping. *)
 let symbol_stores = Ds.Cow_table.create ~shard_count:32 ()
+
+(** Per-asset wall-clock time of the last open-order hold change. Sell holds lock base;
+    buy holds lock quote. *)
+let asset_hold_at : (string, float Atomic.t) Ds.Cow_table.t =
+  Ds.Cow_table.create ~shard_count:16 ()
+;;
+
+let asset_hold_mutex = Mutex.create ()
+
+let get_or_create_asset_hold_cell asset =
+  match Ds.Cow_table.find_opt asset_hold_at asset with
+  | Some a -> a
+  | None ->
+    Mutex.lock asset_hold_mutex;
+    let a =
+      match Ds.Cow_table.find_opt asset_hold_at asset with
+      | Some a -> a
+      | None ->
+        let a = Atomic.make 0.0 in
+        Ds.Cow_table.set asset_hold_at asset a;
+        a
+    in
+    Mutex.unlock asset_hold_mutex;
+    a
+;;
+
+let touch_asset_hold_at asset now =
+  if asset <> ""
+  then (
+    let cell = get_or_create_asset_hold_cell asset in
+    let rec raise_to old =
+      if now > old && not (Atomic.compare_and_set cell old now)
+      then raise_to (Atomic.get cell)
+    in
+    raise_to (Atomic.get cell))
+;;
+
+let get_asset_hold_snapshot_at asset =
+  Atomic.get (get_or_create_asset_hold_cell asset)
+;;
+
+let get_asset_hold_snapshot_at_fast asset =
+  let cell = get_or_create_asset_hold_cell asset in
+  fun () -> Atomic.get cell
+;;
+
+let split_symbol_assets symbol =
+  match String.index_opt symbol '/' with
+  | Some i ->
+    String.sub symbol 0 i, String.sub symbol (i + 1) (String.length symbol - i - 1)
+  | None -> symbol, ""
+;;
 
 (** Monotonic counter bumped on every open-orders snapshot publish. The balances feed
     scans every symbol store on each balance read (twice per executable cycle); keying a
@@ -207,14 +263,6 @@ let symbol_stores = Ds.Cow_table.create ~shard_count:32 ()
 let orders_generation : int Atomic.t = Atomic.make 0
 
 let[@inline] get_orders_generation () = Atomic.get orders_generation
-
-(** Wall clock of the last open-orders snapshot publish (0.0 = none yet). The hold
-    component of a hold-netted venue's tradeable figure moves with this, independently of
-    the balances feed - a cancel releases the hold without touching the balances feed - so
-    tradeable-figure freshness must consider the newer of the two. *)
-let orders_snapshot_at : float Atomic.t = Atomic.make 0.0
-
-let[@inline] get_orders_snapshot_at () = Atomic.get orders_snapshot_at
 
 (* Global order id -> (symbol, side) mapping, bounded and FIFO-evicted. Backing store for
    [Concurrency.Fifo_index]; see that module for why this is FIFO rather than LRU, and why
@@ -316,7 +364,8 @@ let get_symbol_store symbol =
       | Some s -> s
       | None ->
         let s =
-          { events_buffer = RingBuffer.create ring_buffer_size
+          { symbol
+          ; events_buffer = RingBuffer.create ring_buffer_size
           ; open_orders = Hashtbl.create 32
           ; open_orders_cache = Atomic.make []
           ; ready = Atomic.make false
@@ -324,6 +373,8 @@ let get_symbol_store symbol =
           ; orders_mutex = Mutex.create ()
           ; changes = Atomic.make []
           ; changes_overflow = Atomic.make false
+          ; last_sell_hold_qty = 0.0
+          ; last_buy_hold_quote = 0.0
           }
         in
         Ds.Cow_table.set symbol_stores symbol s;
@@ -337,10 +388,33 @@ let get_symbol_store symbol =
 (** Publishes an immutable snapshot of open_orders to the atomic cache. Must be called by
     writers under store.orders_mutex. *)
 let[@inline] publish_open_orders_cache store =
-  let snapshot = Hashtbl.fold (fun _id order acc -> order :: acc) store.open_orders [] in
+  let sell_hold = ref 0.0 in
+  let buy_hold_quote = ref 0.0 in
+  let snapshot =
+    Hashtbl.fold
+      (fun _id (o : open_order) acc ->
+        (match o.side with
+         | Sell -> sell_hold := !sell_hold +. o.remaining_qty
+         | Buy ->
+           buy_hold_quote
+           := !buy_hold_quote
+              +. (o.remaining_qty *. Option.value o.limit_price ~default:0.0));
+        o :: acc)
+      store.open_orders
+      []
+  in
   Atomic.set store.open_orders_cache snapshot;
+  let base_asset, quote_asset = split_symbol_assets store.symbol in
+  if Float.abs (!sell_hold -. store.last_sell_hold_qty) > 1e-12
+  then (
+    store.last_sell_hold_qty <- !sell_hold;
+    touch_asset_hold_at base_asset (Unix.gettimeofday ()));
+  if quote_asset <> ""
+     && Float.abs (!buy_hold_quote -. store.last_buy_hold_quote) > 1e-12
+  then (
+    store.last_buy_hold_quote <- !buy_hold_quote;
+    touch_asset_hold_at quote_asset (Unix.gettimeofday ()));
   Atomic.incr orders_generation;
-  Atomic.set orders_snapshot_at (Unix.gettimeofday ());
   Concurrency.Oracle_wakeup.notify_orders ()
 ;;
 

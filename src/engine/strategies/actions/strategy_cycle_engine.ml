@@ -86,6 +86,7 @@ type ctx =
   ; mutable cg_quote_stale : bool
   ; mutable cg_oracle_halted : bool
   ; mutable cg_base_age : float option
+  ; mutable cg_balance_frame_at : float option
   ; mutable cg_gen : int
   ; mutable cg_iter : (string -> float -> float -> string -> int option -> unit) -> unit
   ; mutable cg_drain :
@@ -219,6 +220,7 @@ let create () =
   ; cg_quote_stale = false
   ; cg_oracle_halted = false
   ; cg_base_age = None
+  ; cg_balance_frame_at = None
   ; cg_gen = -1
   ; cg_iter = (fun _ -> ())
   ; cg_drain = (fun ~symbol:_ -> [], true)
@@ -415,6 +417,10 @@ let prepare_recovery c =
      | _ -> c.cg_ecfg <- Some ecfg);
     let lot_qty = Jac.venue_lot_qty state.grid_qty asset.exchange state in
     c.cg_lot_qty <- lot_qty;
+    state.balance_frame_at
+    <- (match c.cg_balance_frame_at with
+        | Some ts -> ts
+        | None -> Float.nan);
     let unnetted_hold =
       Jac.unnetted_sell_hold ~state ~ecfg ~now:c.cg_now ~base_balance_age:c.cg_base_age
     in

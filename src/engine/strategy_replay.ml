@@ -444,6 +444,7 @@ let drive
       -> oracle_halted:bool
       -> quote_stale:bool
       -> base_age:float option
+      -> balance_frame_at:float option
       -> iter:((string -> float -> float -> string -> int option -> unit) -> unit)
       -> unit)
   (trace : Trace.t)
@@ -470,6 +471,11 @@ let drive
       let oracle_halted = b_entry entries "oracle_halted" false in
       let quote_stale = b_entry entries "quote_balance_stale" false in
       let base_age = age_entry entries in
+      let balance_frame_at =
+        match List.assoc_opt "balance_frame_at" entries with
+        | Some (Expr.V_float ts) -> Some ts
+        | _ -> None
+      in
       let grid_qty = f_entry entries "grid_qty" nan in
       if Float.is_finite grid_qty then state.grid_qty <- grid_qty;
       (* Effective grid interval comes from the capital-oracle blend, not config. *)
@@ -517,6 +523,7 @@ let drive
         ~oracle_halted
         ~quote_stale
         ~base_age
+        ~balance_frame_at
         ~iter;
       let pending = Jac.get_pending_orders 1_000_000 in
       { Trace.c_index = idx
@@ -554,8 +561,13 @@ let replay
         ~oracle_halted
         ~quote_stale
         ~base_age
+        ~balance_frame_at
         ~iter
       ->
+      state.balance_frame_at
+      <- (match balance_frame_at with
+          | Some ts -> ts
+          | None -> Float.nan);
       Jac.Strategy.execute
         ~cached_state:state
         ~quote_balance_stale:quote_stale
@@ -646,6 +658,7 @@ let replay_candidate
         ~oracle_halted
         ~quote_stale
         ~base_age
+        ~balance_frame_at
         ~iter
       ->
       ctx.cg_asset <- Some asset;
@@ -660,6 +673,7 @@ let replay_candidate
       ctx.cg_quote_stale <- quote_stale;
       ctx.cg_oracle_halted <- oracle_halted;
       ctx.cg_base_age <- base_age;
+      ctx.cg_balance_frame_at <- balance_frame_at;
       ctx.cg_gen <- generation;
       ctx.cg_iter <- iter;
       run_pass ~price ~now (Strategy_runtime.make_event "book_update" []))

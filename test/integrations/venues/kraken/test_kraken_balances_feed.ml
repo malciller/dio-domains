@@ -190,6 +190,94 @@ let test_tradeable_balance_nets_open_order_holds () =
     (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset:base)
 ;;
 
+let test_hold_freshness_is_per_asset () =
+  (* Sell holds touch base freshness; buy holds touch quote; other assets stay untouched. *)
+  let base = "XMR_TS_TEST" in
+  let quote = "USD_TS_TEST" in
+  let other = "OTHER_TS_TEST" in
+  let pair = base ^ "/" ^ quote in
+  let base_store = Kraken.Kraken_balances_feed.get_balance_store base in
+  let quote_store = Kraken.Kraken_balances_feed.get_balance_store quote in
+  let other_store = Kraken.Kraken_balances_feed.get_balance_store other in
+  Kraken.Kraken_balances_feed.BalanceStore.update_wallet
+    base_store
+    1.0
+    "spot"
+    "main"
+    base;
+  Kraken.Kraken_balances_feed.BalanceStore.update_wallet
+    quote_store
+    100.0
+    "spot"
+    "main"
+    quote;
+  Kraken.Kraken_balances_feed.BalanceStore.update_wallet
+    other_store
+    2.0
+    "spot"
+    "main"
+    other;
+  let other_before =
+    Option.get (Kraken.Kraken_module.Kraken_impl.get_balance_updated_at ~asset:other)
+  in
+  let event =
+    { Kraken.Kraken_executions_feed.order_id = "ts-sell-1"
+    ; symbol = pair
+    ; exec_type = Kraken.Kraken_executions_feed.New
+    ; order_status = Kraken.Kraken_executions_feed.NewStatus
+    ; side = Kraken.Kraken_executions_feed.Sell
+    ; order_qty = 0.25
+    ; cum_qty = 0.0
+    ; cum_cost = 0.0
+    ; avg_price = 0.0
+    ; limit_price = Some 10.0
+    ; last_qty = None
+    ; last_price = None
+    ; fee = None
+    ; is_maker = None
+    ; trade_id = None
+    ; order_userref = None
+    ; cl_ord_id = None
+    ; timestamp = Unix.gettimeofday ()
+    ; venue_time = 0.0
+    }
+  in
+  Kraken.Kraken_executions_feed.update_open_orders
+    (Kraken.Kraken_executions_feed.get_symbol_store pair)
+    event;
+  Alcotest.(check bool)
+    "the traded pair's base freshness advances"
+    true
+    (Kraken.Kraken_executions_feed.get_asset_hold_snapshot_at base > 0.0);
+  Alcotest.(check (float 0.0))
+    "a sell hold does not touch quote freshness"
+    0.0
+    (Kraken.Kraken_executions_feed.get_asset_hold_snapshot_at quote);
+  let buy_event =
+    { event with
+      order_id = "ts-buy-1"
+    ; side = Kraken.Kraken_executions_feed.Buy
+    ; order_qty = 0.5
+    }
+  in
+  Kraken.Kraken_executions_feed.update_open_orders
+    (Kraken.Kraken_executions_feed.get_symbol_store pair)
+    buy_event;
+  Alcotest.(check bool)
+    "a buy hold advances quote freshness"
+    true
+    (Kraken.Kraken_executions_feed.get_asset_hold_snapshot_at quote > 0.0);
+  Alcotest.(check (float 0.0))
+    "an unrelated asset's hold freshness is untouched"
+    0.0
+    (Kraken.Kraken_executions_feed.get_asset_hold_snapshot_at other);
+  Alcotest.(check bool)
+    "an unrelated asset's tradeable timestamp is untouched"
+    true
+    (Option.get (Kraken.Kraken_module.Kraken_impl.get_balance_updated_at ~asset:other)
+     = other_before)
+;;
+
 let test_projected_fill_updates_tradeable () =
   (* Event-sourced figure: a fill lands in the balance store before the venue's frame, is
      deduped by its id, and the frame supersedes it. *)
@@ -333,6 +421,10 @@ let () =
             "projected fill updates the tradeable figure"
             `Quick
             test_projected_fill_updates_tradeable
+        ; Alcotest.test_case
+            "order-hold freshness is per asset"
+            `Quick
+            test_hold_freshness_is_per_asset
         ] )
     ; ( "staked balance"
       , [ Alcotest.test_case

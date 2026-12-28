@@ -2466,6 +2466,7 @@ let asset_domain_worker
       ctx.cg_quote_stale <- false;
       ctx.cg_oracle_halted <- false;
       ctx.cg_base_age <- None;
+      ctx.cg_balance_frame_at <- None;
       ctx.cg_gen <- 0;
       ctx.cg_profile <- false;
       (* Parent funding state for the short overlay's unfunded fallback. The decision is
@@ -4919,6 +4920,7 @@ let asset_domain_worker
          ctx.cg_quote_stale <- false;
          ctx.cg_oracle_halted <- false;
          ctx.cg_base_age <- None;
+         ctx.cg_balance_frame_at <- None;
          ctx.cg_gen <- 0;
          ctx.cg_profile <- false;
          ctx.cg_overlay_accumulated <- inventory.total;
@@ -5529,6 +5531,17 @@ let asset_domain_worker
           | Some ts -> Some (Float.max 0.0 (now -. ts))
           | None -> base_balance_age_fn ()
         in
+        (* Actual balance-frame time. [base_updated_at] also moves on order-hold changes;
+           [base_balance_age_fn] can reflect receive time (Alpaca), so take the older. *)
+        let balance_frame_at =
+          match base_balance_age_fn () with
+          | Some age ->
+            let frame = Float.max 0.0 (now -. age) in
+            (match base_updated_at with
+             | Some ts -> Float.min ts frame
+             | None -> frame)
+          | None -> 0.0
+        in
         (* Activity tick so the dashboard reports executions/sec and last-execution time
            even with zero latency samples this window. *)
         Latency_profiler.tick_exec prof_strategy ~now;
@@ -5589,6 +5602,7 @@ let asset_domain_worker
            ctx.cg_quote_stale <- quote_balance_stale;
            ctx.cg_oracle_halted <- oracle_halted;
            ctx.cg_base_age <- base_age;
+           ctx.cg_balance_frame_at <- Some balance_frame_at;
            ctx.cg_gen <- Ex.get_open_orders_generation ~symbol:asset_with_fees.symbol;
            ctx.cg_iter <- iter_orders;
            ctx.cg_drain <- Ex.drain_open_order_changes;
@@ -5715,6 +5729,7 @@ let asset_domain_worker
               , match base_age with
                 | Some a -> Dio_strategies.Strategy_expr.V_float a
                 | None -> Dio_strategies.Strategy_expr.V_none )
+            ; "balance_frame_at", Dio_strategies.Strategy_expr.V_float balance_frame_at
             ];
           Dio_strategies.Strategy_event_recorder.end_cycle r;
           incr trace_cycles;

@@ -338,25 +338,26 @@ module Kraken_impl = struct
       if last > 0.0 then Some (Unix.gettimeofday () -. last) else None
   ;;
 
-  (** Venue time at which the tradeable figure for [asset] last moved. That figure is the
-      balances-feed balance minus the holds implied by open orders, and holds come from
-      the executions feed's open-orders snapshot, so the newer of the two timestamps is
-      the freshness that matters: a cancel moves holds without touching the balances feed. *)
+  (** Venue time at which [asset]'s tradeable figure last moved. Per-asset hold timestamps
+      keep another symbol's order change from marking this asset fresh. *)
   let resync_market_state ~symbol:_ () = ()
 
   let get_balance_updated_at ~asset =
     let store = Kraken_balances_feed.get_balance_store asset in
     let balances = Kraken_balances_feed.BalanceStore.get_last_updated store in
-    let holds = Kraken_executions_feed.get_orders_snapshot_at () in
+    let holds = Kraken_executions_feed.get_asset_hold_snapshot_at asset in
     let last = Float.max balances holds in
     if last > 0.0 then Some last else None
   ;;
 
   let get_balance_updated_at_fast ~asset =
     let store = Kraken_balances_feed.get_balance_store asset in
+    let holds_at =
+      Kraken_executions_feed.get_asset_hold_snapshot_at_fast asset
+    in
     fun () ->
       let balances = Kraken_balances_feed.BalanceStore.get_last_updated store in
-      let holds = Kraken_executions_feed.get_orders_snapshot_at () in
+      let holds = holds_at () in
       let last = Float.max balances holds in
       if last > 0.0 then Some last else None
   ;;

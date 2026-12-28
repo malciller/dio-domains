@@ -12,13 +12,20 @@
     against the un-netted figure in that window lets a sell dip into reserved_base. *)
 let sell_hold_netting_grace_s = 15.0
 
-(** Freshness cutoff for the un-netted sell-hold overlay: the newest balance message's
-    wall-clock time, but never older than the grace, so a dead feed expires holds. Buy
-    credits do not use this cutoff; they are retired by value or by a sale. *)
-let unreflected_cutoff ~now ~base_balance_age =
-  match base_balance_age with
-  | Some age -> Float.max (now -. age) (now -. sell_hold_netting_grace_s)
-  | None -> now -. sell_hold_netting_grace_s
+(** Freshness cutoff for the un-netted sell-hold overlay: newest balance-frame time, floored
+    at the grace so a dead feed expires holds. [balance_frame_at] overrides tradeable
+    freshness: only a wallet frame certifies a sold base debited, not an order-hold change. *)
+let unreflected_cutoff ~balance_frame_at ~now ~base_balance_age =
+  let grace_cutoff = now -. sell_hold_netting_grace_s in
+  let frame_at =
+    match balance_frame_at with
+    | Some ts -> ts
+    | None ->
+      (match base_balance_age with
+       | Some age -> now -. age
+       | None -> grace_cutoff)
+  in
+  Float.max frame_at grace_cutoff
 ;;
 
 (** Seconds after a buy ack during which the open-orders feed may not yet list the order.
@@ -90,6 +97,7 @@ let no_unnetted_hold = [], 0.0
 let no_unreflected_credit = [], 0.0
 
 let unnetted_sell_hold
+  ~balance_frame_at
   ~pin_holds
   ~use_unnetted
   ~allow_message_certify
@@ -106,7 +114,7 @@ let unnetted_sell_hold
     if not use_unnetted
     then holds, 0.0
     else (
-      let cutoff = unreflected_cutoff ~now ~base_balance_age in
+      let cutoff = unreflected_cutoff ~balance_frame_at ~now ~base_balance_age in
       let grace_cutoff = now -. sell_hold_netting_grace_s in
       (* A message may certify netting only if its move was flat or down. An increase (buy
          fill) cannot have applied a sell hold. On a hold-netted venue that exposes a

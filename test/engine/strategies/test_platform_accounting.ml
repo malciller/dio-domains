@@ -12,6 +12,7 @@ let test_arm_then_outstanding () =
   let holds = Platform_accounting.arm_sell_hold ~holds:[] ~qty:2.0 ~now:100.0 in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:None
       ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:true
@@ -29,6 +30,7 @@ let test_released_by_flat_message () =
   let holds = [ 100.0, 2.0 ] in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:None
       ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:true
@@ -48,6 +50,7 @@ let test_no_certify_on_flat () =
   let holds = [ 100.0, 2.0 ] in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:None
       ~pin_holds:false
       ~allow_message_certify:false
       ~use_unnetted:true
@@ -60,11 +63,43 @@ let test_no_certify_on_flat () =
   Alcotest.(check bool) "hold kept" true (holds_eq holds' [ 100.0, 2.0 ])
 ;;
 
+let test_balance_frame_overrides_tradeable_age () =
+  (* Tradeable freshness cannot certify a hold; only a newer balance frame can. *)
+  let holds = [ 100.0, 2.0 ] in
+  let holds', unnetted =
+    Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:(Some 90.0)
+      ~pin_holds:false
+      ~allow_message_certify:true
+      ~use_unnetted:true
+      ~holds
+      ~last_balance_delta:0.0
+      ~now:101.0
+      ~base_balance_age:(Some 0.0)
+  in
+  Alcotest.(check bool) "old balance frame keeps the hold" true (approx unnetted 2.0);
+  Alcotest.(check bool) "holds unchanged" true (holds_eq holds' [ 100.0, 2.0 ]);
+  let holds', unnetted =
+    Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:(Some 100.5)
+      ~pin_holds:false
+      ~allow_message_certify:true
+      ~use_unnetted:true
+      ~holds
+      ~last_balance_delta:0.0
+      ~now:101.0
+      ~base_balance_age:(Some 0.0)
+  in
+  Alcotest.(check bool) "newer balance frame releases the hold" true (approx unnetted 0.0);
+  Alcotest.(check bool) "hold retired" true (holds' = [])
+;;
+
 let test_released_by_grace () =
   (* dead feed (age None): the grace retires an old hold *)
   let holds = [ 100.0, 2.0 ] in
   let _, unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:None
       ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:true
@@ -80,6 +115,7 @@ let test_disabled () =
   let holds = [ 100.0, 2.0 ] in
   let holds', unnetted =
     Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at:None
       ~pin_holds:false
       ~allow_message_certify:true
       ~use_unnetted:false
@@ -276,6 +312,10 @@ let () =
             "flat does not certify when disabled"
             `Quick
             test_no_certify_on_flat
+        ; Alcotest.test_case
+            "actual balance frame overrides tradeable age"
+            `Quick
+            test_balance_frame_overrides_tradeable_age
         ; Alcotest.test_case "released by grace" `Quick test_released_by_grace
         ; Alcotest.test_case "disabled" `Quick test_disabled
         ; Alcotest.test_case "consume FIFO" `Quick test_consume_fifo

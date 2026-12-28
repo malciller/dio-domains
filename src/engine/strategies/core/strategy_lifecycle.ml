@@ -109,7 +109,9 @@ let reconcile_persisted_sell_levels ~state =
    2). Aliased here so behavior is unchanged while the state-coupled overlays migrate
    next. *)
 let sell_hold_netting_grace_s = Platform_accounting.sell_hold_netting_grace_s
-let unreflected_cutoff = Platform_accounting.unreflected_cutoff
+let unreflected_cutoff ~balance_frame_at ~now ~base_balance_age =
+  Platform_accounting.unreflected_cutoff ~balance_frame_at ~now ~base_balance_age
+;;
 let sweep_max_balance_age_s = Platform_accounting.sweep_max_balance_age_s
 let ghost_buy_evict_ttl_s = Platform_accounting.ghost_buy_evict_ttl_s
 
@@ -120,8 +122,14 @@ let unnetted_sell_hold ~state ~ecfg ~now ~base_balance_age =
      credits and holds cancel and neither lifts early. *)
   let has_pending_credits = state.buy_credits_since_balance <> [] in
   let allow_message_certify = (not state.balance_uses_gross) && not has_pending_credits in
+  let balance_frame_at =
+    if Float.is_finite state.balance_frame_at
+    then Some state.balance_frame_at
+    else None
+  in
   let holds, amount =
     Platform_accounting.unnetted_sell_hold
+      ~balance_frame_at
       ~pin_holds:has_pending_credits
       ~use_unnetted:ecfg.use_unnetted_sell_hold
       ~allow_message_certify

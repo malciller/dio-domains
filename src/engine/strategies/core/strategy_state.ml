@@ -474,6 +474,8 @@ type strategy_state =
          fill increase: a buy fill raises the tradeable figure and bumps the same
          per-asset freshness timestamp, so a positive delta must not be treated as proof
          an outstanding sell hold was applied. 0.0 until the first message is adopted. *)
+  ; mutable balance_frame_at : float
+      (* Newest actual balance-frame time; 0.0 = none yet, [nan] = caller supplied none. *)
   ; mutable needs_resync : bool
       (* Set when the user-event stream is known to be incomplete (a dropped frame) or a
          tracked order vanished with no terminal event. The domain loop drains it after
@@ -877,6 +879,7 @@ let rec get_strategy_state asset_symbol =
       ; position_venue_ts = 0.0
       ; last_seen_asset_balance = 0.0
       ; last_balance_delta = 0.0
+      ; balance_frame_at = Float.nan
       ; needs_resync = false
       ; last_balance_heal_log_at = 0.0
       ; last_base_fill_ts = 0.0
