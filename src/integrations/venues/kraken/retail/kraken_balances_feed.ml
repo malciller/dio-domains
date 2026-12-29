@@ -272,9 +272,18 @@ let[@inline always] get_total_balance asset =
 ;;
 
 (** Applies one execution fill's effect on [asset]'s tradeable figure. The venue's next
-    balance frame supersedes it; [id] dedupes a replayed fill. *)
-let apply_tradeable_delta ~asset ~delta ~id =
-  Projected_balance.apply (get_balance_store asset).projection ~delta ~id
+    balance frame supersedes it; [id] dedupes a replayed fill. A frame received at or after
+    the fill's venue time already contains it, so applying the delta again would double
+    count the fill (observed on XMR: a buy fill credited twice, letting a second sell dip
+    into reserved_base). *)
+let apply_tradeable_delta ~asset ~delta ~id ~event_time =
+  let store = get_balance_store asset in
+  let frame_at = BalanceStore.get_last_updated store in
+  let already_in_frame =
+    event_time > 0.0 && frame_at > 0.0 && frame_at >= event_time
+  in
+  if not already_in_frame
+  then Projected_balance.apply store.projection ~delta ~id
 ;;
 
 let get_projected asset = BalanceStore.get_projected (get_balance_store asset)

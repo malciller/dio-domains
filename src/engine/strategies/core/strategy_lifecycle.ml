@@ -809,9 +809,11 @@ let evaluate_capital_low_recovery
     let available_quote = quote_bal -. total_reserved in
     (* The overlay's own claim is added back: its release can land after this cycle, and
        the stand-in must not re-seed against a grid that is one release from trading. *)
+    (* Missing price is not proof the parent is unfunded: keep the stand-in blocked until
+       a known quote can actually price the next buy. *)
     let funded =
-      price_known
-      && available_quote +. overlay_reserved_quote ~exchange:asset.exchange
+      (not price_known)
+      || available_quote +. overlay_reserved_quote ~exchange:asset.exchange
          >= quote_needed_fast
     in
     (match state.funding_atomic with

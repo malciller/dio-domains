@@ -705,8 +705,8 @@ let apply_fill
   in
   match Exchange.Registry.get_tradeable_projection exchange with
   | Some (module P) ->
-    P.apply ~asset:quote ~delta:dq ~id;
-    P.apply ~asset:base ~delta:db ~id
+    P.apply ~asset:quote ~delta:dq ~id ~event_time;
+    P.apply ~asset:base ~delta:db ~id ~event_time
   | None ->
     enqueue_pool_event
       (account_key_of ~exchange ~testnet ~quote)

@@ -209,6 +209,9 @@ type strategy_state =
       (* set when the optional max_exposure cap is reached; pauses new buys. Derivable
          from live valuation every cycle, never persisted, and independent of
          [capital_low]. *)
+  ; mutable exposure_breach_known : bool
+      (* [true] only when [exposure_high] is an actual cap breach on a known valuation,
+         not the fail-closed pause for a missing price or unready exposure snapshot. *)
   ; mutable capital_low_logged : bool (* suppresses repeated capital-low log warnings *)
   ; mutable capital_low_at_balance : float
       (* quote_bal snapshot when capital_low was set (log context only). Created at 0.0;
@@ -775,6 +778,7 @@ let rec get_strategy_state asset_symbol =
       ; last_sell_block_log_at = 0.0
       ; capital_low = false
       ; exposure_high = false
+      ; exposure_breach_known = false
       ; capital_low_logged = false
       ; capital_low_at_balance = 0.0
       ; capital_low_last_log_at = 0.0

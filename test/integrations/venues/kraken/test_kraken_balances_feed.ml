@@ -288,12 +288,20 @@ let test_projected_fill_updates_tradeable () =
     "frame value"
     100.0
     (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset);
-  Kraken.Kraken_balances_feed.apply_tradeable_delta ~asset ~delta:10.0 ~id:"fill-1";
+  Kraken.Kraken_balances_feed.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"fill-1"
+    ~event_time:0.0;
   Alcotest.(check (float 1e-6))
     "projected credit"
     110.0
     (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset);
-  Kraken.Kraken_balances_feed.apply_tradeable_delta ~asset ~delta:10.0 ~id:"fill-1";
+  Kraken.Kraken_balances_feed.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"fill-1"
+    ~event_time:0.0;
   Alcotest.(check (float 1e-6))
     "duplicate delivery is ignored"
     110.0
@@ -302,6 +310,35 @@ let test_projected_fill_updates_tradeable () =
   Alcotest.(check (float 1e-6))
     "frame supersedes the projection"
     110.0
+    (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset)
+;;
+
+(* A balance frame can arrive before the oracle drains the execution ring. Its total
+   already contains the fill; applying the projection afterwards double counts the fill
+   and lets the grid sell base that belongs to reserved_base. *)
+let test_projection_skips_fill_already_in_frame () =
+  let asset = "PROJ_RACE_TEST" in
+  let store = Kraken.Kraken_balances_feed.get_balance_store asset in
+  let before_frame = Unix.time () -. 1.0 in
+  Kraken.Kraken_balances_feed.BalanceStore.update_wallet store 110.0 "spot" "main" asset;
+  Kraken.Kraken_balances_feed.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"fill-in-frame"
+    ~event_time:before_frame;
+  Alcotest.(check (float 1e-6))
+    "fill already in the frame is not projected twice"
+    110.0
+    (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset);
+  let after_frame = Unix.time () +. 1.0 in
+  Kraken.Kraken_balances_feed.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"fill-after-frame"
+    ~event_time:after_frame;
+  Alcotest.(check (float 1e-6))
+    "fill newer than the frame is projected"
+    120.0
     (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset)
 ;;
 
@@ -421,6 +458,10 @@ let () =
             "projected fill updates the tradeable figure"
             `Quick
             test_projected_fill_updates_tradeable
+        ; Alcotest.test_case
+            "projection skips a fill already in the balance frame"
+            `Quick
+            test_projection_skips_fill_already_in_frame
         ; Alcotest.test_case
             "order-hold freshness is per asset"
             `Quick

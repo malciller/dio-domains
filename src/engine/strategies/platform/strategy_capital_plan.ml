@@ -55,7 +55,9 @@ let overlay_release ~exchange ~budget =
 
 (** Fresh affordability of one grid's next buy, for its co-located short overlay.
     [capital_low] is a latch: it says the parent was unfunded, not that it still is. One
-    atomic per (venue, symbol); callers resolve it once. *)
+    atomic per (venue, symbol); callers resolve it once. Defaults to [true]: an overlay
+    must not open a stand-in short before its parent has actually published an unfunded
+    verdict. *)
 let funding : (string, bool Atomic.t) Hashtbl.t = Hashtbl.create 8
 
 let funding_mutex = Mutex.create ()
@@ -67,7 +69,7 @@ let funding_atomic ~exchange ~symbol =
     match Hashtbl.find_opt funding key with
     | Some a -> a
     | None ->
-      let a = Atomic.make false in
+      let a = Atomic.make true in
       Hashtbl.replace funding key a;
       a
   in

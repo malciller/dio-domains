@@ -900,6 +900,31 @@ let flow_short_perp instances =
     instances
 ;;
 
+(** Position coin -> strategy base ticker, stripping a builder-dex prefix such as
+    ["xyz:"]. *)
+let strategy_base_of_coin coin =
+  let coin =
+    match String.index_opt coin ':' with
+    | Some i when i > 0 -> String.sub coin (i + 1) (String.length coin - i - 1)
+    | _ -> coin
+  in
+  Dio_engine.Config.base_coin_of_symbol coin
+;;
+
+(** A perp position is already rendered on a strategy row when its venue/coin matches that
+    strategy's hedge perp, or its base ticker matches a strategy base. The identity match
+    is required for a hedge whose ticker differs from the owner (QQQ -> xyz:XYZ100). *)
+let position_belongs_to_strategy ~strategy_perps ~strategy_bases ~exchange ~coin =
+  List.mem (strategy_base_of_coin coin) strategy_bases
+  || List.exists
+       (fun (perp_exchange, perp_coin) ->
+         String.equal
+           (String.lowercase_ascii (String.trim perp_exchange))
+           (String.lowercase_ascii (String.trim exchange))
+         && String.equal perp_coin coin)
+       strategy_perps
+;;
+
 (** A generic overlay instance's perp leg (the long). The short lives on the controller's
     hedge venue; this one can be on a different venue, so the dashboard keeps it separate
     and labels its venue. *)
@@ -1148,10 +1173,47 @@ let build_snapshot () =
   let strategy_assets =
     List.filter (fun tc -> not (is_inventory_only tc)) dashboard_assets
   in
+  (* A leg's perp book lives on the controller's hedge venue, not on the leg's own venue.
+     Without this a Kraken grid hedged on Hyperliquid reports a null perp and the row
+     shows no PERP PNL even though the controller holds the short. With no carry
+     controller the short overlay owns that book, so resolve it there. *)
+  let strategy_wiring (tc : Dio_engine.Config.trading_config) =
+    let base_asset, _ = split_symbol tc.symbol in
+    let overlay = controller_for_leg tc in
+    let owner_instances =
+      let exact =
+        Dio_engine.Config.get_overlay_instances_for
+          ~exchange:tc.exchange
+          ~symbol:tc.symbol
+      in
+      if exact <> []
+      then exact
+      else
+        (* Fall back to the base asset when the owner symbol was written in the
+           overlay's bare form (HYPE vs HYPE/USDC). *)
+        Dio_engine.Config.get_overlay_instances ()
+        |> List.filter (fun (o : Dio_engine.Config.overlay_instance) ->
+          String.equal
+            (Dio_engine.Config.normalize_exchange o.oi_owner_exchange)
+            (Dio_engine.Config.normalize_exchange tc.exchange)
+          && String.equal
+               (Dio_engine.Config.base_coin_of_symbol o.oi_owner_symbol)
+               base_asset)
+    in
+    let perp_exchange, perp_coin =
+      match overlay with
+      | Some c -> c.oc_hedge_exchange, c.oc_hedge_coin
+      | None ->
+        (match flow_short_perp owner_instances with
+         | Some venue -> venue
+         | None -> tc.exchange, base_asset)
+    in
+    overlay, owner_instances, perp_exchange, perp_coin
+  in
   let strategies =
     List.map
       (fun (tc : Dio_engine.Config.trading_config) ->
-        let overlay = controller_for_leg tc in
+        let overlay, owner_instances, perp_exchange, perp_coin = strategy_wiring tc in
         let strategy_json =
           match tc.strategy with
           | "Ladder" | "jacobs_ladder" -> json_of_grid_strategy tc.exchange tc.symbol
@@ -1203,38 +1265,6 @@ let build_snapshot () =
         let base_asset, quote_currency = split_symbol tc.symbol in
         let market_json =
           json_of_market_data tc.exchange tc.symbol base_asset quote_currency
-        in
-        (* A leg's perp book lives on the controller's hedge venue, not on the leg's own
-           venue. Without this a Kraken grid hedged on Hyperliquid reports a null perp and
-           the row shows no PERP PNL even though the controller holds the short. With no
-           carry controller the short overlay owns that book, so resolve it there. *)
-        let owner_instances =
-          let exact =
-            Dio_engine.Config.get_overlay_instances_for
-              ~exchange:tc.exchange
-              ~symbol:tc.symbol
-          in
-          if exact <> []
-          then exact
-          else
-            (* Fall back to the base asset when the owner symbol was written in the
-               overlay's bare form (HYPE vs HYPE/USDC). *)
-            Dio_engine.Config.get_overlay_instances ()
-            |> List.filter (fun (o : Dio_engine.Config.overlay_instance) ->
-              String.equal
-                (Dio_engine.Config.normalize_exchange o.oi_owner_exchange)
-                (Dio_engine.Config.normalize_exchange tc.exchange)
-              && String.equal
-                   (Dio_engine.Config.base_coin_of_symbol o.oi_owner_symbol)
-                   base_asset)
-        in
-        let perp_exchange, perp_coin =
-          match overlay with
-          | Some c -> c.oc_hedge_exchange, c.oc_hedge_coin
-          | None ->
-            (match flow_short_perp owner_instances with
-             | Some venue -> venue
-             | None -> tc.exchange, base_asset)
         in
         let longs =
           owner_instances |> sale_funded_instances |> List.filter_map json_of_overlay_long
@@ -1460,18 +1490,17 @@ let build_snapshot () =
      that asset's balance row, preferring the row on the position's own venue. One row per
      position, so a Kraken and a Hyperliquid balance for the same coin never both show it. *)
   let all_balances =
-    let base_of_coin coin =
-      let coin =
-        match String.index_opt coin ':' with
-        | Some i when i > 0 -> String.sub coin (i + 1) (String.length coin - i - 1)
-        | _ -> coin
-      in
-      Dio_engine.Config.base_coin_of_symbol coin
-    in
     let strategy_bases =
       List.map
         (fun (tc : Dio_engine.Config.trading_config) ->
           Dio_engine.Config.base_coin_of_symbol tc.symbol)
+        strategy_assets
+    in
+    let strategy_perps =
+      List.map
+        (fun (tc : Dio_engine.Config.trading_config) ->
+          let _, _, perp_exchange, perp_coin = strategy_wiring tc in
+          perp_exchange, perp_coin)
         strategy_assets
     in
     let orphan_positions =
@@ -1482,8 +1511,14 @@ let build_snapshot () =
             acc := (exch, p) :: !acc);
           List.rev !acc)
         exchange_names
-      |> List.filter (fun (_, (p : Dio_exchange.Market_context.position)) ->
-        abs_float p.qty > 1e-12 && not (List.mem (base_of_coin p.coin) strategy_bases))
+      |> List.filter (fun (exchange, (p : Dio_exchange.Market_context.position)) ->
+        abs_float p.qty > 1e-12
+        && not
+             (position_belongs_to_strategy
+                ~strategy_perps
+                ~strategy_bases
+                ~exchange
+                ~coin:p.coin))
     in
     let rows = Array.of_list all_balances in
     let row_str i name =
@@ -1508,7 +1543,7 @@ let build_snapshot () =
     let orphaned = ref [] in
     List.iter
       (fun (exch, (p : Dio_exchange.Market_context.position)) ->
-        let base = base_of_coin p.coin in
+        let base = strategy_base_of_coin p.coin in
         (* The client drops zero-balance rows, so a funded row outranks a bare venue
            match: otherwise the position lands on a row nothing renders. *)
         let score i =

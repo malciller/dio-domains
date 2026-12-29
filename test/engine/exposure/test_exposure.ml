@@ -90,26 +90,30 @@ let test_ratios () =
 
 let test_parent_unfunded_truth_table () =
   let p = Dio_engine.Exposure.parent_unfunded in
-  Alcotest.(check bool)
-    "healthy"
+  let check name expected ?(oracle_active = true) ?(capital_low = false)
+    ?(exposure_high = false) ?(exposure_breach_known = false) ()
+    =
+    Alcotest.(check bool)
+      name
+      expected
+      (p ~oracle_active ~capital_low ~exposure_high ~exposure_breach_known)
+  in
+  check "healthy" false ();
+  check "oracle inactive" true ~oracle_active:false ();
+  check "capital low" true ~capital_low:true ();
+  check "known exposure high" true ~exposure_high:true ~exposure_breach_known:true ();
+  check
+    "unknown-valuation fail-closed exposure does not mean unfunded"
     false
-    (p ~oracle_active:true ~capital_low:false ~exposure_high:false);
-  Alcotest.(check bool)
-    "oracle inactive"
-    true
-    (p ~oracle_active:false ~capital_low:false ~exposure_high:false);
-  Alcotest.(check bool)
-    "capital low"
-    true
-    (p ~oracle_active:true ~capital_low:true ~exposure_high:false);
-  Alcotest.(check bool)
-    "exposure high"
-    true
-    (p ~oracle_active:true ~capital_low:false ~exposure_high:true);
-  Alcotest.(check bool)
+    ~exposure_high:true
+    ();
+  check
     "both local"
     true
-    (p ~oracle_active:true ~capital_low:true ~exposure_high:true)
+    ~capital_low:true
+    ~exposure_high:true
+    ~exposure_breach_known:true
+    ()
 ;;
 
 let test_exposure_blocks_buy_not_sell_state () =

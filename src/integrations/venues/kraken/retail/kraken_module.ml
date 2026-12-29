@@ -719,8 +719,8 @@ let () = Exchange.Registry.register (module Kraken_impl)
 module Tradeable_projection_impl : Exchange.Tradeable_projection.S = struct
   let name = "kraken"
 
-  let apply ~asset ~delta ~id =
-    Kraken_balances_feed.apply_tradeable_delta ~asset ~delta ~id
+  let apply ~asset ~delta ~id ~event_time =
+    Kraken_balances_feed.apply_tradeable_delta ~asset ~delta ~id ~event_time
   ;;
 end
 

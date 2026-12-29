@@ -2494,10 +2494,10 @@ let asset_domain_worker
         (* The parent's local pauses do not wait for an oracle pass. Keep the two flags
            separate: capital_low and max exposure are different causes with the same
            outcome for this overlay. *)
-        let parent_capital_low, parent_exposure_high =
+        let parent_capital_low, parent_exposure_high, parent_exposure_breach_known =
           match cached_grid_state with
-          | Some s -> s.capital_low, s.exposure_high
-          | None -> false, false
+          | Some s -> s.capital_low, s.exposure_high, s.exposure_breach_known
+          | None -> false, false, false
         in
         (* Fresh, unlatched: a close hands its margin back to the grid. *)
         ctx.cg_parent_fundable
@@ -2509,7 +2509,8 @@ let asset_domain_worker
         <- Exposure.parent_unfunded
              ~oracle_active:ctx.cg_parent_oracle_active
              ~capital_low:parent_capital_low
-             ~exposure_high:parent_exposure_high;
+             ~exposure_high:parent_exposure_high
+             ~exposure_breach_known:parent_exposure_breach_known;
         if was_unfunded <> ctx.cg_parent_unfunded
         then (
           let reason =
@@ -4349,7 +4350,9 @@ let asset_domain_worker
         | _ -> false, false
       in
       (match cached_grid_state with
-       | Some st -> st.exposure_high <- exposure_high
+       | Some st ->
+         st.exposure_high <- exposure_high;
+         st.exposure_breach_known <- exposure_breach_known
        | None -> ());
       if exposure_high <> !exposure_high_prev
       then (

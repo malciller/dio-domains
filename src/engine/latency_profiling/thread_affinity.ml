@@ -212,6 +212,7 @@ let parse_cpu_list s =
 let configured_cpus name =
   match Sys.getenv_opt name with
   | None -> None
+  | Some s when String.trim s = "" -> None
   | Some s ->
     let requested = parse_cpu_list s in
     let available = online_cpus () in
@@ -317,15 +318,37 @@ let make_allocator () =
     if i < n then cpus.(i) else -1
 ;;
 
+(** Number of trading domains configured at startup; [-1] keeps the pre-count behaviour
+    (reserve only [trading_cpus]) for callers that never pass it to {!configure}. *)
+let trading_domain_count = Atomic.make (-1)
+
+let take n xs =
+  let rec go n acc = function
+    | _ when n <= 0 -> List.rev acc
+    | [] -> List.rev acc
+    | x :: rest -> go (n - 1) (x :: acc) rest
+  in
+  go n [] xs
+;;
+
+(** CPUs the trading allocator will hand to the configured domains: the first
+    [domain_count] entries of {!trading_allocation_order}, including any overflow onto
+    E-cores. Background work must stay off all of them, not just the primary P-cores. *)
+let trading_allocated_cpus () =
+  let n = Atomic.get trading_domain_count in
+  if n < 0 then trading_cpus () else take n (trading_allocation_order ())
+;;
+
 (** The background CPU list: [DIO_BACKGROUND_CPUS] if set, else every online CPU that is
-    not a trading CPU, with CPUs on cores no trading domain uses first. The unused SMT
-    siblings come last: an idle-priority spinner or a parse worker on a sibling still
-    competes for the trading core's execution ports, so E-cores are the better default. *)
+    not an allocated trading CPU, with CPUs on cores no trading domain uses first. The
+    unused SMT siblings come last: an idle-priority spinner or a parse worker on a
+    sibling still competes for the trading core's execution ports, so E-cores are the
+    better default. *)
 let background_cpus () =
   match configured_cpus "DIO_BACKGROUND_CPUS" with
   | Some cpus -> cpus
   | None ->
-    let trading = trading_cpus () in
+    let trading = trading_allocated_cpus () in
     let trading_cores = List.filter_map core_key trading |> List.sort_uniq compare in
     let free = List.filter (fun c -> not (List.mem c trading)) (online_cpus ()) in
     let non_sibling, sibling =
@@ -378,8 +401,11 @@ let background_allocator () =
 ;;
 
 (** Read [DIO_TRADING_CPUS]/[DIO_BACKGROUND_CPUS] and rebuild the background allocator.
-    Call after [Logging.load_dotenv], before any domain spawns. *)
-let configure () =
+    [trading_domains] is the number of trading domains that will claim CPUs; when given,
+    the background set excludes those overflow cores too. Call after
+    [Logging.load_dotenv], before any domain spawns. *)
+let configure ?trading_domains () =
+  Atomic.set trading_domain_count (Option.value ~default:(-1) trading_domains);
   Mutex.lock background_alloc_mutex;
   background_alloc := Some (make_background_allocator ());
   Mutex.unlock background_alloc_mutex
@@ -460,7 +486,7 @@ let set_self_rt prio =
 ;;
 
 let describe () =
-  let t = trading_cpus () in
+  let t = trading_allocated_cpus () in
   let b = background_cpus () in
   let shared = List.filter (fun c -> not (is_isolated c)) t in
   Printf.sprintf
@@ -482,7 +508,7 @@ let spin_isolation_warning ~busy_spin =
   if not busy_spin
   then None
   else (
-    let shared = List.filter (fun c -> not (is_isolated c)) (trading_cpus ()) in
+    let shared = List.filter (fun c -> not (is_isolated c)) (trading_allocated_cpus ()) in
     if shared = []
     then None
     else

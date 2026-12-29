@@ -90,15 +90,15 @@ let test_overlay_release_hook () =
 
 let test_funding_atomic_shared () =
   let a = Strategy_capital_plan.funding_atomic ~exchange:"testvenue" ~symbol:"AAA" in
-  Alcotest.(check bool) "defaults to unfunded" false (Atomic.get a);
-  Strategy_capital_plan.publish_funded a true;
+  Alcotest.(check bool) "defaults to not-proven-unfunded" true (Atomic.get a);
+  Strategy_capital_plan.publish_funded a false;
   Alcotest.(check bool)
     "publish is visible to the reader"
-    true
+    false
     (Atomic.get
        (Strategy_capital_plan.funding_atomic ~exchange:"testvenue" ~symbol:"AAA"));
   let b = Strategy_capital_plan.funding_atomic ~exchange:"testvenue" ~symbol:"BBB" in
-  Alcotest.(check bool) "keys are independent" false (Atomic.get b)
+  Alcotest.(check bool) "keys are independent" true (Atomic.get b)
 ;;
 
 let () =

@@ -581,6 +581,24 @@ let strategy_paused (s : strategy) =
 let quote_assets = [ "USD"; "USDC"; "USDT"; "ZUSD"; "USDe" ]
 let is_quote_asset a = List.mem a quote_assets
 
+(** A balance row carrying the perp leg already shown on a strategy row is a duplicate
+    synthetic row, e.g. QQQ's hedge on hyperliquid xyz:XYZ100. Match on the perp identity
+    rather than the ticker so a differently named hedge groups with its parent grid. *)
+let balance_matches_strategy_perp ~strategies (b : balance) =
+  match b.perp with
+  | None -> false
+  | Some bp ->
+    List.exists
+      (fun (_, (s : strategy)) ->
+        match s.perp with
+        | Some sp ->
+          String.equal
+            (String.lowercase_ascii (String.trim sp.exchange))
+            (String.lowercase_ascii (String.trim bp.exchange))
+          && String.equal sp.coin bp.coin
+        | None -> false)
+      strategies
+
 let selectable_assets ~strategies ~balances =
   let active_strats, paused_strats =
     List.partition (fun (_symbol, s) -> not (strategy_paused s)) strategies
@@ -600,7 +618,12 @@ let selectable_assets ~strategies ~balances =
       strat_keys
   in
   let valid_balances =
-    List.filter (fun (b : balance) -> b.balance > 0.0 && not (is_strat_asset b)) balances
+    List.filter
+      (fun (b : balance) ->
+        b.balance > 0.0
+        && (not (is_strat_asset b))
+        && not (balance_matches_strategy_perp ~strategies b))
+      balances
   in
   let inactive_jsons =
     List.filter (fun (b : balance) -> not (is_quote_asset b.asset)) valid_balances

@@ -913,6 +913,76 @@ let render_holdings ?(width = 180) ?with_long ?with_short () =
        (Dashboard_ui.Snapshot.of_json (holdings_json ?with_long ?with_short ())))
 ;;
 
+(* QQQ's hedge perp lives on hyperliquid xyz:XYZ100. The engine can synthesize a balance
+   row for an unmatched position; the holdings table must still render it only on the QQQ
+   strategy row, never as its own XYZ100 line. *)
+let test_overlay_perp_grouped_with_parent () =
+  let perp =
+    `Assoc
+      [ "exchange", `String "hyperliquid"
+      ; "coin", `String "xyz:XYZ100"
+      ; "side", `String "short"
+      ; "has_position", `Bool true
+      ; "qty", `Float (-0.0004)
+      ; "abs_qty", `Float 0.0004
+      ; "entry", `Float 27928.0
+      ; "mark", `Float 27931.0
+      ; "buy_orders", `List [ order_json "tp" 27839.38 0.0004 ]
+      ; "sell_orders", `List []
+      ]
+  in
+  let json =
+    `Assoc
+      [ "timestamp", `Float 1000.0
+      ; ( "strategies"
+        , `Assoc
+            [ ( "QQQ"
+              , `Assoc
+                  [ "exchange", `String "alpaca"
+                  ; "strategy", `Assoc [ "type", `String "Ladder" ]
+                  ; ( "market"
+                    , `Assoc
+                        [ "bid", `Float 678.9
+                        ; "ask", `Float 678.98
+                        ; "base_asset", `String "QQQ"
+                        ; "base_balance", `Float 0.0
+                        ] )
+                  ; "grid_interval_lo", `Float 0.25
+                  ; "perp", perp
+                  ] )
+            ] )
+      ; ( "all_balances"
+        , `List
+            [ `Assoc
+                [ "exchange", `String "hyperliquid"
+                ; "asset", `String "XYZ100"
+                ; "symbol", `String "xyz:XYZ100"
+                ; "balance", `Float 0.0
+                ; "bid", `Float 27931.0
+                ; "ask", `Float 27931.0
+                ; "perp", perp
+                ]
+            ] )
+      ]
+  in
+  let text =
+    render_to_text
+      ~width:220
+      (Dashboard_ui.Holdings.render_strategies
+         ~selected_index:None
+         220
+         (Dashboard_ui.Snapshot.of_json json))
+  in
+  Alcotest.(check bool)
+    "parent QQQ row renders"
+    (contains_sub text "QQQ(alpc)")
+    true;
+  Alcotest.(check bool)
+    "overlay XYZ100 does not get a separate balance line"
+    (contains_sub text "XYZ100")
+    false
+;;
+
 let test_empty_columns_hide_before_width_compaction () =
   (* At 180 columns the old compact layout dropped Δ BUY / Δ SELL even though the long
      columns were all "--". Hide the three empty long columns first: the full spot
@@ -1013,6 +1083,10 @@ let () =
             "empty short columns hide without perp positions"
             `Quick
             test_short_columns_hidden_without_positions
+        ; Alcotest.test_case
+            "overlay perp stays grouped with its parent row"
+            `Quick
+            test_overlay_perp_grouped_with_parent
         ] )
     ; ( "latency formatting"
       , [ Alcotest.test_case

@@ -359,9 +359,13 @@ let enabled () = Atomic.get started
 
     [capital_low] stays a cause: a grid that cannot fund its next buy never opens the spot
     that backs a new hedge. The deadlock it used to create is broken above, by the
-    overlay's [parent_fundable] gate. *)
-let parent_unfunded ~oracle_active ~capital_low ~exposure_high =
-  (not oracle_active) || capital_low || exposure_high
+    overlay's [parent_fundable] gate.
+
+    [exposure_breach_known] distinguishes a real max-exposure breach from the fail-closed
+    pause used before valuation or price is available; unknown exposure must not open a
+    stand-in short. *)
+let parent_unfunded ~oracle_active ~capital_low ~exposure_high ~exposure_breach_known =
+  (not oracle_active) || capital_low || (exposure_high && exposure_breach_known)
 ;;
 
 (** Clear band for the exposure latch: once breached, the ratio must fall this fraction

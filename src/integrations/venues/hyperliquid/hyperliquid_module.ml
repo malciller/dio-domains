@@ -1615,8 +1615,8 @@ let () =
 module Tradeable_projection_impl : Exchange.Tradeable_projection.S = struct
   let name = "hyperliquid"
 
-  let apply ~asset ~delta ~id =
-    Hyperliquid_balances.apply_tradeable_delta ~asset ~delta ~id
+  let apply ~asset ~delta ~id ~event_time =
+    Hyperliquid_balances.apply_tradeable_delta ~asset ~delta ~id ~event_time
   ;;
 end
 

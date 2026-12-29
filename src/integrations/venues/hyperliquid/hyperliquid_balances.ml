@@ -205,9 +205,19 @@ let get_projected ?now asset =
 ;;
 
 (** Applies one execution fill's effect on [asset]'s tradeable figure. The venue's next
-    spendable frame supersedes it; [id] dedupes a replayed fill. *)
-let apply_tradeable_delta ~asset ~delta ~id =
-  Projected_balance.apply (get_balance_store asset).projection ~delta ~id
+    spendable frame supersedes it; [id] dedupes a replayed fill. A spendable frame received
+    at or after the fill's venue time already carries it, so skip the delta then. *)
+let apply_tradeable_delta ~asset ~delta ~id ~event_time =
+  let store = get_balance_store asset in
+  let spendable = BalanceStore.get_spendable_last_updated store in
+  let frame_at =
+    if spendable > 0.0 then spendable else BalanceStore.get_last_updated store
+  in
+  let already_in_frame =
+    event_time > 0.0 && frame_at > 0.0 && frame_at >= event_time
+  in
+  if not already_in_frame
+  then Projected_balance.apply store.projection ~delta ~id
 ;;
 
 (** Event-sourced tradeable figure.

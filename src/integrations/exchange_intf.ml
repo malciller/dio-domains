@@ -739,8 +739,10 @@ module Tradeable_projection = struct
     val name : string
 
     (** [asset] is the asset whose tradeable balance moves - the quote for a fill's cash
-        leg, the base for its inventory leg. [id] dedupes a replayed fill. *)
-    val apply : asset:string -> delta:float -> id:string -> unit
+        leg, the base for its inventory leg. [id] dedupes a replayed fill. [event_time] is
+        the venue's execution timestamp when known (0.0 otherwise): a balance frame that
+        arrived at or after it already carries the fill and must not be double counted. *)
+    val apply : asset:string -> delta:float -> id:string -> event_time:float -> unit
   end
 end
 

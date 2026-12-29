@@ -208,8 +208,11 @@ let render_strategies ?(selected_index = None) w (snapshot : Snapshot.t) =
               || (ex2 = b.exchange && b2 = b.asset))
             strat_keys
         in
-        (* A synthesized row has no spot balance; its perp leg is the whole row. *)
-        (b.balance > 0.0 || Option.is_some b.perp) && not is_strat_asset)
+        (* A synthesized row has no spot balance; its perp leg is the whole row. A perp
+           leg already shown on its parent strategy row must not get a second line. *)
+        (b.balance > 0.0 || Option.is_some b.perp)
+        && (not is_strat_asset)
+        && not (Snapshot.balance_matches_strategy_perp ~strategies:strats b))
       all_balances
   in
   let inactive_rows_data =

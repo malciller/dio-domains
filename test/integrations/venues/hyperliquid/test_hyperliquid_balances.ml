@@ -331,6 +331,40 @@ let test_composed_tradeable_nets_our_holds () =
     (composed ~held:None)
 ;;
 
+let test_projection_skips_fill_already_in_spot_frame () =
+  let asset = "FILLRACE/USDC" in
+  let before_frame = Unix.gettimeofday () -. 1.0 in
+  let store = Hyperliquid.Balances.get_balance_store asset in
+  Hyperliquid.Balances.BalanceStore.update_wallet
+    store
+    ~available:110.0
+    ~total:110.0
+    "spot"
+    "account";
+  let tradeable () =
+    Hyperliquid.Balances.tradeable_of_store ~holds_known:true store ~held:None
+  in
+  Hyperliquid.Balances.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"hl-fill-in-frame"
+    ~event_time:before_frame;
+  Alcotest.(check (float 0.000001))
+    "spot frame arriving after the fill already carries it"
+    110.0
+    (tradeable ());
+  let after_frame = Unix.gettimeofday () +. 1.0 in
+  Hyperliquid.Balances.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"hl-fill-after-frame"
+    ~event_time:after_frame;
+  Alcotest.(check (float 0.000001))
+    "a newer fill is still projected"
+    120.0
+    (tradeable ())
+;;
+
 let test_composed_tradeable_falls_back_before_the_order_snapshot () =
   (* Until the open-orders snapshot lands our hold set is incomplete, so the venue's
      netted figure is the only safe one: it cannot overstate buy capacity. *)
@@ -381,6 +415,10 @@ let () =
             "spotState full snapshot vs delta"
             `Quick
             test_spot_state_full_vs_delta
+        ; Alcotest.test_case
+            "projection skips a fill already in the spot frame"
+            `Quick
+            test_projection_skips_fill_already_in_spot_frame
         ; Alcotest.test_case
             "composed tradeable nets our holds"
             `Quick

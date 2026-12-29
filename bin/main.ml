@@ -314,15 +314,20 @@ let () =
      initializers, which run after [Canary.start], so an env kill switch in .env was
      ignored. Never overwrites an already-set variable. *)
   Logging.load_dotenv ~path:".env" ();
+  (* Load engine configuration from config.json before affinity setup so the background
+     allocator can reserve the cores the configured trading domains will claim, including
+     overflow onto E-cores. *)
+  let config = Dio_engine.Config.read_config () in
+  let trading_domains =
+    List.length (Dio_engine.Config.domain_assets config.trading)
+  in
   Concurrency.Exchange_wakeup.configure ();
   (* Build the background CPU allocator here, not at module init: the latter read
      DIO_BACKGROUND_CPUS before [.env] existed and silently ignored it. *)
-  Thread_affinity.configure ();
+  Thread_affinity.configure ~trading_domains ();
   (* Start the deadline timer after the allocator exists so it pins to the background set;
      spawning it from a trading domain would inherit that placement for a window. *)
   Concurrency.Exchange_wakeup.start_deadline_timer ();
-  (* Load engine configuration from config.json. *)
-  let config = Dio_engine.Config.read_config () in
   (* Apply log level and section filters from configuration. *)
   Logging.set_level config.logging.level;
   Logging.set_enabled_sections config.logging.sections;

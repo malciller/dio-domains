@@ -51,6 +51,39 @@ let test_invalid_cpus_fall_back () =
     (Thread_affinity.parse_cpus ())
 ;;
 
+let test_background_excludes_overflow_trading_cpus () =
+  let cpus = available_cpus () in
+  if List.length cpus >= 2
+  then (
+    Unix.putenv "DIO_TRADING_CPUS" (String.concat "," (List.map string_of_int cpus));
+    Unix.putenv "DIO_BACKGROUND_CPUS" "";
+    let count = min 3 (List.length cpus) in
+    Thread_affinity.configure ~trading_domains:count ();
+    let order = Thread_affinity.trading_allocation_order () in
+    let taken = List.filteri (fun i _ -> i < count) order in
+    let background = Thread_affinity.background_cpus () in
+    let leaked = List.filter (fun c -> List.mem c taken) background in
+    Alcotest.(check (list int))
+      "allocated trading CPUs are excluded from background"
+      []
+      leaked;
+    let next = Thread_affinity.next_background_cpu () in
+    Alcotest.(check bool)
+      "next background CPU is not a trading CPU"
+      true
+      (not (List.mem next taken)))
+;;
+
+let test_empty_env_is_unset () =
+  Unix.putenv "DIO_TRADING_CPUS" "";
+  Unix.putenv "DIO_BACKGROUND_CPUS" "";
+  Thread_affinity.configure ~trading_domains:0 ();
+  Alcotest.(check bool)
+    "empty DIO_BACKGROUND_CPUS falls back to the computed background set"
+    true
+    (Thread_affinity.background_cpus () <> [])
+;;
+
 let () =
   Alcotest.run
     "thread_affinity"
@@ -67,6 +100,14 @@ let () =
             "out-of-range cpu pins fall back to detected topology"
             `Quick
             test_invalid_cpus_fall_back
+        ; Alcotest.test_case
+            "empty env behaves as unset"
+            `Quick
+            test_empty_env_is_unset
+        ; Alcotest.test_case
+            "background excludes overflow trading CPUs"
+            `Quick
+            test_background_excludes_overflow_trading_cpus
         ] )
     ]
 ;;

@@ -253,6 +253,34 @@ let test_short_book_resolution () =
        (Dio_dashboard.Dashboard_state.sale_funded_instances instances))
 ;;
 
+(* A strategy's hedge perp belongs on its owner row even when the hedge ticker differs
+   from the grid (QQQ -> xyz:XYZ100); only genuinely unowned positions become balance
+   rows. *)
+let test_renamed_hedge_position_not_orphan () =
+  let open Dio_dashboard.Dashboard_state in
+  let strategy_perps = [ "hyperliquid", "xyz:XYZ100" ] in
+  let strategy_bases = [ "QQQ" ] in
+  let belongs ~exchange ~coin =
+    position_belongs_to_strategy ~strategy_perps ~strategy_bases ~exchange ~coin
+  in
+  Alcotest.(check bool)
+    "renamed hedge matches by venue/coin"
+    true
+    (belongs ~exchange:"hyperliquid" ~coin:"xyz:XYZ100");
+  Alcotest.(check bool)
+    "same-ticker position still matches by base"
+    true
+    (belongs ~exchange:"kraken" ~coin:"QQQ/USD");
+  Alcotest.(check bool)
+    "same coin on another venue is not the strategy's perp"
+    false
+    (belongs ~exchange:"lighter" ~coin:"xyz:XYZ100");
+  Alcotest.(check bool)
+    "unrelated position remains standalone"
+    false
+    (belongs ~exchange:"hyperliquid" ~coin:"xyz:OTHER")
+;;
+
 let () =
   Alcotest.run
     "dashboard_state"
@@ -271,6 +299,10 @@ let () =
             "short book resolves to the overlay hedge venue"
             `Quick
             test_short_book_resolution
+        ; Alcotest.test_case
+            "renamed hedge perp is owned by its strategy"
+            `Quick
+            test_renamed_hedge_position_not_orphan
         ] )
     ]
 ;;
