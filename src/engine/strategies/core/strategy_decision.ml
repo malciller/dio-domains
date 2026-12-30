@@ -971,6 +971,16 @@ let evaluate_buy_leg
     false)
 ;;
 
+(** One sell action per cycle. The priority order is total: a pending ladder restore
+    always outranks a fresh fill's companion rung, which outranks uncommitted-float and
+    capital-exhaustion sweeps. Keeping this as a single decision prevents independent
+    trigger booleans from silently overriding a restore. *)
+type sell_intent =
+  | Sell_none
+  | Sell_restore_rung
+  | Sell_owed_fill
+  | Sell_uncommitted_float
+
 (** Derived sell-leg state shared between the prepare/place/finalize phases.
     ([evaluate_sell_leg] below recombines the three phases, so the reference entry point
     is unchanged. The trigger/latch/sizing contract is documented on its sub-phases.) *)
@@ -980,6 +990,8 @@ type sell_pre =
   ; mutable sp_base_balance_age : float option
   ; mutable sp_ledger_balance : float
   ; mutable sp_available_base : float
+  ; mutable sp_restore_debt : float
+  ; mutable sp_unallocated_base : float
   ; mutable sp_committed_sell : float
   ; mutable sp_committed_total : float
   ; mutable sp_unnetted_hold : float
@@ -992,8 +1004,7 @@ type sell_pre =
   ; mutable sp_sell_pushed : bool ref
   ; mutable sp_nothing_placeable : bool ref
   ; mutable sp_sell_transient : bool ref
-  ; mutable sp_sell_owed : bool
-  ; mutable sp_inventory_owed : bool
+  ; mutable sp_intent : sell_intent
   }
 
 (** Sell leg phase 1: derived sizing/gate facts and the persisted-level reconcile. *)
@@ -1004,6 +1015,8 @@ let fresh_sell_pre () =
   ; sp_base_balance_age = None
   ; sp_ledger_balance = 0.0
   ; sp_available_base = 0.0
+  ; sp_restore_debt = 0.0
+  ; sp_unallocated_base = 0.0
   ; sp_committed_sell = 0.0
   ; sp_committed_total = 0.0
   ; sp_unnetted_hold = 0.0
@@ -1016,8 +1029,7 @@ let fresh_sell_pre () =
   ; sp_sell_pushed = ref false
   ; sp_nothing_placeable = ref false
   ; sp_sell_transient = ref false
-  ; sp_sell_owed = false
-  ; sp_inventory_owed = false
+  ; sp_intent = Sell_none
   }
 ;;
 
@@ -1198,9 +1210,25 @@ let sell_leg_prepare_into
           q)
       !pruned_missing);
   Strategy_state.sub_stop state Strategy_state.Splan_reconcile _sp_rec;
-  (* The inventory gate reads the same venue-authoritative sellable figure the body clamps
-     to, so the two can never disagree. *)
-  let inventory_basis = available_base in
+  (* Persisted rungs whose venue orders disappeared are restore obligations, not free
+     float. Their base must be held back from every new-sell path so a fill companion or
+     an inventory sweep can never absorb the ladder and consolidate it into one low
+     rung. A rung already covered by an in-flight commitment/amend is excluded here
+     because [committed_sell] above already deducts its base. *)
+  let missing_levels_kept = !missing_after_reconcile in
+  let restore_pending = missing_levels_kept <> [] in
+  let restore_debt =
+    List.fold_left
+      (fun acc (p, q) ->
+        if sell_commitment_at_price ~state p then acc else acc +. q)
+      0.0
+      missing_levels_kept
+  in
+  let unallocated_base = Float.max 0.0 (available_base -. restore_debt) in
+  (* The inventory gate reads unallocated (rung-free) sellable inventory so new-sell
+     paths can never offer base reserved for the restore ladder. Restore itself is gated
+     on the full sellable basis below. *)
+  let inventory_basis = unallocated_base in
   (* Inventory gate for sell placement: available non-accrued inventory must cover the
      VENUE MINIMUM accepted order size. The venue minimum is the exchange's floor -
      entirely separate from the grid's configured order [qty]. Venues express it two ways:
@@ -1228,7 +1256,8 @@ let sell_leg_prepare_into
      can still exist. [available_base] is net of [reserved_base] and every committed sell,
      so it is exactly what can still be offered; gate on the rounded residual clearing the
      venue floor, and the sell body clamps the owed qty to it. Below the floor the latch
-     blocks as before. *)
+     blocks as before. Restores use the full sellable basis because the recorded rung was
+     already backed by held base. *)
   let asset_low_residual_ok =
     if not state.asset_low
     then false
@@ -1254,73 +1283,62 @@ let sell_leg_prepare_into
   in
   (* Persist-then-restore is the only venue-specific trigger: Alpaca's fractional DAY
      orders expire at the session boundary, so a rung the venue dropped is re-placed at
-     its recorded price. Every other trigger fires on a buy fill or placement. *)
+     its recorded price. Empty-book maintenance re-arms the leg after the last sell. *)
   let restore_trigger =
     ecfg.remaintain_expired_sells
-    &&
-    match !missing_after_reconcile with
-    | _ :: _ -> true
-    | [] ->
-      Sell_orders.is_empty state.open_sell_orders
-      && Option.is_some state.last_buy_fill_price
+    && (restore_pending
+        || (Sell_orders.is_empty state.open_sell_orders
+            && Option.is_some state.last_buy_fill_price))
   in
-  (* A resting sell suppresses the fill and placement triggers, so free base that never
-     got its own rung (a partial fill below the venue floor, or a ledger lag) sits
-     forever. Sell that uncommitted float, sized to the whole float in the body. *)
+  (* A resting sell suppresses the fill triggers, so free base that never got its own
+     rung (a partial fill below the venue floor, or a ledger lag) sits forever. Sell
+     only that genuinely uncommitted float. *)
   let inventory_owed =
-    (not (state.just_filled_buy || buy_attempted || restore_trigger))
+    (not (state.just_filled_buy || buy_attempted || restore_pending || restore_trigger))
     && inventory_ok
     && (min_notional <= 0.0 || inventory_basis *. base_ref_price >= min_notional -. 1e-9)
     && not (Sell_orders.is_empty state.open_sell_orders)
   in
-  (* Oracle-inactive: buys are halted but the sell leg always runs (sells need inventory,
-     not quote). When the asset is first placed inactive, check whether placeable
-     inventory exists and attempt it - this is what lets a startup with held base, or a
-     cascading buy execution that consumed all quote, resume trading as quickly as
-     possible. An existing resting sell does NOT suppress the check: free inventory
-     ladders a SECOND sell alongside it, and the sizing clamps to what is still tradeable
-     once that hold nets out of the balance. The block guards below (NaN balance,
-     cooldown, retry latch) keep this from spamming; after placement the hold leaves the
-     tradeable figure, so the next tick naturally finds nothing left to sell. *)
-  (* Capital exhaustion: either the oracle has published an INACTIVE decision for this
-     asset, or the buy leg latched [capital_low] locally because the available quote no
-     longer covers the next buy (its balance was fresh, so it skipped a guaranteed-reject
-     placement). Both mean "no more quote to commit" and must still place the bottom-rung
-     sell for the inventory we already own, on EVERY venue - otherwise a buy fill that
-     consumed the last quote leaves the filled base unsold and the strategy paused longer
-     than necessary (and over-accumulating). Placement is inventory-gated and clamped to
-     non-reserved base, so it can never dip into reserved_base. *)
+  (* Oracle-inactive/capital-exhausted inventory placement still runs on already-held
+     base, but it may only offer unallocated base and never preempts restore. *)
   let capital_exhausted = oracle_halted || state.capital_low || state.exposure_high in
-  let halt_inventory_check = capital_exhausted && inventory_ok in
-  (* Whether a fresh buy fill / placement still owes its own ladder rung. Captured here,
-     before [sell_leg_finalize_latch] consumes [just_filled_buy], so the restore branch
-     cannot take over the fill's rung in the same cycle. *)
-  (* A fundable rung the venue dropped (fractional Alpaca sells expire at the session
-     boundary). It outranks the buy-companion and uncommitted-inventory fallbacks, which
-     size from the last fill and fire on the same cycle when every rung expired together. *)
-  let restore_pending = !missing_after_reconcile <> [] in
-  (* An empty book with a known last buy fill still owes a rung. Alpaca rebuilds it from
-     the persisted levels; every other venue places the owed sell and sweeps. Without it
-     the sell leg goes dormant once the book empties and no buy fires, so excess inventory
-     above reserved_base is never offered. *)
+  let halt_inventory_check = capital_exhausted && inventory_ok && not restore_pending in
+  (* An empty book with a known last buy fill still owes a rung on every venue. Alpaca
+     rebuilds it from the persisted levels; every other venue places the owed sell. *)
   let empty_book_owed =
     Sell_orders.is_empty state.open_sell_orders
     && Option.is_some state.last_buy_fill_price
   in
-  let sell_owed =
+  let restore_candidate =
+    restore_pending
+    && List.exists
+         (fun (p, q) -> q > 0.0 && not (sell_commitment_at_price ~state p))
+         missing_levels_kept
+  in
+  let fill_owed =
     state.just_filled_buy
     || state.resuming_after_balance_flag
-    || halt_inventory_check
-    || inventory_owed
-    || ((not restore_pending) && (buy_attempted || empty_book_owed))
+    || ((not restore_pending) && empty_book_owed)
+  in
+  let intent =
+    if restore_candidate
+    then Sell_restore_rung
+    else if restore_pending
+    then Sell_none
+    else if fill_owed
+    then Sell_owed_fill
+    else if halt_inventory_check || inventory_owed
+    then Sell_uncommitted_float
+    else Sell_none
   in
   (* A rejected sell placement leaves its base free at the venue for the cooldown window
      (and latches [asset_low] when the venue says the base is not available). That base is
      still owed its rung: the sell leg retries it once the cooldown clears. *)
   let is_sell_on_cooldown = Hashtbl.mem state.amend_cooldowns "place_Sell" in
   let should_trigger_sell =
-    state.just_filled_buy
-    || buy_attempted
+    restore_pending
+    || state.just_filled_buy
+    || state.resuming_after_balance_flag
     || halt_inventory_check
     || restore_trigger
     || inventory_owed
@@ -1361,6 +1379,8 @@ let sell_leg_prepare_into
   pre.sp_base_balance_age <- base_balance_age;
   pre.sp_ledger_balance <- ledger_balance;
   pre.sp_available_base <- available_base;
+  pre.sp_restore_debt <- restore_debt;
+  pre.sp_unallocated_base <- unallocated_base;
   pre.sp_committed_sell <- committed_sell;
   pre.sp_committed_total <- committed_total;
   pre.sp_unnetted_hold <- unnetted_hold;
@@ -1373,8 +1393,7 @@ let sell_leg_prepare_into
   pre.sp_sell_pushed <- sell_pushed;
   pre.sp_nothing_placeable <- nothing_placeable;
   pre.sp_sell_transient <- sell_transient;
-  pre.sp_sell_owed <- sell_owed;
-  pre.sp_inventory_owed <- inventory_owed
+  pre.sp_intent <- intent
 ;;
 
 let sell_leg_prepare
@@ -1414,6 +1433,7 @@ let sell_leg_prepare
     to [available_base] in the body) instead of being held behind the latch. *)
 let sell_place_should ~state ~asset_balance ~pre =
   pre.sp_should_trigger_sell
+  && pre.sp_intent <> Sell_none
   && (not (Float.is_nan asset_balance))
   && Platform_accounting.balance_fresh ~base_balance_age:pre.sp_base_balance_age
   && (not (has_active_sell state))
@@ -1484,9 +1504,9 @@ let shortfall_is_bookkeeping
   else Float.max 0.0 (venue_balance -. reserved_tradeable) >= min_placeable_base -. 1e-9
 ;;
 
-(** Branch: place the owed or restored sell. The owed/restore choice is decided in
-    [sell_leg_prepare_into] ([pre.sp_sell_owed]) so a fresh fill's rung always wins over a
-    restore in the same cycle. *)
+(** Branch: place the single sell action selected in [sell_leg_prepare_into]
+    ([pre.sp_intent]). A pending ladder restore always outranks a fresh fill's owed rung;
+    new-sell paths size only from unallocated base. *)
 let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price ~ecfg ~pre
   =
   if not (Platform_accounting.balance_fresh ~base_balance_age:pre.sp_base_balance_age)
@@ -1520,26 +1540,24 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   let sell_transient = pre.sp_sell_transient in
   let asset_bal = ledger_balance in
   let venue_balance = pre.sp_venue_balance in
-  (* One sizing basis on every venue: computed once in prepare from the venue's available
-     figure (see [sellable_available]). *)
-  let available = pre.sp_available_base in
-  (* Owed sells are sized from safe available; persisted levels only restore dropped
-     rungs at their recorded price/qty. A restore below the venue minimum is pruned
-     below, never wedges maintenance. *)
-  let new_sell_owed = pre.sp_sell_owed in
+  (* Restore is the only action allowed while the persisted ladder has missing rungs.
+     Everything else sizes from unallocated (rung-free) base so it can never absorb the
+     base backing a restore obligation. *)
+  let is_restore = pre.sp_intent = Sell_restore_rung in
+  let total_available = pre.sp_available_base in
+  let unallocated_available = pre.sp_unallocated_base in
+  let available = if is_restore then total_available else unallocated_available in
   let target_sell_price_opt, target_sell_qty_override =
-    if ecfg.remaintain_expired_sells
-       && (not new_sell_owed)
+    if is_restore
+       && ecfg.remaintain_expired_sells
        && state.persisted_sell_levels <> []
     then (
       let missing_sorted_desc =
         List.sort (fun (p1, _) (p2, _) -> Float.compare p2 p1) !missing_after_reconcile
       in
-      (* A rung whose sell was dispatched this pass (or is still in flight) is not
-         retried: the venue partition cannot see the commitment, and re-dispatching it
-         only trips the dedupe key while holding the restore slot. Prefer the next
-         fundable rung; when every missing rung is in flight, fall back to the top one so
-         the dedupe key still guards the duplicate. *)
+      (* Highest recorded price first. A rung whose sell was dispatched this pass (or is
+         still in flight) is not retried: the venue partition cannot see the commitment,
+         and re-dispatching it only trips the dedupe key while holding the restore slot. *)
       let pick =
         match
           List.find_opt
@@ -1547,10 +1565,7 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
             missing_sorted_desc
         with
         | Some level -> Some level
-        | None ->
-          (match missing_sorted_desc with
-           | level :: _ -> Some level
-           | [] -> None)
+        | None -> None
       in
       match pick with
       | Some (tp, tq) when tq > 0.0 ->
@@ -1561,13 +1576,13 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
       | _ -> None, None)
     else None, None
   in
-  (* New sells use safe available: venue base plus un-netted buy credits, minus
-     reserved_base, committed sells, and un-netted holds. Sub-lot remainder stays in
-     balance for the next evaluation. Only restore keeps its recorded size. *)
+  (* New sells use only unallocated safe available: venue base plus un-netted buy credits,
+     minus reserved_base, committed sells, un-netted holds, and pending restore debt. Only
+     restore keeps its recorded size. *)
   let qty =
     match target_sell_qty_override with
     | Some tq -> tq
-    | None -> available
+    | None -> if is_restore then 0.0 else unallocated_available
   in
   let sell_price =
     match target_sell_price_opt with
@@ -1620,9 +1635,47 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
   let effective_sell_qty, balance_ok =
     if ecfg.use_reserved_base_guard
     then (
-      (* New sells already equal safe available; restore and sell_uses_mult keep their
-         explicit size. *)
-      if available >= target_q -. 1e-6 && target_q > 0.0
+      (* New sells already equal unallocated safe available; restore and sell_uses_mult
+         keep their explicit size. A restore is never clamped to a partial quantity: it
+         is either placed at its recorded qty or deferred while the venue/ledger catches
+         up. *)
+      if is_restore
+      then (
+        if target_q > 0.0 && available >= target_q -. 1e-6
+        then
+          if target_q >= min_order_size -. 1e-9
+          then target_q, true
+          else (
+            log_sell_block
+              ~state
+              ~now
+              ~symbol:asset.symbol
+              ~kind:"sell qty below min_order_size"
+              (fun () ->
+                 Printf.sprintf
+                   "sell qty %.8f below min_order_size %.8f"
+                   target_q
+                   min_order_size);
+            0.0, false)
+        else (
+          sell_transient := true;
+          log_sell_block
+            ~state
+            ~now
+            ~symbol:asset.symbol
+            ~kind:"restore rung not fundable yet"
+            (fun () ->
+               Printf.sprintf
+                 "restore rung %.4f x %.8f deferred: sellable %.8f is below recorded qty                   (ledger %.8f, venue %.8f, committed %.8f, restore debt %.8f)"
+                 sell_price
+                 target_q
+                 available
+                 asset_bal
+                 venue_balance
+                 committed_sell
+                 pre.sp_restore_debt);
+          0.0, false))
+      else if available >= target_q -. 1e-6 && target_q > 0.0
       then
         if target_q >= min_order_size -. 1e-9
         then target_q, true
@@ -1746,6 +1799,15 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
       && q >= venue_min_qty -. 1e-9
       && (min_notional <= 0.0 || q *. sell_price >= min_notional -. 1e-9)
     in
+    (* Defense in depth: a non-restore sell must never offer more base than is genuinely
+       unallocated. If a future trigger path regresses, refuse the dispatch loudly rather
+       than consolidating the ladder into one low rung. *)
+    let non_restore_exceeds_unallocated =
+      (not is_restore)
+      && effective_sell_qty
+         > unallocated_available
+           +. Float.max 1e-9 (Float.abs unallocated_available *. 1e-6)
+    in
     let crossing_buy = resting_buy_limit ~state in
     let crosses_resting_buy =
       match crossing_buy with
@@ -1778,6 +1840,17 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
              "sell %.4f <= resting buy limit %.4f - skipped"
              sell_price
              buy_limit))
+    else if non_restore_exceeds_unallocated
+    then (
+      Logging.critical_f
+        ~section
+        "Refused non-restore sell for %s: qty %.8f exceeds unallocated %.8f (restore debt          %.8f, available %.8f)"
+        asset.symbol
+        effective_sell_qty
+        unallocated_available
+        pre.sp_restore_debt
+        total_available;
+      nothing_placeable := true)
     else if venue_min_ok effective_sell_qty
     then (
       let sell_order =
@@ -1845,8 +1918,8 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
         Logging.info_f
           ~section
           "Sell basis [%s] for %s: qty %.8f @ %.4f ledger %.8f position %.8f credit %.8f \
-           reserved %.8f available %.8f committed %.8f unnetted %.8f open_sell_base %.8f \
-           quote_reserved %.8f"
+           reserved %.8f available %.8f restore_debt %.8f unallocated %.8f committed %.8f \
+           unnetted %.8f open_sell_base %.8f quote_reserved %.8f"
           market_label
           asset.symbol
           effective_sell_qty
@@ -1855,7 +1928,9 @@ let sell_place_body ~state ~now ~(asset : trading_config) ~bid_price ~ask_price 
           state.position_base
           unreflected_credit
           state.reserved_base
-          available
+          total_available
+          pre.sp_restore_debt
+          unallocated_available
           committed_total
           unnetted_hold
           open_sell_base
@@ -1919,36 +1994,40 @@ let sell_leg_finalize_latch
   ~now
   ~asset:(_ : trading_config)
   ~asset_balance:_
-  ~buy_attempted
+  ~buy_attempted:_
   ~ecfg:_
   ~pre
   =
   let sell_pushed = pre.sp_sell_pushed in
   let nothing_placeable = pre.sp_nothing_placeable in
+  let restore_pending = !(pre.sp_missing_after_reconcile) <> [] in
   (* An owed rung is retried until placed. The sell leg also reports no push when it was
      merely skipped - a sell placement in flight, a cooldown, a self-cross against the
      resting buy - and clearing the latch there stranded the filled base as excess
      inventory. Retire it only for verified dust, or once the settle window (the venue
-     balance lags a fill by a tick or two) has passed. *)
+     balance lags a fill by a tick or two) has passed. A pending restore ladder keeps a
+     real fill's obligation alive while it restores the older rungs first. *)
   let verified_dust =
-    (!nothing_placeable && not !(pre.sp_sell_transient))
+    ((not restore_pending) && !nothing_placeable && not !(pre.sp_sell_transient))
     || (state.asset_low && not pre.sp_asset_low_residual_ok)
   in
   let owed_settling =
     state.just_filled_buy
     && (not verified_dust)
-    && (state.just_filled_buy_at = 0.0
+    && (restore_pending
+        || state.just_filled_buy_at = 0.0
         || now -. state.just_filled_buy_at <= sell_owed_settle_s)
   in
-  if !sell_pushed
+  if state.just_filled_buy && restore_pending && not verified_dust
+  then state.just_filled_buy_at <- now;
+  if !sell_pushed && pre.sp_intent = Sell_restore_rung
+  then (
+    (* A restore placement must not consume a real fill's companion-sell obligation. *)
+    if state.just_filled_buy then () else state.just_filled_buy <- false)
+  else if !sell_pushed
   then state.just_filled_buy <- false
   else if owed_settling
   then ()
-  else if buy_attempted && not verified_dust
-  then (
-    state.just_filled_buy <- true;
-    state.just_filled_buy_at <- now;
-    state.last_sell_block_reason <- "")
   else state.just_filled_buy <- false
 ;;
 

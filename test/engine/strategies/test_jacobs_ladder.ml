@@ -334,7 +334,9 @@ let test_blocked_placement_sell_retries () =
       ~locked_in_sells:0.0
       ~base_balance_age:None
   in
-  (* Tick 1: buy placed, sell on cooldown -> attempt blocked, sell stays owed. *)
+  (* Tick 1: buy placed, sell on cooldown -> attempt blocked. A buy placement alone does
+     not arm the fill-companion latch; the empty-book trigger keeps uncommitted inventory
+     eligible on the next tick. *)
   Hashtbl.replace state.amend_cooldowns "place_Sell" (Unix.gettimeofday () +. 10.0);
   run_leg true;
   check
@@ -344,10 +346,11 @@ let test_blocked_placement_sell_retries () =
     (Dio_strategies.Strategy_api.get_pending_orders 100 = []);
   check
     bool
-    "placement-triggered sell stays owed (latch armed)"
-    true
+    "buy placement alone does not arm the fill-companion latch"
+    false
     state.just_filled_buy;
-  (* Tick 2: cooldown expired; owed sell retries and places with no buy placement or fill. *)
+  (* Tick 2: cooldown expired; the empty-book trigger retries and places with no buy
+     placement or fill. *)
   Hashtbl.remove state.amend_cooldowns "place_Sell";
   run_leg false;
   let pushed = Dio_strategies.Strategy_api.get_pending_orders 100 in
@@ -6598,12 +6601,10 @@ let test_alpaca_verified_nothing_to_sell_consumes_latch () =
 ;;
 
 let test_alpaca_persistence_never_hijacks_owed_sell () =
-  (* Persistence model: the sell_levels file restores rungs the venue dropped (fractional
-     Alpaca orders are forced to day TIF); it never dictates the price or sizing of a new
-     sell. A dust persisted level (legacy clamped sizing) must not hijack a buy fill's
-     owed sell, which is strategy-sized (fill + gi, 1:1 qty), and an unplaceable
-     restoration level is pruned rather than wedging the maintenance path (the
-     SMH/REMX/LIT accumulate-only failure). *)
+  (* Restore is the sell leg's first obligation. A persisted dust level from legacy
+     clamped sizing must not hijack a buy fill's owed sell, but it is also not allowed to
+     wedge maintenance: it is selected first, fails the $1 floor and is pruned, then the
+     fill's strategy-sized sell places at fill + gi on the next pass. *)
   let symbol = "ALPACA_PERSIST/USD" in
   let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
   state.exchange_id <- "alpaca";
@@ -6616,7 +6617,9 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
   state.cached_price_increment <- 0.01;
   state.reserved_base <- 0.0;
   Sell_orders.clear state.open_sell_orders;
+  state.inflight_sell <- false;
   state.just_filled_buy <- true;
+  state.just_filled_buy_at <- 100.0;
   state.last_buy_fill_price <- Some 76.87;
   state.last_buy_fill_qty <- Some 0.26;
   (* Dust persisted level from legacy clamped sizing. *)
@@ -6667,9 +6670,22 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
         && o.symbol = symbol)
       (Dio_strategies.Strategy_api.get_pending_orders 100)
   in
-  (* 1. The buy fill's owed sell is strategy-sized (fill + gi = 77.25, 1:1 qty) even
-        though a dust level sits in the file. *)
+  (* 1. Restore outranks a fresh fill's owed sell: the dust level is selected first,
+        fails the $1 floor and is pruned instead of hijacking maintenance. *)
   evaluate ~now:100.0 ~balance:0.26;
+  check
+    bool
+    "nothing pushed while pruning the unplaceable dust level"
+    true
+    (pushed_sell () = None);
+  check
+    bool
+    "dust level is pruned from the ladder of record"
+    true
+    (not (List.exists (fun (p, _) -> p = 75.98) state.persisted_sell_levels));
+  (* 2. The clean ladder lets the buy fill's owed sell place, strategy-sized
+        (fill + gi = 77.25, 1:1 qty). *)
+  evaluate ~now:101.0 ~balance:0.26;
   (match pushed_sell () with
    | Some o ->
      check (float 1e-6) "owed sell keeps strategy qty" 0.26 o.qty;
@@ -6681,24 +6697,14 @@ let test_alpaca_persistence_never_hijacks_owed_sell () =
         | Some p -> p
         | None -> 0.0)
    | None -> failwith "expected the strategy-sized owed sell to be pushed");
-  check
-    bool
-    "dust level still persisted after the owed sell"
-    true
-    (List.exists (fun (p, _) -> p = 75.98) state.persisted_sell_levels);
-  (* 2. With the owed sell resting (acked, latch released) and nothing new owed, the
-     maintenance path restores missing levels: the dust level is selected, fails the $1
-     floor, and is pruned instead of wedging. *)
+  (* 3. With the owed sell resting (acked, latch released) and nothing new owed, the
+     maintenance path restores missing levels: a real dropped rung returns at its recorded
+     price/qty. *)
   state.inflight_sell <- false;
   ignore
     (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
        state.duplicate_key_sell);
   state.open_sell_orders <- Sell_orders.of_list [ "rest1", 77.25, 0.26 ];
-  evaluate ~now:160.0 ~balance:0.26;
-  let pending2 = Dio_strategies.Strategy_api.get_pending_orders 100 in
-  check bool "nothing pushed while pruning the dust level" true (pending2 = []);
-  (* 3. A real dropped rung is restored at its recorded price/qty. The resting sell
-        holds 0.26, so fresh inventory supplies another 0.26 to fund the restore. *)
   state.persisted_sell_levels <- [ 80.0, 0.26 ];
   evaluate ~now:220.0 ~balance:0.52;
   match pushed_sell () with
@@ -7202,6 +7208,192 @@ let test_alpaca_restore_keeps_sibling_of_inflight_rung () =
       99.0
       (Option.value o.price ~default:0.0)
   | None -> failwith "expected the sibling rung to be restored"
+;;
+
+(* Exact prod SPCX session-boundary regression: Alpaca expires every fractional DAY sell
+   at the regular close, and a placement-only buy tick must not consolidate the ladder
+   into one whole-inventory sell at the lowest rung. Restore runs top-down at each rung's
+   recorded price/qty, and uncommitted new-sell paths cannot touch rung-backed base. *)
+let test_alpaca_session_boundary_restores_ladder_top_down () =
+  let symbol = "ALPACA_BOUNDARY_RESTORE/USD" in
+  let state = reset_alpaca_excess_state symbol in
+  let rungs =
+    [ 159.01, 0.01891997
+    ; 158.31, 0.01900726
+    ; 157.91, 0.01905906
+    ; 157.51, 0.01909536
+    ; 156.56, 0.01920510
+    ; 155.78, 0.01927897
+    ; 155.39, 0.01938709
+    ; 154.99, 0.01941964
+    ]
+  in
+  let total_qty = List.fold_left (fun acc (_, q) -> acc +. q) 0.0 rungs in
+  state.persisted_sell_levels <- rungs;
+  state.reserved_base <- 0.02361342;
+  state.last_buy_fill_price <- Some 154.608;
+  state.last_buy_fill_qty <- Some 0.01941964;
+  let asset = alpaca_excess_asset ~symbol in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
+  let evaluate ~now ~buy_attempted =
+    drain_order_buffer ();
+    Dio_strategies.Strategy_api.evaluate_sell_leg
+      ~persisted_reconcile:
+        (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+      ~state
+      ~now
+      ~asset
+      ~bid_price:154.98
+      ~ask_price:155.0
+      ~asset_balance:0.17698588
+      ~buy_attempted
+      ~ecfg
+      ~locked_in_sells:0.0
+      ~base_balance_age:None
+      ~oracle_halted:false
+  in
+  let accept_restored_order (_o : Dio_strategies.Strategy_common.strategy_order) =
+    state.pending_orders <- [];
+    state.inflight_sell <- false;
+    ignore
+      (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
+         state.duplicate_key_sell);
+    Hashtbl.reset state.sell_commitments;
+    state.sell_commitments_gen <- state.sell_commitments_gen + 1;
+    state.sell_commitments_clean <- true
+  in
+  let placed = ref [] in
+  let expected_desc =
+    List.sort (fun (p1, _) (p2, _) -> Float.compare p2 p1) rungs
+  in
+  List.iteri
+    (fun i _ ->
+      evaluate ~now:(100.0 +. float_of_int i) ~buy_attempted:true;
+      match pushed_sell_for symbol with
+      | None -> failwith "expected a top-down restore order"
+      | Some o ->
+        let p = Option.value o.price ~default:0.0 in
+        let q = o.qty in
+        check
+          bool
+          "no restored rung exceeds the recorded per-rung qty"
+          true
+          (q <= 0.01941964 +. 1e-6);
+        placed := (p, q) :: !placed;
+        accept_restored_order o)
+    expected_desc;
+  let got = List.rev !placed in
+  let same_levels =
+    List.length got = List.length expected_desc
+    && List.for_all2
+         (fun (gp, gq) (ep, eq) ->
+           abs_float (gp -. ep) < 1e-6 && abs_float (gq -. eq) < 1e-6)
+         got
+         expected_desc
+  in
+  check bool "all rungs restored highest-to-lowest at recorded price/qty" true same_levels;
+  check
+    bool
+    "no whole-inventory consolidation order was placed"
+    true
+    (not (List.exists (fun (_, q) -> q > 0.03) got));
+  let restored_qty = List.fold_left (fun acc (_, q) -> acc +. q) 0.0 got in
+  check
+    (float 1e-8)
+    "restored qty equals the recorded ladder total, not more"
+    total_qty
+    restored_qty;
+  check
+    bool
+    "every persisted rung survived restoration"
+    true
+    (List.length state.persisted_sell_levels = List.length rungs)
+;;
+
+(* A genuine fill arriving during a restore ladder must wait for the older rungs to come
+   back top-down, then place only its own unallocated qty at fill + gi. *)
+let test_alpaca_fill_during_restore_places_only_unallocated () =
+  let symbol = "ALPACA_FILL_RESTORE/USD" in
+  let state = reset_alpaca_excess_state symbol in
+  state.persisted_sell_levels <- [ 110.0, 1.0; 105.0, 1.0 ];
+  state.reserved_base <- 0.0;
+  state.just_filled_buy <- true;
+  state.just_filled_buy_at <- 100.0;
+  state.last_buy_fill_price <- Some 100.0;
+  state.last_buy_fill_qty <- Some 1.0;
+  let asset = alpaca_excess_asset ~symbol in
+  let ecfg = Dio_strategies.Strategy_api.get_exchange_config "alpaca" in
+  let evaluate ~now =
+    drain_order_buffer ();
+    Dio_strategies.Strategy_api.evaluate_sell_leg
+      ~persisted_reconcile:
+        (Dio_strategies.Strategy_api.reconcile_persisted_sell_levels ~state)
+      ~state
+      ~now
+      ~asset
+      ~bid_price:100.0
+      ~ask_price:100.1
+      ~asset_balance:3.0
+      ~buy_attempted:false
+      ~ecfg
+      ~locked_in_sells:0.0
+      ~base_balance_age:None
+      ~oracle_halted:false
+  in
+  let accept (_o : Dio_strategies.Strategy_common.strategy_order) =
+    state.pending_orders <- [];
+    state.inflight_sell <- false;
+    ignore
+      (Dio_strategies.Strategy_common.InFlightOrders.remove_in_flight_order
+         state.duplicate_key_sell);
+    Hashtbl.reset state.sell_commitments;
+    state.sell_commitments_gen <- state.sell_commitments_gen + 1;
+    state.sell_commitments_clean <- true
+  in
+  evaluate ~now:100.0;
+  (match pushed_sell_for symbol with
+   | Some o ->
+     check
+       (float 0.005)
+       "highest rung restores before the fresh fill rung"
+       110.0
+       (Option.value o.price ~default:0.0);
+     check (float 1e-6) "restore keeps recorded qty" 1.0 o.qty;
+     check bool "fill latch survives restore placement" true state.just_filled_buy;
+     accept o
+   | None -> failwith "expected top rung restore");
+  evaluate ~now:101.0;
+  (match pushed_sell_for symbol with
+   | Some o ->
+     check
+       (float 0.005)
+       "second rung restores next"
+       105.0
+       (Option.value o.price ~default:0.0);
+     check (float 1e-6) "second restore keeps recorded qty" 1.0 o.qty;
+     check bool "fill latch still survives" true state.just_filled_buy;
+     accept o
+   | None -> failwith "expected second rung restore");
+  evaluate ~now:102.0;
+  (match pushed_sell_for symbol with
+   | Some o ->
+     check
+       (float 0.005)
+       "fresh fill gets its own fill+gi price after restore completes"
+       101.0
+       (Option.value o.price ~default:0.0);
+     check
+       (float 1e-6)
+       "fresh fill sells only its unallocated qty, not the ladder base"
+       1.0
+       o.qty;
+     check bool "fill latch clears after its own sell" false state.just_filled_buy
+   | None -> failwith "expected the fresh fill's own rung after restore");
+  check
+    bool
+    "the real persisted rungs remain in the ladder of record"
+    true
+    (List.length state.persisted_sell_levels = 3)
 ;;
 
 let test_alpaca_buy_fill_skims_reserve () =
@@ -10976,6 +11168,14 @@ let () =
             "alpaca restore keeps the sibling of an in-flight rung"
             `Quick
             test_alpaca_restore_keeps_sibling_of_inflight_rung
+        ; test_case
+            "alpaca session boundary restores the ladder top-down"
+            `Quick
+            test_alpaca_session_boundary_restores_ladder_top_down
+        ; test_case
+            "alpaca fill during restore places only its unallocated qty"
+            `Quick
+            test_alpaca_fill_during_restore_places_only_unallocated
         ; test_case
             "alpaca buy fill skims into reserved_base"
             `Quick

@@ -241,10 +241,9 @@ type strategy_state =
       (* true for one cycle after asset_low/capital_low clears; re-gates new sells on
          accumulation_buffer *)
   ; mutable just_filled_buy : bool
-      (* true when a buy has filled: the sell for the completed buy is owed
-         (retry-until-placed) until it is placed or verified nothing-to-sell. Also armed
-         on a buy placement whose sell could not be placed, so the non-accrued inventory
-         is sold once the transient blocker clears. *)
+      (* true only when a buy has actually filled: its companion sell is owed
+         (retry-until-placed) until placed or verified nothing-to-sell. Never armed by a
+         buy placement alone, and kept alive while a persisted sell-ladder restore runs. *)
   ; mutable just_filled_buy_at : float
       (* Wall clock when [just_filled_buy] was armed; bounds the retry window so a
          permanently unplaceable rung (dust) is not retried forever. *)
