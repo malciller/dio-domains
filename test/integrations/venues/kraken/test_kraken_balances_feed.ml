@@ -342,6 +342,66 @@ let test_projection_skips_fill_already_in_frame () =
     (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset)
 ;;
 
+let test_projection_uses_venue_frame_time () =
+  (* A frame's ledger time is on the venue clock; local receive time skew previously
+     double-counted a fill the frame already contained. *)
+  let fill_time = Unix.time () +. 10.0 in
+  let asset = "PROJ_VENUE_FRAME" in
+  let store = Kraken.Kraken_balances_feed.get_balance_store asset in
+  Kraken.Kraken_balances_feed.BalanceStore.update_wallet
+    ~venue_time:(fill_time +. 0.1)
+    store
+    110.0
+    "spot"
+    "main"
+    asset;
+  Kraken.Kraken_balances_feed.apply_tradeable_delta
+    ~asset
+    ~delta:10.0
+    ~id:"fill-in-venue-frame"
+    ~event_time:fill_time;
+  Alcotest.(check (float 1e-6))
+    "a frame at/after the fill's venue time suppresses the projection"
+    110.0
+    (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset);
+  let older_asset = "PROJ_VENUE_OLDER_FRAME" in
+  let older_store = Kraken.Kraken_balances_feed.get_balance_store older_asset in
+  Kraken.Kraken_balances_feed.BalanceStore.update_wallet
+    ~venue_time:(fill_time -. 1.0)
+    older_store
+    110.0
+    "spot"
+    "main"
+    older_asset;
+  Kraken.Kraken_balances_feed.apply_tradeable_delta
+    ~asset:older_asset
+    ~delta:10.0
+    ~id:"fill-after-venue-frame"
+    ~event_time:fill_time;
+  Alcotest.(check (float 1e-6))
+    "a frame predating the fill still projects it"
+    120.0
+    (Kraken.Kraken_module.Kraken_impl.get_tradeable_balance ~asset:older_asset)
+;;
+
+let test_balance_update_records_venue_time () =
+  let asset = "VENUE_TS_UPDATE" in
+  let ts = "2026-12-30T13:42:01.303420Z" in
+  let json =
+    Yojson.Safe.from_string
+      (Printf.sprintf
+         {|{"data":[{"asset":"%s","balance":110.0,"amount":10.0,"type":"trade","wallet_type":"spot","wallet_id":"main","timestamp":"%s"}]}|}
+         asset
+         ts)
+  in
+  ignore (Kraken.Kraken_balances_feed.parse_update json (fun () -> ()));
+  let store = Kraken.Kraken_balances_feed.get_balance_store asset in
+  Alcotest.(check (float 1e-6))
+    "ledger timestamp recorded on the venue clock"
+    (Kraken.Kraken_executions_feed.parse_rfc3339_utc ts)
+    (Kraken.Kraken_balances_feed.BalanceStore.get_venue_updated_at store)
+;;
+
 let test_staked_balance_is_earn_not_trading () =
   (* Kraken reports earn/vault funds in their own wallets. [total] includes them and
      [trading] excludes them, so [get_staked_balance] must report the difference: the
@@ -462,6 +522,14 @@ let () =
             "projection skips a fill already in the balance frame"
             `Quick
             test_projection_skips_fill_already_in_frame
+        ; Alcotest.test_case
+            "projection uses the venue timestamp of the balance frame"
+            `Quick
+            test_projection_uses_venue_frame_time
+        ; Alcotest.test_case
+            "balance update records the ledger venue time"
+            `Quick
+            test_balance_update_records_venue_time
         ; Alcotest.test_case
             "order-hold freshness is per asset"
             `Quick

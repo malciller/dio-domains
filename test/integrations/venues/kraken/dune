@@ -4,7 +4,7 @@
 
 (test
  (name test_kraken_balances_feed)
- (libraries dio.kraken alcotest))
+ (libraries dio.kraken dio.yojson alcotest))
 
 (test
  (name test_kraken_common_types)

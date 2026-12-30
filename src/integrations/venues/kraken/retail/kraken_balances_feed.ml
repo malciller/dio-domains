@@ -66,6 +66,7 @@ module BalanceStore = struct
     ; trading_balance :
         float Atomic.t (* Cached sum of trading (non-earn) wallet balances. *)
     ; last_updated : float Atomic.t
+    ; venue_updated_at : float Atomic.t
     ; projection : Projected_balance.t
     (* Fills applied since the last balance frame, on top of [trading_balance]. *)
     }
@@ -77,6 +78,7 @@ module BalanceStore = struct
     ; total_balance = Atomic.make 0.0
     ; trading_balance = Atomic.make 0.0
     ; last_updated = Atomic.make 0.0
+    ; venue_updated_at = Atomic.make 0.0
     ; projection = Projected_balance.create ~label:(section ^ "/applied_ids") ()
     }
   ;;
@@ -96,8 +98,10 @@ module BalanceStore = struct
     !found
   ;;
 
-  (* Updates a single wallet entry and recomputes the aggregate total. *)
-  let update_wallet store balance wallet_type wallet_id original_asset =
+  (* Updates a single wallet entry and recomputes the aggregate total. [venue_time] is the
+     ledger entry's venue timestamp; 0.0 when the frame carries none. *)
+  let update_wallet ?(venue_time = 0.0) store balance wallet_type wallet_id original_asset
+    =
     let wallet_key = wallet_type ^ "/" ^ wallet_id ^ "/" ^ original_asset in
     let now = Unix.time () in
     let wallet_data = { balance; wallet_type; wallet_id; last_updated = now } in
@@ -153,6 +157,10 @@ module BalanceStore = struct
     Atomic.set store.total_balance total;
     Atomic.set store.trading_balance trading;
     Atomic.set store.last_updated now;
+    if venue_time <= 0.0
+    then Atomic.set store.venue_updated_at 0.0
+    else if venue_time > Atomic.get store.venue_updated_at
+    then Atomic.set store.venue_updated_at venue_time;
     (* The frame is the venue's absolute truth for this asset: whatever it already
        contains, the local projection is superseded. *)
     Projected_balance.clear store.projection;
@@ -168,6 +176,9 @@ module BalanceStore = struct
   (** Returns the wall-clock timestamp of the last wallet update for this asset (0.0 =
       never updated). Used for balance-snapshot staleness. *)
   let get_last_updated store = Atomic.get store.last_updated
+
+  (** Venue timestamp of the last ledger frame that carried one (0.0 = none). *)
+  let get_venue_updated_at store = Atomic.get store.venue_updated_at
 
   (** Fills applied since the last balance frame. *)
   let get_projected store = Projected_balance.get store.projection
@@ -272,18 +283,26 @@ let[@inline always] get_total_balance asset =
 ;;
 
 (** Applies one execution fill's effect on [asset]'s tradeable figure. The venue's next
-    balance frame supersedes it; [id] dedupes a replayed fill. A frame received at or after
-    the fill's venue time already contains it, so applying the delta again would double
-    count the fill (observed on XMR: a buy fill credited twice, letting a second sell dip
-    into reserved_base). *)
+    balance frame supersedes it; [id] dedupes a replayed fill. A frame whose ledger time is
+    at or after the fill's venue time already contains it; comparing local receive time to
+    venue time double-counted fills under clock skew. *)
 let apply_tradeable_delta ~asset ~delta ~id ~event_time =
   let store = get_balance_store asset in
-  let frame_at = BalanceStore.get_last_updated store in
-  let already_in_frame =
-    event_time > 0.0 && frame_at > 0.0 && frame_at >= event_time
-  in
-  if not already_in_frame
-  then Projected_balance.apply store.projection ~delta ~id
+  Mutex.lock store.mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock store.mutex)
+    (fun () ->
+       let frame_venue_at = BalanceStore.get_venue_updated_at store in
+       let frame_local_at = BalanceStore.get_last_updated store in
+       let already_in_frame =
+         event_time > 0.0
+         &&
+         if frame_venue_at > 0.0
+         then frame_venue_at >= event_time
+         else frame_local_at > 0.0 && frame_local_at >= event_time
+       in
+       if not already_in_frame
+       then Projected_balance.apply store.projection ~delta ~id)
 ;;
 
 let get_projected asset = BalanceStore.get_projected (get_balance_store asset)
@@ -518,9 +537,23 @@ let parse_update json on_heartbeat =
           let tx_type = member "type" ledger_tx |> to_string in
           let wallet_type = member "wallet_type" ledger_tx |> to_string in
           let wallet_id = member "wallet_id" ledger_tx |> to_string in
+          let venue_time =
+            match member "timestamp" ledger_tx |> to_string_option with
+            | Some s ->
+              Option.value
+                (Kraken_executions_feed.parse_rfc3339_utc_opt (String.trim s))
+                ~default:0.0
+            | None -> 0.0
+          in
           let base_asset = normalize_asset asset in
           let store = get_balance_store base_asset in
-          BalanceStore.update_wallet store balance wallet_type wallet_id asset;
+          BalanceStore.update_wallet
+            ~venue_time
+            store
+            balance
+            wallet_type
+            wallet_id
+            asset;
           update_balance_timestamp base_asset;
           let balance_data = BalanceStore.get_all store in
           let event_data =

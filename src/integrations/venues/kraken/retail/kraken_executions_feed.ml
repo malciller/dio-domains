@@ -1034,7 +1034,7 @@ let parse_int64_opt = Kraken_common_types.parse_int64_opt
 let parse_int_opt = Kraken_common_types.parse_int_opt
 
 (** Parses a UTC RFC3339 string into a float timestamp. *)
-let parse_rfc3339_utc s =
+let parse_rfc3339_utc_opt s =
   try
     Scanf.sscanf s "%d-%d-%dT%d:%d:%f" (fun y m d h min s ->
       let tm =
@@ -1051,9 +1051,15 @@ let parse_rfc3339_utc s =
       in
       let time, _ = Unix.mktime tm in
       let utc_time, _ = Unix.mktime (Unix.gmtime time) in
-      time -. (utc_time -. time) +. (s -. floor s))
+      Some (time -. (utc_time -. time) +. (s -. floor s)))
   with
-  | _ -> Unix.gettimeofday ()
+  | _ -> None
+;;
+
+let parse_rfc3339_utc s =
+  match parse_rfc3339_utc_opt s with
+  | Some t -> t
+  | None -> Unix.gettimeofday ()
 ;;
 
 (** Parses an execution event from JSON. Handles both full and minimal (status-only)
