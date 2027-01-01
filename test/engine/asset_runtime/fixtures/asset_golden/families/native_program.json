@@ -1,0 +1,43 @@
+{
+  "family": "native",
+  "description": "Native strategy executes its frozen parsed strategy-file program",
+  "program": {
+    "name": "frozen_native_program",
+    "version": 1,
+    "params": {"qty": {"type": "float", "default": 0.05}},
+    "state": {"armed": {"type": "bool", "persist": true}},
+    "steps": [
+      {
+        "id": "arm",
+        "when": {"event": "book_update"},
+        "then": [{"action": "set_gate", "args": {"name": "armed", "value": "true"}}]
+      },
+      {
+        "id": "place",
+        "when": {"all": [{"event": "book_update"}, {"expr": "$state.armed"}]},
+        "then": [
+          {
+            "action": "order_replace",
+            "args": {
+              "side": "buy",
+              "qty": "$params.qty",
+              "price": "($platform.bid * 0.98)",
+              "dedup_key": "native"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "events": [
+        {"kind": "book", "source": "market", "seq": 1, "bid": 100.0, "ask": 100.1, "ts_ns": 1000000000},
+        {"kind": "balance", "source": "account", "seq": 1, "base": 0.0, "quote": 1000.0, "ts_ns": 1000000000}
+      ],
+      "expected": [
+        {"op": "place", "symbol": "BTC/USD", "side": "buy", "price": 98.0, "qty": 0.05}
+      ]
+    }
+  ]
+}

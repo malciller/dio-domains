@@ -384,7 +384,7 @@ let breached
   ~portfolio_position_value
   ~portfolio_value
   ~venue_value
-  ~(limits : Dio_strategies.Strategy_common.exposure_limit option)
+  ~(limits : Dio_strategies.Strategy_types.exposure_limit option)
   =
   let limit_of pct = if previously_breached then pct *. (1.0 -. clear_band) else pct in
   let defined_denominator v = Float.is_finite v && v > 0.0 in

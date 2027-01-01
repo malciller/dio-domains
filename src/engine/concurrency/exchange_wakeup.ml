@@ -125,12 +125,24 @@ let bump (sync : symbol_sync) =
     producer publishing and the domain running again, which no measured cycle span covers. *)
 let[@inline] last_signal_ns_fast (sync : sync_handle) = Atomic.get sync.signal_ns
 
+(** Optional v2 mailbox wake hook. The process-sharded controller registers a
+    non-blocking mailbox writer here; producers (feeds, oracle, executor) still
+    call [signal ~symbol] and the rendered event is delivered to the v2 mailbox
+    without the controller parking on a condition variable. *)
+let v2_waker : (string -> unit) option Atomic.t = Atomic.make None
+
+let set_v2_waker waker = Atomic.set v2_waker (Some waker)
+let clear_v2_waker () = Atomic.set v2_waker None
+
 (** Signal [symbol]'s condition variable, waking its blocked worker, and any domain
     aliased to it. The generation bump occurs under the symbol mutex, so it cannot
     interleave with a waiter's predicate re-check. Callers MUST finish writing the
     signalled data before calling. *)
 let signal ~symbol =
   bump (get_sync symbol);
+  (match Atomic.get v2_waker with
+   | Some f -> f symbol
+   | None -> ());
   match aliases_of symbol with
   | None -> ()
   | Some targets -> List.iter (fun target -> bump (get_sync target)) targets

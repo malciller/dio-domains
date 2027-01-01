@@ -950,7 +950,16 @@ let save_one (j : save_job) =
     `Assoc
       (Array.to_list
          (Array.map2
-            (fun name v -> name, Dio_strategies.Overlay_instance_runtime.json_of_value v)
+            (fun name v ->
+              let json =
+                match v with
+                | Dio_strategies.Strategy_expr.V_float f -> `Float f
+                | V_int i -> `Int i
+                | V_bool b -> `Bool b
+                | V_string s -> `String s
+                | V_none | V_unset -> `Null
+              in
+              name, json)
             j.names
             j.values))
   in

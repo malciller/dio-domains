@@ -1,3 +1,0 @@
-(test
- (name test_order_executor)
- (libraries dio.engine dio.error_handling alcotest))

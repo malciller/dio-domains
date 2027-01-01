@@ -14,7 +14,6 @@
   dio.dashboard
   dio.engine
   dio.gc_config
-  dio.hotpath
   dio.oracle
   dio.concurrency
   dio.latency_profiling
@@ -56,3 +55,35 @@
   dio.hyperliquid
   dio.lighter
   dio.alpaca))
+
+(executable
+ (package dio)
+ (public_name dio-executor)
+ (name executor)
+ (modes exe)
+ (libraries
+  dio.kraken
+  dio.hyperliquid
+  dio.lighter
+  dio.alpaca
+  dio.engine
+  dio.runtime
+  dio.lwt
+  dio.lwt.unix
+  logging
+  flow_log
+  dio.strategies
+  dio.concurrency
+  unix
+  threads))
+
+(executable
+ (package dio)
+ (public_name dio-lane)
+ (name lane)
+ (modes exe)
+ (libraries
+  dio.engine
+  dio.runtime
+  dio.asset_runtime
+  unix))

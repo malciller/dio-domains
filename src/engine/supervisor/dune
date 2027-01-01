@@ -8,8 +8,7 @@
   supervisor_types
   supervisor_connection
   supervisor_health
-  supervisor_feeds
-  supervisor_orders)
+  supervisor_feeds)
  (libraries
   logging
   threads

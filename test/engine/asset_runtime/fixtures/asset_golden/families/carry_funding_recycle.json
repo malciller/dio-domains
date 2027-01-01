@@ -1,0 +1,36 @@
+{
+  "family": "carry",
+  "description": "Carry opens on positive funding/basis and closes with recycled profit credit",
+  "steps": [
+    {
+      "events": [
+        {"kind": "book", "source": "market", "seq": 1, "bid": 100.0, "ask": 100.1, "ts_ns": 1000000000},
+        {"kind": "balance", "source": "account", "seq": 1, "base": 0.0, "quote": 1000.0, "ts_ns": 1000000000}
+      ],
+      "expected": []
+    },
+    {
+      "events": [
+        {"kind": "funding", "source": "venue", "seq": 1, "apr": 0.10, "basis": 0.02, "ts_ns": 2000000000}
+      ],
+      "expected": [
+        {"op": "place", "symbol": "ETH-PERP", "side": "sell", "price": 100.0, "qty": 0.02},
+        {"op": "place", "symbol": "BTC/USD", "side": "buy", "price": 100.1, "qty": 0.02}
+      ]
+    },
+    {
+      "events": [
+        {"kind": "book", "source": "market", "seq": 2, "bid": 90.0, "ask": 90.1, "ts_ns": 3000000000},
+        {"kind": "funding", "source": "venue", "seq": 2, "apr": 0.0, "basis": -0.02, "ts_ns": 4000000000}
+      ],
+      "expected": [
+        {"op": "place", "symbol": "ETH-PERP", "side": "buy", "price": 90.1, "qty": 0.02},
+        {"op": "place", "symbol": "BTC/USD", "side": "sell", "price": 90.0, "qty": 0.02}
+      ],
+      "expected_state": {
+        "accumulated_profit": 0.1,
+        "carry_open": false
+      }
+    }
+  ]
+}

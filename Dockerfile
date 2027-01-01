@@ -57,10 +57,13 @@ RUN --mount=type=cache,target=/home/opam/.cache/dune,uid=1000,gid=1000 \
     eval $(opam env) \
     && dune build -j "$DIO_BUILD_JOBS" --profile=release \
          bin/main.exe bin/dashboard.exe bin/dio_persist.exe \
+         bin/lane.exe bin/executor.exe \
     && mkdir -p /app/out \
     && cp _build/default/bin/main.exe \
           _build/default/bin/dashboard.exe \
           _build/default/bin/dio_persist.exe \
+          _build/default/bin/lane.exe \
+          _build/default/bin/executor.exe \
           /app/out/
 
 # 2a. Record the exact installed opam package set (name, version, license) so the
@@ -128,6 +131,8 @@ RUN ldconfig
 COPY --from=builder /app/out/main.exe /usr/local/bin/dio
 COPY --from=builder /app/out/dashboard.exe /usr/local/bin/dio-dashboard
 COPY --from=builder /app/out/dio_persist.exe /usr/local/bin/dio-persist
+COPY --from=builder /app/out/lane.exe /usr/local/bin/dio-lane
+COPY --from=builder /app/out/executor.exe /usr/local/bin/dio-executor
 
 # 5a. Optional Lighter signer shared library (linux/amd64). The directory is
 #     empty unless the image was built with INCLUDE_LIGHTER_SIGNER=1 (see stage

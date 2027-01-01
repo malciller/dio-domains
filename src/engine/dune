@@ -19,6 +19,8 @@
   dio.exchange
   dio.error_handling
   dio.oracle
+  dio.runtime
+  dio.asset_runtime
   dio.gc_config)
  (modules
   Aux_services
@@ -26,7 +28,13 @@
   Domain_spawner
   Exposure
   Latency_rows
-  Order_executor
-  Strategy_replay
+  Asset_auth
+  Asset_orchestration
+  Asset_persistence
+  Asset_venue_feed
+  Asset_venue_rules
+  Asset_executor_venue
+  Asset_executor_service
+  Asset_lane_controller
   Overlay_reserve
   Overlay_inventory))

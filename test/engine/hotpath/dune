@@ -1,3 +1,0 @@
-(test
- (name test_hotpath)
- (libraries dio.hotpath dio.latency_profiling alcotest))

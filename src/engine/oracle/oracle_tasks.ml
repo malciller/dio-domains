@@ -12,11 +12,11 @@ module Exchange = Dio_exchange.Exchange_intf
 type task =
   { symbol : string
   ; exchange : string
-  ; config : Dio_strategies.Strategy_common.trading_config
+  ; config : Dio_strategies.Strategy_types.trading_config
   }
 
 let default_trading_config (exchange : string) (symbol : string)
-  : Dio_strategies.Strategy_common.trading_config
+  : Dio_strategies.Strategy_types.trading_config
   =
   { exchange
   ; symbol
@@ -78,7 +78,7 @@ let resolve_tasks
   ~(symbol : string)
   ~(exchange : string)
   ~(exchange_explicit : bool)
-  ~(trading : Dio_strategies.Strategy_common.trading_config list)
+  ~(trading : Dio_strategies.Strategy_types.trading_config list)
   ~(offline : bool)
   : task list * (string * string) list
   =
@@ -90,7 +90,7 @@ let resolve_tasks
     then failwith "offline mode (--from-csv / --from-json) requires a SYMBOL argument"
     else
       List.fold_left
-        (fun (tasks, unsupported) (t : Dio_strategies.Strategy_common.trading_config) ->
+        (fun (tasks, unsupported) (t : Dio_strategies.Strategy_types.trading_config) ->
           if not (known_exchange t.exchange)
           then tasks, (t.symbol, t.exchange) :: unsupported
           else
@@ -102,7 +102,7 @@ let resolve_tasks
     let config =
       match
         List.find_opt
-          (fun (t : Dio_strategies.Strategy_common.trading_config) ->
+          (fun (t : Dio_strategies.Strategy_types.trading_config) ->
             String.lowercase_ascii t.symbol = String.lowercase_ascii symbol)
           trading
       with

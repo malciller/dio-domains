@@ -379,7 +379,7 @@ let pass_requested : int Atomic.t = Atomic.make 0
     is not safe off the Lwt domain: a worker would race the scheduler on Lwt's
     unsynchronized waiter list and a wake could run the oracle continuation on the trading
     domain's stack, inflating execution latency. Instead a self-pipe (as in
-    [Strategy_common.OrderSignal]) lets a non-blocking byte write from any domain wake the
+    [OrderSignal]) lets a non-blocking byte write from any domain wake the
     Lwt read without touching Lwt internals. *)
 let wake_read_fd, wake_write_fd =
   let r, w = Unix.pipe ~cloexec:true () in
@@ -690,7 +690,7 @@ let apply_fill
   let base, quote = split_symbol symbol in
   let value = filled_qty *. avg_price in
   let fee_in_base_buy =
-    Dio_strategies.Strategy_venue.hl_like_spot_fee_exchange exchange
+    Dio_strategies.Strategy_sizing.hl_like_spot_fee_exchange exchange
   in
   let fee = Float.max 0.0 fee in
   let dq, db =
@@ -1095,7 +1095,7 @@ let fees_now (t : Oracle_tasks.task) : Oracle_core.fee_model =
   in
   { Oracle_core.maker_fee = Float.max 0.0 maker
   ; fee_in_base_buy =
-      Dio_strategies.Strategy_venue.hl_like_spot_fee_exchange t.exchange
+      Dio_strategies.Strategy_sizing.hl_like_spot_fee_exchange t.exchange
   }
 ;;
 
@@ -1330,9 +1330,9 @@ let run_account_pass
           (* ["n(min)"], ["n + min"] and ["min + n"] are price-dependent: resolve them
              against the rung the first buy rests at, not at config load. The grid
              consumes the concrete number published. *)
-          let min_mult = Dio_strategies.Strategy_venue.qty_min_multiplier t.config.qty in
+          let min_mult = Dio_strategies.Strategy_sizing.qty_min_multiplier t.config.qty in
           let min_plus_quote =
-            Dio_strategies.Strategy_venue.qty_min_plus_quote t.config.qty
+            Dio_strategies.Strategy_sizing.qty_min_plus_quote t.config.qty
           in
           let venue_sized = Option.is_some min_mult || Option.is_some min_plus_quote in
           let qty_raw =
@@ -1354,13 +1354,13 @@ let run_account_pass
               in
               match min_mult, min_plus_quote with
               | Some mult, _ ->
-                Dio_strategies.Strategy_venue.venue_min_qty
+                Dio_strategies.Strategy_sizing.venue_min_qty
                   ~mult
                   ~exchange:t.exchange
                   ~symbol:t.symbol
                   ~price:rung
               | None, Some extra_quote ->
-                Dio_strategies.Strategy_venue.venue_min_qty_plus_quote
+                Dio_strategies.Strategy_sizing.venue_min_qty_plus_quote
                   ~extra_quote
                   ~exchange:t.exchange
                   ~symbol:t.symbol
@@ -2182,7 +2182,7 @@ let refresh_loop
     requested. *)
 let run_loop
   ~(config : runtime_config)
-  ~(trading : Dio_strategies.Strategy_common.trading_config list)
+  ~(trading : Dio_strategies.Strategy_types.trading_config list)
   ~(on_publish : string list -> decision list -> unit)
   ()
   : unit Lwt.t

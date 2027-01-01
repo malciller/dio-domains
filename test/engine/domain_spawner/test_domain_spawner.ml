@@ -73,7 +73,6 @@ let test_spawn_domains_basic () =
     ; latency_network_spike_threshold_us = 20_000.0
     ; fng_check_threshold = 1.5
     ; theme = None
-    ; strategy_trace = false
     }
   in
   let _supervisor_thread =
@@ -120,7 +119,6 @@ let test_spawn_domains_empty () =
     ; latency_network_spike_threshold_us = 20_000.0
     ; fng_check_threshold = 1.5
     ; theme = None
-    ; strategy_trace = false
     }
   in
   let _supervisor_thread =
@@ -163,13 +161,6 @@ let test_fee_fetcher_integration () =
     "taker_fee added"
     (Some 0.002)
     asset_with_fees.taker_fee
-;;
-
-let test_strategy_initialization () =
-  Alcotest.(check unit)
-    "jacobs_ladder init"
-    ()
-    (Dio_strategies.Strategy_api.Strategy.init ())
 ;;
 
 let test_domain_error_handling () =
@@ -224,7 +215,6 @@ let test_domain_error_handling () =
     ; latency_network_spike_threshold_us = 20_000.0
     ; fng_check_threshold = 1.5
     ; theme = None
-    ; strategy_trace = false
     }
   in
   let _supervisor_thread =
@@ -419,8 +409,6 @@ let () =
             test_reconstruct_retrace_rearms
         ] )
     ; ( "integration"
-      , [ Alcotest.test_case "fee fetcher" `Quick test_fee_fetcher_integration
-        ; Alcotest.test_case "strategy init" `Quick test_strategy_initialization
-        ] )
+      , [ Alcotest.test_case "fee fetcher" `Quick test_fee_fetcher_integration ] )
     ]
 ;;

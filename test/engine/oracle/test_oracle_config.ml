@@ -2,7 +2,7 @@
    Hyperliquid candle parser. *)
 
 let trading_config ?(exchange = "kraken") ?(symbol = "X") ?(cpu_priority = 0) ()
-  : Dio_strategies.Strategy_common.trading_config
+  : Dio_strategies.Strategy_types.trading_config
   =
   { exchange
   ; symbol
@@ -28,7 +28,7 @@ let resolve
   ?(symbol = "")
   ?(exchange = "kraken")
   ?(exchange_explicit = false)
-  ~(trading : Dio_strategies.Strategy_common.trading_config list)
+  ~(trading : Dio_strategies.Strategy_types.trading_config list)
   ?(offline = false)
   ()
   =

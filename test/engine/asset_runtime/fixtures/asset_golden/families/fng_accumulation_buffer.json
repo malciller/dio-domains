@@ -1,0 +1,79 @@
+{
+  "family": "file_bound",
+  "description": "F&G-resolved accumulation_buffer input gates and sizes the strategy decision",
+  "config_accumulation_buffer": 0.35,
+  "program": {
+    "name": "frozen_fng_program",
+    "version": 1,
+    "params": {
+      "qty": {
+        "type": "float",
+        "default": 0.05
+      }
+    },
+    "steps": [
+      {
+        "id": "place",
+        "when": {
+          "all": [
+            {
+              "event": "book_update"
+            },
+            {
+              "expr": "$platform.accumulation_buffer >= 0.3"
+            }
+          ]
+        },
+        "then": [
+          {
+            "action": "order_replace",
+            "args": {
+              "side": "buy",
+              "qty": "$params.qty",
+              "price": "($platform.bid * 0.99)",
+              "dedup_key": "fng"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "events": [
+        {
+          "kind": "book",
+          "source": "market",
+          "seq": 1,
+          "bid": 100.0,
+          "ask": 100.1,
+          "ts_ns": 1000000000
+        },
+        {
+          "kind": "balance",
+          "source": "account",
+          "seq": 1,
+          "base": 0.0,
+          "quote": 1000.0,
+          "ts_ns": 1000000000
+        }
+      ],
+      "expected": [
+        {
+          "op": "place",
+          "symbol": "BTC/USD",
+          "side": "buy",
+          "price": 99.0,
+          "qty": 0.05
+        }
+      ]
+    }
+  ],
+  "fng": {
+    "value": 50.0,
+    "range": [
+      0.2,
+      0.5
+    ]
+  }
+}

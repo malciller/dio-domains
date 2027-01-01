@@ -443,7 +443,7 @@ let stop_order_processing () =
   Mutex.lock shutdown_mutex;
   Condition.broadcast shutdown_cond;
   Mutex.unlock shutdown_mutex;
-  Logging.info ~section "Order processing loop shutdown requested"
+  Logging.info ~section "Supervisor shutdown requested"
 ;;
 
 (** Stops order processing and transitions all registered connections to [Disconnected],

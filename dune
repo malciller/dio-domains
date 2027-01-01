@@ -5,12 +5,9 @@
 ; compilers; the release profile must be built on a flambda switch (see
 ; Dockerfile).
 ;
-; The dev profile needs -O2 for the same backend reason: without an explicit
-; level the compiler keeps every value of the large [asset_domain_worker]
-; function in its own stack slot, producing a 73KB frame. OxCaml's arm64
-; emitter then prints that frame size with [movz] and the assembler rejects the
-; >16-bit immediate. -O2 coalesces the slots (frame drops to ~3KB) and keeps
-; local builds working; release stays at -O3.
+; The dev profile keeps -O2 so local builds preserve the same coalescing and
+; code-shape assumptions as release builds without spending -O3 compile time
+; on every edit; release stays at -O3.
 
 (env
  (dev

@@ -14,7 +14,6 @@
       venue;
     - per-venue parse pipeline: [feed_queue] (receive -> dequeue) and [feed_parse]
       (decode + book apply), keyed by venue;
-    - order-operation windows per symbol: [place], [amend], [cancel];
     - the stop-the-world canary, domain [_engine], stage [canary].
 
     Reads do not block a trading cycle and every source is a published atomic snapshot.
@@ -76,7 +75,6 @@ let all () : Latency_journal.row list =
   List.iter
     (fun (venue, stages) -> add (venue, stages))
     (Network_latency.all_venue_snapshots ());
-  List.iter add (Order_executor.all_profiler_snapshots ());
   (match Canary.is_running () with
    | true -> add ("_engine", [ "canary", Some (canary_snapshot ()) ])
    | false -> ());

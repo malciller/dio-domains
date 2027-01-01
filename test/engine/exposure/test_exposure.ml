@@ -1,4 +1,4 @@
-module Limits = Dio_strategies.Strategy_common
+module Limits = Dio_strategies.Strategy_types
 
 let () = ignore Hyperliquid.Module.Hyperliquid_impl.name
 let limits ?portfolio_pct ?venue_pct () = Some { Limits.portfolio_pct; venue_pct }
@@ -116,65 +116,6 @@ let test_parent_unfunded_truth_table () =
     ()
 ;;
 
-let test_exposure_blocks_buy_not_sell_state () =
-  let symbol = "EXPO_TEST/USDC" in
-  Hyperliquid.Instruments_feed.register_test_instrument ~symbol ~sz_decimals:2;
-  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
-  state.exchange_id <- "hyperliquid";
-  state.grid_qty <- 0.5;
-  state.cached_venue_min_qty <- 0.01;
-  state.cached_ecfg <- Dio_strategies.Strategy_api.get_exchange_config "hyperliquid";
-  state.last_buy_order_id <- None;
-  state.last_buy_order_price <- None;
-  state.inflight_buy <- false;
-  state.capital_low <- false;
-  state.exposure_high <- true;
-  Hashtbl.remove state.amend_cooldowns "place_Buy";
-  let asset =
-    { Dio_strategies.Strategy_api.exchange = "hyperliquid"
-    ; symbol
-    ; qty = "0.5"
-    ; grid_interval = 1.0
-    ; sell_mult = "1.0"
-    ; strategy = "Ladder"
-    ; maker_fee = Some 0.0
-    ; taker_fee = Some 0.0
-    ; accumulation_buffer = 0.01
-    ; base_accumulation = true
-    ; sell_levels_persistence = false
-    }
-  in
-  let buffer = Dio_strategies.Strategy_api.get_order_buffer () in
-  let rec drain () =
-    match Dio_strategies.Strategy_common.LockFreeQueue.read buffer with
-    | Some _ -> drain ()
-    | None -> ()
-  in
-  drain ();
-  let place () =
-    Dio_strategies.Strategy_api.buy_place_initial
-      ~state
-      ~now:100.0
-      ~asset
-      ~bid_price:100.0
-      ~ask_price:100.1
-      ~quote_balance:10_000.0
-      ~quote_balance_stale:false
-      ~oracle_halted:false
-      ~cycle:1
-      ~locked_in_buys:0.0
-      ~closest_sell_order_initial:None
-  in
-  Alcotest.(check bool) "blocked while exposure high" false (place ());
-  Alcotest.(check bool)
-    "no order pushed"
-    true
-    (Dio_strategies.Strategy_common.LockFreeQueue.read buffer = None);
-  Alcotest.(check bool) "capital_low untouched" false state.capital_low;
-  state.exposure_high <- false;
-  Alcotest.(check bool) "allowed after clear" true (place ())
-;;
-
 let test_clear_band_hysteresis () =
   (* 5% of a 25% venue cap is 1.25pp: a latched breach holds at 24.8% and clears at 23.7%. *)
   let l = limits ~venue_pct:25.0 () in
@@ -209,10 +150,6 @@ let () =
             "unknown denominator fails closed"
             `Quick
             test_unknown_denominator_fails_closed
-        ; Alcotest.test_case
-            "blocks buys but not capital_low"
-            `Quick
-            test_exposure_blocks_buy_not_sell_state
         ; Alcotest.test_case
             "parent unfunded truth table"
             `Quick

@@ -212,8 +212,10 @@ when book.updates:
 
 `dio strategy validate <file>` checks a strategy statically.
 `dio strategy compile <file.strategy>` emits its JSON form.
-`dio strategy replay <file>` runs one against a recorded trace.
+`dio strategy diff <a> <b>` compares two recorded traces.
 `dio strategy lsp` serves the language server the editor extension talks to.
+The frozen golden trace corpus is replayed by the offline asset test suite
+(`test/engine/asset_runtime`).
 
 The [strategy script guide](https://diophantsolutions.com/dio/STRATEGY/)
 documents the language and the action vocabulary.

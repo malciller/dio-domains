@@ -679,10 +679,7 @@ let dispatch_frame ~on_heartbeat (frame : Websocket.Frame.t) =
     let l2book = String.starts_with ~prefix:"{\"channel\":\"l2Book\"," content in
     let bbo = String.starts_with ~prefix:"{\"channel\":\"bbo\"," content in
     if l2book || bbo
-    then (
-      (* The shadow decodes l2Book depth only; feeding it bbo would count parse failures. *)
-      if l2book then Hotpath_feed.submit ~recv_ns:(Monotonic_clock.now_ns ()) content;
-      dispatch_book_frame content)
+    then dispatch_book_frame content
     else (
       (try
          let json = Yojson.Safe.from_string content in

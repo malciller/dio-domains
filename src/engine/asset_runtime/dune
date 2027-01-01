@@ -1,0 +1,5 @@
+(library
+ (name dio_asset_runtime)
+ (public_name dio.asset_runtime)
+ (libraries dio.runtime dio.strategies dio.yojson)
+ (modules Asset_types Asset_codec Asset_events Asset_file_program Asset_decide Asset_task Asset_driver Asset_feed Asset_parity Asset_sim))

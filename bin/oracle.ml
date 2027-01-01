@@ -130,7 +130,7 @@ let analyze_one
   ~(available_quote : float)
   ~(available_asset : float)
   ~(priority : int)
-  (tc : Dio_strategies.Strategy_common.trading_config)
+  (tc : Dio_strategies.Strategy_types.trading_config)
   : row Lwt.t
   =
   let open Lwt.Infix in
@@ -168,17 +168,17 @@ let analyze_one
           let rung =
             current *. (1.0 -. (Float.max 0.0 (fst tc.grid_interval) /. 100.0))
           in
-          match Dio_strategies.Strategy_venue.qty_min_multiplier tc.qty with
+          match Dio_strategies.Strategy_sizing.qty_min_multiplier tc.qty with
           | Some mult ->
-            Dio_strategies.Strategy_venue.venue_min_qty
+            Dio_strategies.Strategy_sizing.venue_min_qty
               ~mult
               ~exchange:tc.exchange
               ~symbol:tc.symbol
               ~price:rung
           | None ->
-            (match Dio_strategies.Strategy_venue.qty_min_plus_quote tc.qty with
+            (match Dio_strategies.Strategy_sizing.qty_min_plus_quote tc.qty with
              | Some extra_quote ->
-               Dio_strategies.Strategy_venue.venue_min_qty_plus_quote
+               Dio_strategies.Strategy_sizing.venue_min_qty_plus_quote
                  ~extra_quote
                  ~exchange:tc.exchange
                  ~symbol:tc.symbol
@@ -443,7 +443,7 @@ let () =
      let config = Dio_engine.Config.read_config () in
      let grid_trading =
        List.filter
-         (fun (tc : Dio_strategies.Strategy_common.trading_config) -> tc.strategy <> "")
+         (fun (tc : Dio_strategies.Strategy_types.trading_config) -> tc.strategy <> "")
          config.trading
      in
      let tcs =
@@ -451,7 +451,7 @@ let () =
        then grid_trading
        else
          List.filter
-           (fun (tc : Dio_strategies.Strategy_common.trading_config) ->
+           (fun (tc : Dio_strategies.Strategy_types.trading_config) ->
              String.lowercase_ascii tc.symbol = String.lowercase_ascii args.symbol)
            grid_trading
      in
@@ -464,7 +464,7 @@ let () =
         then Lwt.return ()
         else
           Lwt_list.iter_s
-            (fun (tc : Dio_strategies.Strategy_common.trading_config) ->
+            (fun (tc : Dio_strategies.Strategy_types.trading_config) ->
               if Option.is_none tc.maker_fee
               then
                 Lwt.catch
@@ -487,7 +487,7 @@ let () =
          Hashtbl.create 8
        in
        Lwt_list.mapi_s
-         (fun i (tc : Dio_strategies.Strategy_common.trading_config) ->
+         (fun i (tc : Dio_strategies.Strategy_types.trading_config) ->
            if not args.live
            then Lwt.return (i, tc, args.quote, args.base)
            else (
@@ -552,7 +552,7 @@ let () =
          tcs
        >>= fun sized ->
        Lwt_list.map_s
-         (fun (i, (tc : Dio_strategies.Strategy_common.trading_config), quote, base) ->
+         (fun (i, (tc : Dio_strategies.Strategy_types.trading_config), quote, base) ->
            analyze_one
              ~args
              ~config:(Some config)

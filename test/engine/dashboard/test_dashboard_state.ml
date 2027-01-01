@@ -2,8 +2,6 @@
    the oracle's ACTIVE/INACTIVE verdict, sizing and capital accounting per tracked asset
    (the dashboard's pause state source). *)
 
-module Sell_orders = Dio_strategies.Strategy_sell_orders
-
 let make_decision () =
   { Dio_oracle.Oracle_runtime.exchange = "hyperliquid"
   ; symbol = "HYPE/USDC"
@@ -163,37 +161,40 @@ let test_keyed_by_symbol () =
 ;;
 
 let test_ladder_sell_count_uses_ledger () =
-  (* The SELLS count must report the live sell set, not only what the venue feed lists.
-     Kraken's open-order feed can drop a resting sell, which showed as 0 pending sells
-     while the order still rested; the in-flight ledger is armed at dispatch and is the
-     authority. Feed empty + two ledger commitments => count 2. *)
+  (* The SELLS count must report the live v2 task's sell set, including in-flight
+     ledger entries before the venue feed catches up. *)
   let symbol = "DASH_SELLCOUNT/XMR/USD" in
-  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
-  Sell_orders.clear state.open_sell_orders;
-  Hashtbl.clear state.sell_commitments;
-  Hashtbl.replace
-    state.sell_commitments
-    "oid-a"
-    { Dio_strategies.Strategy_api.sc_price = 539.67
-    ; sc_qty = 0.3
-    ; sc_seen = false
-    ; sc_acked = false
-    ; sc_listed = false
-    ; sc_unlisted_scans = 0
-    ; sc_armed = 0.0
-    };
-  Hashtbl.replace
-    state.sell_commitments
-    "oid-b"
-    { Dio_strategies.Strategy_api.sc_price = 540.10
-    ; sc_qty = 0.2
-    ; sc_seen = true
-    ; sc_acked = true
-    ; sc_listed = true
-    ; sc_unlisted_scans = 0
-    ; sc_armed = 0.0
-    };
-  let j = Dio_dashboard.Dashboard_state.json_of_grid_strategy "kraken" symbol in
+  let config =
+    Dio_asset_runtime.Asset_types.
+      { (default_config
+           ~exchange:"kraken"
+           ~symbol
+           ~base_asset:"DASH_SELLCOUNT"
+           ~quote_asset:"XMR/USD") with
+        qty = 0.3
+      }
+  in
+  let state = Dio_asset_runtime.Asset_types.initial ~id:symbol config in
+  let mk_order id price qty =
+    { Dio_asset_runtime.Asset_types.effect_id = 0L
+    ; venue_order_id = Some id
+    ; side = Sell
+    ; price
+    ; qty
+    ; remaining = qty
+    ; status = Open
+    ; created_ns = 1L
+    ; updated_ns = 1L
+    }
+  in
+  state.open_orders <-
+    [ mk_order "oid-a" 539.67 0.3; mk_order "oid-b" 540.10 0.2 ];
+  let j =
+    Dio_dashboard.Dashboard_state.json_of_grid_state
+      ~exchange:"kraken"
+      ~config
+      state
+  in
   (match field j "sell_count" with
    | Some (`Int n) -> Alcotest.(check int) "ledger sells counted" 2 n
    | _ -> Alcotest.fail "missing sell_count");

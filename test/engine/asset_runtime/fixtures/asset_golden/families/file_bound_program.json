@@ -1,0 +1,67 @@
+{
+  "family": "file_bound",
+  "description": "File-bound strategy executes lets/guards/actions from its frozen program",
+  "program": {
+    "name": "frozen_file_bound_program",
+    "version": 1,
+    "params": {
+      "qty": {
+        "type": "float",
+        "default": 0.05
+      }
+    },
+    "steps": [
+      {
+        "id": "place",
+        "let": {
+          "px": "$platform.bid * 0.97"
+        },
+        "when": {
+          "event": "book_update"
+        },
+        "then": [
+          {
+            "action": "order_replace",
+            "args": {
+              "side": "sell",
+              "qty": "$params.qty",
+              "price": "$local.px",
+              "dedup_key": "file"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "events": [
+        {
+          "kind": "book",
+          "source": "market",
+          "seq": 1,
+          "bid": 100.0,
+          "ask": 100.1,
+          "ts_ns": 1000000000
+        },
+        {
+          "kind": "balance",
+          "source": "account",
+          "seq": 1,
+          "base": 1.0,
+          "quote": 1000.0,
+          "ts_ns": 1000000000
+        }
+      ],
+      "expected": [
+        {
+          "op": "place",
+          "symbol": "BTC/USD",
+          "side": "sell",
+          "price": 97.0,
+          "qty": 0.05
+        }
+      ]
+    }
+  ]
+}

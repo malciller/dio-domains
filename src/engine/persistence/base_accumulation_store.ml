@@ -317,7 +317,7 @@ let rec consume_lots ~price ~remaining acc = function
 
     No base is reserved here. Every venue sells 1:1, so a sell never withholds a slice;
     accumulation happens on the bought side (the profit-gated lot skim in
-    [Strategy_events]), and this path only credits quote. [fees] is the real all-in fee. *)
+    [the legacy strategy ledger]), and this path only credits quote. [fees] is the real all-in fee. *)
 let apply_sell_fill t ~price ~qty ~oid ~fees () =
   let t =
     { t with

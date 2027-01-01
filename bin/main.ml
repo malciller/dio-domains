@@ -220,12 +220,6 @@ let init_trading_engine_sync (config : Dio_engine.Config.config) =
   configs_with_fees
 ;;
 
-(** Start the order executor as a background Lwt fiber via the supervisor. *)
-let init_order_executor_async () =
-  Logging.info ~section:"main" "Initializing order executor...";
-  Supervisor.start_order_executor ()
-;;
-
 (** Start the Discord fill notifier as a background Lwt fiber. *)
 let init_discord_notifier () = Discord.Notifier.start ()
 
@@ -286,22 +280,7 @@ let () =
    | _ :: "latency" :: rest -> exit (Latency_report.run rest)
    | _ -> ());
   (* Strategy-file tooling (e.g. `dio strategy validate <file>`) runs without booting the
-     engine. `replay` needs the engine (config + venue registry), so it is handled here. *)
-  (match Array.to_list Sys.argv with
-   | _ :: "strategy" :: "replay" :: rest ->
-     let candidate = List.mem "--candidate" rest in
-     (match List.filter (fun a -> not (String.equal a "--candidate")) rest with
-      | path :: _ ->
-        exit
-          (Dio_engine.Strategy_replay.run
-             ~set_venue_available:
-               (Some
-                  (fun symbol v ->
-                    Alpaca.Balances.set_available_balance_for_test symbol v))
-             ~candidate
-             path)
-      | [] -> ())
-   | _ -> ());
+     engine. *)
   (match Dio_strategies.Strategy_cli.maybe_run Sys.argv with
    | Some code -> exit code
    | None -> ());
@@ -389,9 +368,6 @@ let () =
      event-driven wakeups don't pay C-state/frequency exit latency. Disable with
      DIO_CANARY=0. *)
   Canary.start ();
-  (* Replacement feed path, shadow-only: one pinned domain consumes raw frames through an
-     SPSC ring and measures the zero-allocation decode. The legacy engine keeps trading. *)
-  Hotpath_feed.start ();
   (* Drain trading-domain latency windows on a background domain: the recording domains
      only close a window (O(1)); the fold, percentile scan and spike log run there.
      Started before the journal so its first tick sees published snapshots. *)
@@ -421,7 +397,7 @@ let () =
   (* Periodic memory reporter on an Lwt timer (600s interval). Runs in the main domain
      scheduler, avoiding the prior Gc.create_alarm approach: alarm callbacks run in GC
      signal context, where Mutex.lock is unsafe on OCaml 5.x if the alarmed domain already
-     holds the lock (latent deadlock on InFlightOrders/ Amendments mutexes), and
+     holds the lock (latent deadlock on legacy in-flight registries), and
      cycle_mod=10000 with space_overhead=20 fired without reaching the threshold. *)
   let start_time = Unix.gettimeofday () in
   let _memory_reporter =
@@ -517,8 +493,6 @@ let () =
     (* Synchronous engine init: supervisor, domains, websocket feeds. *)
     Logging.info ~section:"main" "Initializing trading engine...";
     let _configs = init_trading_engine_sync config in
-    (* Start order executor as a background fiber. *)
-    let _order_executor_promise = init_order_executor_async () in
     (* Start Discord fill notifier as a background fiber. *)
     init_discord_notifier ();
     Logging.info ~section:"main" "Trading engine ready, waiting for shutdown signal...";
@@ -571,7 +545,6 @@ let () =
     (* Hedged positions and working orders stay in place across shutdown; the strategy
        reconciles them on restart. This path only stops local processing and flushes
        state, never cancels exchange orders. *)
-    Dio_engine.Order_executor.signal_shutdown ();
     Kraken.Kraken_trading_client.signal_shutdown ();
     Dio_engine.Domain_spawner.stop_all_domains ();
     Supervisor.stop_all ();

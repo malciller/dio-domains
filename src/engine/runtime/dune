@@ -1,0 +1,22 @@
+(library
+ (name dio_runtime)
+ (public_name dio.runtime)
+ (libraries unix)
+ (foreign_stubs
+  (language c)
+  (names runtime_atomic_stubs))
+ (modules
+  Runtime_shm
+  Runtime_clock
+  Runtime_ring
+  Runtime_codec
+  Runtime_protocol
+  Runtime_scheduler
+  Runtime_outbox
+  Runtime_executor
+  Runtime_executor_process
+  Runtime_migration
+  Runtime_worker_protocol
+  Runtime_process
+  Runtime_checkpoint
+  Runtime_placement))

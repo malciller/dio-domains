@@ -7,6 +7,7 @@
   dio.lwt
   dio.lwt.unix
   dio.engine
+  dio.asset_runtime
   dio.oracle
   dio.strategies
   dio.latency_profiling

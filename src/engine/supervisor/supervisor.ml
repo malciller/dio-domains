@@ -4,8 +4,7 @@
     Submodules:
     - Supervisor_connection: lifecycle, circuit breaker, shutdown
     - Supervisor_health: monitor loop, non-active asset monitor
-    - Supervisor_feeds: per-exchange WS setup, readiness gates, fees
-    - Supervisor_orders: order processing loop *)
+    - Supervisor_feeds: per-exchange WS setup, readiness gates, fees *)
 
 open Lwt.Infix
 
@@ -36,7 +35,6 @@ let restart = Supervisor_connection.restart
 let get_connection_opt = Supervisor_connection.get_connection_opt
 let get_connection = Supervisor_connection.get_connection
 let get_all_connections = Supervisor_connection.get_all_connections
-let stop_order_processing = Supervisor_connection.stop_order_processing
 let stop_all = Supervisor_connection.stop_all
 let section = "supervisor"
 
@@ -47,26 +45,11 @@ let start_monitoring () =
   Logging.info ~section "Starting connection supervisor";
   Supervisor_health.monitor_loop ();
   Supervisor_health.monitor_non_active_assets ();
-  Supervisor_orders.order_processing_loop ();
   let configs_with_fees, _auth_token =
     Lwt_main.run (Supervisor_feeds.initialize_feeds ())
   in
+  Dio_engine.Asset_auth.set_provider (fun () -> Token_store.get ());
   configs_with_fees
-;;
-
-(** Initializes [Order_executor]. Retrieves the stored auth token, or generates and stores
-    a fresh one if absent. *)
-let start_order_executor () : unit Lwt.t =
-  let _auth_token =
-    match Token_store.get () with
-    | Some token -> token
-    | None ->
-      Logging.warn ~section "No stored auth token found, generating new one";
-      let token = Lwt_main.run (Kraken.Kraken_generate_auth_token.get_token ()) in
-      Token_store.set (Some token);
-      token
-  in
-  Dio_engine.Order_executor.init
 ;;
 
 (* ------------------------------------------------------------------ *)
@@ -96,7 +79,7 @@ let oracle_heartbeat_interval = 10.0
 let oracle_connect_fn
   (conn : Supervisor_types.supervised_connection)
   ~(config : Oracle_runtime.runtime_config)
-  ~(trading : Dio_strategies.Strategy_common.trading_config list)
+  ~(trading : Dio_strategies.Strategy_types.trading_config list)
   ~(on_publish : string list -> Oracle_runtime.decision list -> unit)
   ()
   : unit Lwt.t
@@ -151,7 +134,7 @@ let oracle_connect_fn
     the supervisor adds the connection heartbeat. *)
 let start_oracle
   ~(config : Oracle_runtime.runtime_config)
-  ~(trading : Dio_strategies.Strategy_common.trading_config list)
+  ~(trading : Dio_strategies.Strategy_types.trading_config list)
   ~(on_publish : string list -> Oracle_runtime.decision list -> unit)
   ()
   =

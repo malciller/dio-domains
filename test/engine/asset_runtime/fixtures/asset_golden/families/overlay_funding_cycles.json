@@ -1,0 +1,30 @@
+{
+  "family": "overlay",
+  "description": "Overlay funding gate, hedge entry, and ROI take-profit close",
+  "steps": [
+    {
+      "events": [
+        {"kind": "book", "source": "market", "seq": 1, "bid": 100.0, "ask": 100.1, "ts_ns": 1000000000},
+        {"kind": "balance", "source": "account", "seq": 1, "base": 1.0, "quote": 1000.0, "ts_ns": 1000000000},
+        {"kind": "position", "source": "venue", "seq": 1, "inventory": 1.0, "entry_price": 100.0, "funding_apr": 0.01, "ts_ns": 2000000000}
+      ],
+      "expected": []
+    },
+    {
+      "events": [
+        {"kind": "position", "source": "venue", "seq": 2, "inventory": 1.0, "entry_price": 100.0, "funding_apr": 0.10, "ts_ns": 3000000000}
+      ],
+      "expected": [
+        {"op": "place", "symbol": "BTC-PERP", "side": "sell", "price": 100.0, "qty": 0.05}
+      ]
+    },
+    {
+      "events": [
+        {"kind": "book", "source": "market", "seq": 2, "bid": 92.95, "ask": 93.05, "ts_ns": 4000000000}
+      ],
+      "expected": [
+        {"op": "place", "symbol": "BTC-PERP", "side": "buy", "price": 93.05, "qty": 0.05}
+      ]
+    }
+  ]
+}

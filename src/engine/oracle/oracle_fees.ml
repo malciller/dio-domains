@@ -117,8 +117,8 @@ let resolved_fees ~(exchange : string) ~(symbol : string) ~(testnet : bool)
 (** Enrich a trading_config with the exchange maker/taker fee, stored on the config and in
     the shared Fee_cache. An explicit config.json "maker_fee"/"taker_fee" wins. Offline
     mode uses the venue [default_fees] with a warning and no network. *)
-let enrich (tc : Dio_strategies.Strategy_common.trading_config) ~(offline : bool)
-  : Dio_strategies.Strategy_common.trading_config Lwt.t
+let enrich (tc : Dio_strategies.Strategy_types.trading_config) ~(offline : bool)
+  : Dio_strategies.Strategy_types.trading_config Lwt.t
   =
   match tc.maker_fee, tc.taker_fee with
   | Some maker, _ ->

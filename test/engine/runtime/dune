@@ -1,0 +1,51 @@
+(test
+ (name test_runtime_ipc)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_ring)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_scheduler)
+ (libraries dio.runtime alcotest))
+
+(test
+ (name test_runtime_executor)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_migration)
+ (libraries dio.runtime alcotest))
+
+(test
+ (name test_runtime_process)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_checkpoint)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_placement)
+ (libraries dio.runtime alcotest))
+
+(test
+ (name test_runtime_outbox)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_parametric)
+ (libraries dio.runtime alcotest))
+
+(test
+ (name test_runtime_recovery)
+ (libraries dio.runtime alcotest))
+
+(test
+ (name test_runtime_process_v2)
+ (libraries dio.runtime alcotest unix))
+
+(test
+ (name test_runtime_executor_process)
+ (libraries dio.runtime alcotest unix))

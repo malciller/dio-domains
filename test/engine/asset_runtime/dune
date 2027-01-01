@@ -1,0 +1,48 @@
+(test
+ (name test_asset_task)
+ (libraries dio.asset_runtime dio.runtime dio.strategies dio.yojson alcotest unix))
+
+(test
+ (name test_asset_driver)
+ (libraries dio.asset_runtime dio.runtime alcotest unix))
+
+(test
+ (name test_asset_feed)
+ (libraries dio.asset_runtime dio.runtime alcotest unix))
+
+(test
+ (name test_asset_parity)
+ (libraries dio.asset_runtime dio.runtime alcotest))
+
+(test
+ (name test_asset_sim)
+ (libraries dio.asset_runtime dio.runtime alcotest))
+
+(test
+ (name test_asset_production)
+ (libraries dio.engine dio.asset_runtime dio.runtime dio.strategies dio.yojson dio.exchange dio.lwt dio.lwt.unix alcotest unix)
+ (deps ../../../bin/executor.exe ../../../bin/lane.exe)
+ (action
+  (setenv DIO_LANE_BIN %{exe:../../../bin/lane.exe}
+   (setenv DIO_EXECUTOR_BIN %{exe:../../../bin/executor.exe}
+    (run %{test})))))
+
+(test
+ (name test_asset_executor_service)
+ (libraries dio.engine dio.asset_runtime dio.runtime alcotest unix)
+ (deps ../../../bin/executor.exe)
+ (action
+  (setenv DIO_EXECUTOR_BIN %{exe:../../../bin/executor.exe}
+   (run %{test}))))
+
+(test
+ (name test_asset_golden)
+ (modules test_asset_golden golden_replay)
+ (libraries dio.engine dio.asset_runtime dio.runtime dio.strategies dio.yojson alcotest unix)
+ (deps (source_tree fixtures)))
+
+(test
+ (name test_asset_golden_families)
+ (modules test_asset_golden_families)
+ (libraries dio.engine dio.asset_runtime dio.runtime dio.strategies dio.yojson alcotest unix)
+ (deps (source_tree fixtures)))

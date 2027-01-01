@@ -1,10 +1,12 @@
 (subdir engine/concurrency)
 
+(subdir engine/runtime)
+
+(subdir engine/asset_runtime)
+
 (subdir engine/latency_profiling)
 
 (subdir engine/logging)
-
-(subdir engine/order_executor)
 
 (subdir engine/strategies)
 

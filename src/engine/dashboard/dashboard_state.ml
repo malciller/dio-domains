@@ -3,7 +3,24 @@
 
 module Exchange = Dio_exchange.Exchange_intf
 module Fear_and_greed = Cmc.Fear_and_greed
-module Sell_orders = Dio_strategies.Strategy_sell_orders
+module Asset_types = Dio_asset_runtime.Asset_types
+
+let strategy_userref_grid = 1
+let strategy_userref_mm = 2
+let strategy_userref_carry = 3
+
+let is_grid_order = function
+  | Some r -> r = strategy_userref_grid || r = 0
+  | None -> true
+;;
+
+let order_owner = function
+  | Some r when r = strategy_userref_grid || r = 0 -> "grid"
+  | Some r when r = strategy_userref_carry -> "carry"
+  | Some r when r = strategy_userref_mm -> "mm"
+  | Some _ -> "other"
+  | None -> "grid"
+;;
 
 (** Cached engine start time. Set once by the server at startup. *)
 let engine_start_time = ref 0.0
@@ -80,16 +97,20 @@ let json_of_domains () =
 
 (* Strategy state: Grid *)
 
-(* Concurrency: this encoder reads grid strategy state without a lock, from the dashboard
-   server (main domain), while the symbol's asset domain mutates it. The asset domain is
-   the sole writer (order callbacks are queued lifecycle events). Benign under OCaml 5:
-   every field read is a word-sized slot swapped atomically (boxed immutable floats,
-   pointer options/strings) or an immutable list replaced wholesale, so a reader sees the
-   old or new value, never a torn mix; no update can be lost (readers do no
-   read-modify-write). Do not add locking here: blocking the dashboard on a full strategy
-   cycle trades a cosmetic race for a real stall. *)
-let json_of_grid_strategy exchange symbol =
-  let state = Dio_strategies.Strategy_api.get_strategy_state symbol in
+let strategy_mid (state : Asset_types.t) =
+  match state.book with
+  | Some (bid, ask, _) when Float.is_finite bid && Float.is_finite ask ->
+    (bid +. ask) /. 2.0
+  | _ -> nan
+;;
+
+let file_state_float (state : Asset_types.t) key default =
+  match List.assoc_opt key state.strat.file_state with
+  | Some v -> v
+  | None -> default
+;;
+
+let json_of_grid_state ~exchange ~(config : Asset_types.config) (state : Asset_types.t) =
   let exch = Exchange.Types.exchange_of_string exchange in
   let market_is_closed =
     match exch with
@@ -97,97 +118,177 @@ let json_of_grid_strategy exchange symbol =
     | Alpaca -> not (Alpaca.Market_hours.is_market_open ())
     | _ -> false
   in
-  (* Sell set for the SELLS count. The venue feed alone is insufficient: Kraken's
-     open-order cache can drop a resting sell (reported 0 pending while the order rested).
-     The in-flight ledger is armed at dispatch and kept across feed gaps, so union it with
-     the feed, deduped by order id (the feed wins, its remaining qty is fresher). Same
-     count, no new column. *)
-  let sell_orders =
-    let seen = Hashtbl.create 16 in
-    let from_feed =
-      List.filter
-        (fun (oid, _, _) ->
-          if Hashtbl.mem seen oid
-          then false
-          else (
-            Hashtbl.replace seen oid ();
-            true))
-        (Sell_orders.to_list state.open_sell_orders)
-    in
-    let from_ledger =
-      Hashtbl.fold
-        (fun oid c acc ->
-          if Hashtbl.mem seen oid
-          then acc
-          else (
-            Hashtbl.replace seen oid ();
-            ( oid
-            , c.Dio_strategies.Strategy_api.sc_price
-            , c.Dio_strategies.Strategy_api.sc_qty )
-            :: acc))
-        state.sell_commitments
-        []
-    in
-    from_feed @ from_ledger
+  let seen = Hashtbl.create 16 in
+  let sell_orders = ref [] in
+  let add_sell (oid, price, qty) =
+    if oid <> "" && not (Hashtbl.mem seen oid)
+    then (
+      Hashtbl.replace seen oid ();
+      sell_orders := !sell_orders @ [ oid, price, qty ])
   in
-  (* Pre-scan: the strategy set is empty while the asset domain is still starting. Read
-     the venue's grid sells so the panel does not report a false 0. *)
-  let sell_orders =
-    if state.open_orders_scan_valid
-    then sell_orders
-    else (
-      let seen = Hashtbl.create 16 in
-      List.iter (fun (oid, _, _) -> Hashtbl.replace seen oid ()) sell_orders;
-      let from_venue =
-        match Exchange.Registry.get exchange with
-        | None -> []
-        | Some (module Ex) ->
-          (try
-             Ex.get_open_orders ~symbol
-             |> List.filter_map (fun (o : Exchange.Types.open_order) ->
-               if o.side = Exchange.Types.Sell
-                  && o.remaining_qty > 0.0
-                  && Dio_strategies.Strategy_common.is_grid_order o.user_ref
-                  && not (Hashtbl.mem seen o.order_id)
-               then (
-                 Hashtbl.replace seen o.order_id ();
-                 Some
-                   (o.order_id, Option.value o.limit_price ~default:0.0, o.remaining_qty))
-               else None)
-           with
-           | _ -> [])
-      in
-      sell_orders @ from_venue)
+  List.iter
+    (fun (o : Asset_types.order) ->
+      if o.side = Asset_types.Sell
+         && (o.status = Asset_types.Open || o.status = Asset_types.Pending_accept)
+      then (
+        let oid =
+          match o.venue_order_id with
+          | Some id -> id
+          | None -> Printf.sprintf "v2-%Ld" o.effect_id
+        in
+        add_sell (oid, o.price, o.remaining)))
+    state.open_orders;
+  List.iter
+    (fun (e : Asset_types.outbox_entry) ->
+      match e.intent with
+      | Place { side = Dio_runtime.Runtime_protocol.Sell; price; qty; _ } ->
+        add_sell (Printf.sprintf "pending-%Ld" e.effect_id, price, qty)
+      | Amend { order_id; price; qty; _ } ->
+        if List.exists
+             (fun (o : Asset_types.order) ->
+               match o.venue_order_id with
+               | Some oid -> String.equal oid order_id && o.side = Asset_types.Sell
+               | None -> false)
+             state.open_orders
+        then add_sell (order_id, price, qty)
+      | _ -> ())
+    state.outbox;
+  (* Pre-scan: union the venue's grid sells so startup and feed gaps do not report a
+     false 0. Shared order ids dedup against the task's own order model. *)
+  (match Exchange.Registry.get exchange with
+   | None -> ()
+   | Some (module Ex) ->
+     (try
+        Ex.get_open_orders ~symbol:config.Asset_types.symbol
+        |> List.iter (fun (o : Exchange.Types.open_order) ->
+          if o.side = Exchange.Types.Sell
+             && o.remaining_qty > 0.0
+             && is_grid_order o.user_ref
+          then
+            add_sell
+              (o.order_id, Option.value o.limit_price ~default:0.0, o.remaining_qty))
+      with
+      | _ -> ()));
+  let open_buy =
+    List.find_opt
+      (fun (o : Asset_types.order) ->
+        o.side = Asset_types.Buy
+        && (o.status = Asset_types.Open || o.status = Asset_types.Pending_accept))
+      state.open_orders
+  in
+  let outbox_buy =
+    List.find_map
+      (fun (e : Asset_types.outbox_entry) ->
+        match e.intent with
+        | Place { side = Dio_runtime.Runtime_protocol.Buy; price; _ } ->
+          Some (price, e.effect_id)
+        | _ -> None)
+      state.outbox
+  in
+  let last_buy_price =
+    match open_buy with
+    | Some o -> Some o.price
+    | None ->
+      (match outbox_buy with
+       | Some (price, _) -> Some price
+       | None -> state.strat.last_buy_limit)
+  in
+  let last_buy_id =
+    match open_buy with
+    | Some o -> o.venue_order_id
+    | None -> None
+  in
+  let proto_side = function
+    | Asset_types.Buy -> Dio_runtime.Runtime_protocol.Buy
+    | Asset_types.Sell -> Dio_runtime.Runtime_protocol.Sell
+  in
+  let outbox_has_place side =
+    List.exists
+      (fun (e : Asset_types.outbox_entry) ->
+        match e.intent with
+        | Place { side = s; _ } -> s = side
+        | _ -> false)
+      state.outbox
+  in
+  let side_inflight_side side =
+    List.exists
+      (fun (o : Asset_types.order) ->
+        o.side = side && o.status = Asset_types.Pending_accept)
+      state.open_orders
+    || outbox_has_place (proto_side side)
+  in
+  let inflight_buy = side_inflight_side Asset_types.Buy in
+  let inflight_sell = side_inflight_side Asset_types.Sell in
+  let reserved_quote =
+    match List.assoc_opt "quote.reserved" state.strat.file_state with
+    | Some v when Float.is_finite v && v <> 0.0 -> v
+    | _ -> state.strat.reserved_quote
+  in
+  let mid = strategy_mid state in
+  let exposure_high =
+    match config.max_exposure with
+    | Some cap when Float.is_finite cap && Float.is_finite mid && mid > 0.0 ->
+      state.position_base *. mid >= cap
+    | _ -> false
+  in
+  let last_buy_fill_price =
+    match List.rev state.strat.buy_lots with
+    | (price, _) :: _ -> Some price
+    | [] -> None
   in
   `Assoc
     [ "type", `String "Ladder"
-    ; "buy_price", json_of_float_opt state.last_buy_order_price
-    ; "buy_qty", `Float state.grid_qty
-    ; "buy_id", json_of_string_opt state.last_buy_order_id
+    ; "buy_price", json_of_float_opt last_buy_price
+    ; "buy_qty", `Float config.qty
+    ; "buy_id", json_of_string_opt last_buy_id
     ; ( "sell_orders"
       , `List
           (List.map
              (fun (oid, price, qty) ->
                `Assoc [ "id", `String oid; "price", `Float price; "qty", `Float qty ])
-             sell_orders) )
-    ; "sell_count", `Int (List.length sell_orders)
-    ; "accumulated_profit", `Float state.accumulated_profit
-    ; "profit_since_skim", `Float state.profit_since_skim
-    ; "reserved_base", `Float state.reserved_base
-    ; "reserved_quote", `Float state.reserved_quote
-    ; "capital_low", `Bool state.capital_low
-    ; "exposure_high", `Bool state.exposure_high
+             !sell_orders) )
+    ; "sell_count", `Int (List.length !sell_orders)
+    ; "accumulated_profit", `Float state.strat.accumulated_profit
+    ; "profit_since_skim", `Float state.strat.profit_since_skim
+    ; "reserved_base", `Float state.strat.reserved_base
+    ; "reserved_quote", `Float reserved_quote
+    ; "capital_low", `Bool (file_state_float state "capital.low" 0.0 <> 0.0)
+    ; "exposure_high", `Bool exposure_high
     ; "market_is_closed", `Bool market_is_closed
-    ; "asset_low", `Bool state.asset_low
-    ; "inflight_buy", `Bool state.inflight_buy
-    ; "inflight_sell", `Bool state.inflight_sell
-    ; "last_buy_fill", json_of_float_opt state.last_buy_fill_price
-    ; "last_sell_fill", json_of_float_opt state.last_sell_fill_price
-    ; "pending_count", `Int (List.length state.pending_orders)
-    ; "grid_qty", `Float state.grid_qty
-    ; "maker_fee", `Float state.maker_fee
-    ; "taker_fee", `Float state.taker_fee
+    ; "asset_low", `Bool (file_state_float state "asset.low" 0.0 <> 0.0)
+    ; "inflight_buy", `Bool inflight_buy
+    ; "inflight_sell", `Bool inflight_sell
+    ; "last_buy_fill", json_of_float_opt last_buy_fill_price
+    ; "last_sell_fill", `Null
+    ; "pending_count", `Int (List.length state.outbox)
+    ; "grid_qty", `Float config.qty
+    ; "maker_fee", `Float config.maker_fee
+    ; "taker_fee", `Float config.taker_fee
     ]
+;;
+
+let json_of_grid_strategy exchange symbol =
+  match
+    Dio_engine.Domain_spawner.get_asset_runtime_state ~exchange ~symbol
+  with
+  | Some (config, state) -> json_of_grid_state ~exchange ~config state
+  | None ->
+    (* Controller not running (startup/offline tooling): render an empty ladder from
+       the default config rather than consulting a separate state registry. *)
+    let base, quote =
+      match String.split_on_char '/' symbol with
+      | [ base; quote ] when base <> "" && quote <> "" -> base, quote
+      | _ -> symbol, "USD"
+    in
+    let config =
+      Asset_types.default_config
+        ~exchange
+        ~symbol
+        ~base_asset:base
+        ~quote_asset:quote
+    in
+    let state = Asset_types.initial ~id:symbol config in
+    json_of_grid_state ~exchange ~config state
 ;;
 
 (* Per-symbol market data *)
@@ -323,7 +424,7 @@ let json_of_market_data exchange symbol base_asset quote_currency =
                [ "id", `String o.order_id
                ; "price", `Float (Option.value o.limit_price ~default:0.0)
                ; "qty", `Float o.remaining_qty
-               ; "owner", `String (Dio_strategies.Strategy_common.order_owner o.user_ref)
+               ; "owner", `String (order_owner o.user_ref)
                ])
            exch_buy_orders)
     in
@@ -335,7 +436,7 @@ let json_of_market_data exchange symbol base_asset quote_currency =
                [ "id", `String o.order_id
                ; "price", `Float (Option.value o.limit_price ~default:0.0)
                ; "qty", `Float o.remaining_qty
-               ; "owner", `String (Dio_strategies.Strategy_common.order_owner o.user_ref)
+               ; "owner", `String (order_owner o.user_ref)
                ])
            exch_sell_orders)
     in
@@ -793,7 +894,7 @@ let json_of_perp ~exchange ~coin =
                  ; "price", `Float price
                  ; "qty", `Float o.remaining_qty
                  ; ( "owner"
-                   , `String (Dio_strategies.Strategy_common.order_owner o.user_ref) )
+                   , `String (order_owner o.user_ref) )
                  ])
            | _ -> None))
     in
@@ -1416,7 +1517,7 @@ let build_snapshot () =
                            ; "qty", `Float o.remaining_qty
                            ; ( "owner"
                              , `String
-                                 (Dio_strategies.Strategy_common.order_owner o.user_ref) )
+                                 (order_owner o.user_ref) )
                            ])
                        sell_orders)
                 in
