@@ -1552,6 +1552,21 @@ let asset_domain_worker
     (* The first execution scan replays the feed's snapshot. Generic overlay instances
        must not treat those historical fills as new spot sells. *)
     let startup_replay = ref true in
+    (* Terminal fills dispatched to generic overlays in this process. Covers feeds that
+       forget evicted fills; 4096 exceeds the largest venue snapshot window. *)
+    let overlay_filled_orders : (string, unit) Hashtbl.t = Hashtbl.create 128 in
+    let overlay_filled_orders_queue : string Queue.t = Queue.create () in
+    let remember_overlay_filled_order order_id =
+      if (not (String.equal order_id ""))
+         && not (Hashtbl.mem overlay_filled_orders order_id)
+      then (
+        Hashtbl.replace overlay_filled_orders order_id ();
+        Queue.push order_id overlay_filled_orders_queue;
+        if Hashtbl.length overlay_filled_orders > 4096
+        then (
+          let oldest = Queue.pop overlay_filled_orders_queue in
+          Hashtbl.remove overlay_filled_orders oldest))
+    in
     let orderbook_read_pos = ref 0 in
     (* Latest market data derived from consumed ring buffer events *)
     let current_price = ref nan in
@@ -3669,6 +3684,12 @@ let asset_domain_worker
         let dispatch_generic_overlay_fill (event : Types.execution_event) =
           if overlay_instances <> [] && event.order_status = Types.Filled
           then (
+            let duplicate_fill =
+              (not (String.equal event.order_id ""))
+              && Hashtbl.mem overlay_filled_orders event.order_id
+            in
+            let is_replay = !startup_replay || duplicate_fill in
+            remember_overlay_filled_order event.order_id;
             if event.market = Types.Spot && event.side = Types.Sell
             then
               Logging.info_f
@@ -3678,7 +3699,7 @@ let asset_domain_worker
                 asset_with_fees.symbol
                 event.filled_qty
                 event.order_id
-                !startup_replay
+                is_replay
             else
               Logging.debug_f
                 ~section
@@ -3688,7 +3709,7 @@ let asset_domain_worker
                 (Types.string_of_market event.market)
                 event.filled_qty
                 event.order_id
-                !startup_replay;
+                is_replay;
             let fill_seq =
               let seq = !overlay_fill_seq in
               incr overlay_fill_seq;
@@ -3719,7 +3740,7 @@ let asset_domain_worker
               ; "timestamp", Dio_strategies.Strategy_expr.V_float event.timestamp
               ; ( "is_replay"
                 , Dio_strategies.Strategy_expr.V_float
-                    (if !startup_replay then 1.0 else 0.0) )
+                    (if is_replay then 1.0 else 0.0) )
               ]
             in
             (* A spot fill changes the sale-funded target, so evaluate the strategy now.
@@ -4178,8 +4199,8 @@ let asset_domain_worker
               asset_with_fees.symbol);
         exec_read_pos := new_pos;
         save_exec_position exec_key new_pos;
-        exec_checked := true);
-      startup_replay := false;
+        exec_checked := true;
+        startup_replay := false);
       let t3 = if latency_this_cycle then Monotonic_clock.now_ns () else 0 in
       (* GATE: the whole t2 -> t3 wall span. Lifecycle drain, carry lookup,
          gate/halt/reclaim checks, oracle apply and overlay setup sit between the
@@ -4247,6 +4268,7 @@ let asset_domain_worker
                    ());
           exec_ready := true;
           exec_ready_cycle := !cycle_count;
+          startup_replay := false;
           (* Mark startup replay complete to ungate profit calculation *)
           if is_grid_strategy
           then

@@ -132,10 +132,100 @@ type execution_event =
 module RingBuffer = Concurrency.Ring_buffer.RingBuffer
 [@@ocaml.doc " Lock-free ring buffer used for execution event storage. "]
 
-let max_processed_tids = 256
+let max_processed_tids = 4096
 [@@ocaml.doc
-  " Maximum trade IDs retained per symbol for deduplication. Eviction follows FIFO order\n\
-  \    when the cap is exceeded. "]
+  " Maximum trade IDs retained per symbol for deduplication. The venue's userFills\n\
+  \    snapshot is capped at 2000 fills, so retaining 4096 by venue fill time keeps every\n\
+  \    fill that can reappear in a reconnect snapshot. Eviction drops the oldest venue\n\
+  \    fill timestamp, not insertion order (snapshots arrive newest-first). "]
+;;
+
+type fill_time_heap =
+  { mutable tids : int64 array
+  ; mutable times : Float.Array.t
+  ; mutable len : int
+  }
+[@@ocaml.doc " Min-heap of processed trade IDs ordered by venue fill time. "]
+
+let heap_create () =
+  { tids = Array.make 16 0L; times = Float.Array.make 16 0.0; len = 0 }
+;;
+
+let heap_grow h =
+  let cap = Array.length h.tids in
+  let new_cap =
+    if cap >= max_processed_tids
+    then max_processed_tids + 1
+    else min (max_processed_tids + 1) (cap * 2)
+  in
+  let tids = Array.make new_cap 0L in
+  let times = Float.Array.make new_cap 0.0 in
+  Array.blit h.tids 0 tids 0 h.len;
+  Float.Array.blit h.times 0 times 0 h.len;
+  h.tids <- tids;
+  h.times <- times
+;;
+
+let heap_push h tid time =
+  if h.len = Array.length h.tids then heap_grow h;
+  let rec up i =
+    if i = 0
+    then 0
+    else (
+      let parent = (i - 1) lsr 1 in
+      let parent_time = Float.Array.get h.times parent in
+      if parent_time > time
+      then (
+        Float.Array.set h.times i parent_time;
+        h.tids.(i) <- h.tids.(parent);
+        up parent)
+      else i)
+  in
+  let i = up h.len in
+  Float.Array.set h.times i time;
+  h.tids.(i) <- tid;
+  h.len <- h.len + 1
+;;
+
+let heap_pop_min h =
+  let oldest_tid = h.tids.(0) in
+  let last = h.len - 1 in
+  h.len <- last;
+  if last = 0
+  then (
+    h.tids.(0) <- 0L;
+    Float.Array.set h.times 0 0.0)
+  else (
+    let last_tid = h.tids.(last) in
+    let last_time = Float.Array.get h.times last in
+    h.tids.(last) <- 0L;
+    let rec down i =
+      let left = (2 * i) + 1 in
+      if left >= last
+      then (
+        h.tids.(i) <- last_tid;
+        Float.Array.set h.times i last_time)
+      else (
+        let right = left + 1 in
+        let left_time = Float.Array.get h.times left in
+        let child, child_time =
+          if right < last
+          then (
+            let right_time = Float.Array.get h.times right in
+            if right_time < left_time then right, right_time else left, left_time)
+          else left, left_time
+        in
+        if child_time < last_time
+        then (
+          h.tids.(i) <- h.tids.(child);
+          Float.Array.set h.times i child_time;
+          down child)
+        else (
+          h.tids.(i) <- last_tid;
+          Float.Array.set h.times i last_time))
+    in
+    down 0);
+  oldest_tid
 ;;
 
 type store =
@@ -164,10 +254,10 @@ type store =
           forcing\n\
          \      the consumer to do a full rescan. "]
   ; ready : bool Atomic.t
-  ; processed_tids : (int64, float) Hashtbl.t
-       [@ocaml.doc " trade_id to arrival_time mapping for deduplication. "]
-  ; processed_tids_queue : int64 Queue.t
-       [@ocaml.doc " FIFO eviction queue for processed trade IDs. "]
+  ; processed_tids : (int64, unit) Hashtbl.t
+       [@ocaml.doc " Processed trade IDs, for deduplication membership. "]
+  ; processed_tids_heap : fill_time_heap
+       [@ocaml.doc " Min-heap of [processed_tids] keyed by venue fill time. "]
   ; orders_mutex : Mutex.t
   ; tids_mutex : Mutex.t
   }
@@ -346,7 +436,7 @@ let get_symbol_store symbol =
           ; changes_overflow = Atomic.make false
           ; ready = Atomic.make (Atomic.get _startup_snapshot_done)
           ; processed_tids = Hashtbl.create 32
-          ; processed_tids_queue = Queue.create ()
+          ; processed_tids_heap = heap_create ()
           ; orders_mutex = Mutex.create ()
           ; tids_mutex = Mutex.create ()
           }
@@ -662,8 +752,7 @@ let open_buy_quote ~quote =
          quoting)
 ;;
 
-let cleanup_stale_orders () =
-  let now = Unix.gettimeofday () in
+let cleanup_stale_orders ?(now = Unix.gettimeofday ()) () =
   let stale_threshold = 24.0 *. 3600.0 in
   let stale_orders = ref [] in
   let all_symbols = get_all_symbols () in
@@ -720,43 +809,15 @@ let cleanup_stale_orders () =
   if bl_removed > 0
   then
     Logging.debug_f ~section "Cleaned up %d stale amendment blacklist entries" bl_removed;
-  List.iter
-    (fun symbol ->
-      let store = get_symbol_store symbol in
-      Mutex.lock store.tids_mutex;
-      let tids_to_remove = ref [] in
-      Hashtbl.iter
-        (fun tid arrival_time ->
-          if now -. arrival_time > 600.0 then tids_to_remove := tid :: !tids_to_remove)
-        store.processed_tids;
-      List.iter (Hashtbl.remove store.processed_tids) !tids_to_remove;
-      let original_queue_len = Queue.length store.processed_tids_queue in
-      if original_queue_len > 0
-      then (
-        let temp = Queue.create () in
-        Queue.iter
-          (fun tid -> if Hashtbl.mem store.processed_tids tid then Queue.push tid temp)
-          store.processed_tids_queue;
-        Queue.clear store.processed_tids_queue;
-        Queue.transfer temp store.processed_tids_queue);
-      let tids_removed = List.length !tids_to_remove in
-      Mutex.unlock store.tids_mutex;
-      if tids_removed > 0
-      then
-        Logging.debug_f
-          ~section
-          "Cleaned %d stale processed_tids for %s"
-          tids_removed
-          symbol)
-    all_symbols;
   Mutex.lock order_index_mutex;
   Fun.protect
     ~finally:(fun () -> Mutex.unlock order_index_mutex)
     (fun () -> ignore (Concurrency.Fifo_index.trim_queue order_to_symbol))
 [@@ocaml.doc
   " Periodic safety cleanup. Removes stale orders (>24h), expired amendment blacklist\n\
-  \    entries (>30s), stale processed trade IDs (>10min), and orphaned entries from the\n\
-  \    order_to_symbol eviction queue. "]
+  \    entries (>30s), and orphaned entries from the order_to_symbol eviction queue.\n\
+  \    Processed trade IDs are retained for the process lifetime (bounded by\n\
+  \    [max_processed_tids] by venue fill time), so reconnect snapshots cannot replay them. "]
 ;;
 
 let clear_all_open_orders () =
@@ -1437,20 +1498,16 @@ let process_user_events data_json =
             | _ -> Unix.gettimeofday ()
           in
           let store = get_symbol_store symbol in
-          let now = Unix.gettimeofday () in
           Mutex.lock store.tids_mutex;
           let already_processed = Hashtbl.mem store.processed_tids tid in
           if not already_processed
           then (
-            Hashtbl.replace store.processed_tids tid now;
-            Queue.push tid store.processed_tids_queue;
-            while Hashtbl.length store.processed_tids > max_processed_tids do
-              if Queue.is_empty store.processed_tids_queue
-              then ignore (Hashtbl.length store.processed_tids)
-              else (
-                let oldest = Queue.pop store.processed_tids_queue in
-                Hashtbl.remove store.processed_tids oldest)
-            done);
+            Hashtbl.replace store.processed_tids tid ();
+            heap_push store.processed_tids_heap tid action_time;
+            if Hashtbl.length store.processed_tids > max_processed_tids
+            then (
+              let oldest_id = heap_pop_min store.processed_tids_heap in
+              Hashtbl.remove store.processed_tids oldest_id));
           Mutex.unlock store.tids_mutex;
           if not already_processed
           then (

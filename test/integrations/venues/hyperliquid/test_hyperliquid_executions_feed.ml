@@ -571,6 +571,126 @@ let test_open_orders_snapshot_does_not_cancel_newer_local_order () =
     (Option.is_some (Hyperliquid.Executions_feed.get_open_order symbol "raced-1"))
 ;;
 
+let user_fill_json ~coin ~oid ~tid ~time_ms ~px ~sz =
+  `Assoc
+    [ "coin", `String coin
+    ; "oid", `Int oid
+    ; "px", `String px
+    ; "sz", `String sz
+    ; "side", `String "B"
+    ; "time", `Int time_ms
+    ; "dir", `String "Close Short"
+    ; "closedPnl", `String "0.42"
+    ; "fee", `String "0.01"
+    ; "tid", `Int tid
+    ]
+;;
+
+let user_fills fills =
+  `Assoc
+    [ "channel", `String "userFills"
+    ; "data", `Assoc [ "fills", `List fills ]
+    ]
+;;
+
+let user_fill ~coin ~oid ~tid ~time_ms ~px ~sz =
+  user_fills [ user_fill_json ~coin ~oid ~tid ~time_ms ~px ~sz ]
+;;
+
+let test_replayed_tid_survives_cleanup () =
+  let symbol = "REPLAYQ/USDC" in
+  Hyperliquid.Executions_feed.initialize [ symbol ];
+  let now_ms = int_of_float (Unix.gettimeofday () *. 1000.0) in
+  let payload = user_fill ~coin:symbol ~oid:910_001 ~tid:910_001 ~time_ms:now_ms ~px:"100.0" ~sz:"1.0" in
+  Hyperliquid.Executions_feed.process_market_data payload;
+  let pos = Hyperliquid.Executions_feed.get_current_position symbol in
+  Alcotest.(check bool) "initial fill recorded" true (pos > 0);
+  (* A reconnect snapshot arrives long after the dedup entry was first stored. The tid
+     must still be remembered or the old fill is replayed into the strategy ring. *)
+  Hyperliquid.Executions_feed.cleanup_stale_orders
+    ~now:(Unix.gettimeofday () +. 3600.0)
+    ();
+  Hyperliquid.Executions_feed.process_market_data payload;
+  Alcotest.(check int)
+    "cleanup does not forget processed fill"
+    pos
+    (Hyperliquid.Executions_feed.get_current_position symbol)
+;;
+
+let test_processed_tid_covers_snapshot_window () =
+  let symbol = "REPLAYW/USDC" in
+  Hyperliquid.Executions_feed.initialize [ symbol ];
+  let base_ms = int_of_float ((Unix.gettimeofday () -. 3600.0) *. 1000.0) in
+  for i = 0 to 299 do
+    Hyperliquid.Executions_feed.process_market_data
+      (user_fill
+         ~coin:symbol
+         ~oid:(920_000 + i)
+         ~tid:(920_000 + i)
+         ~time_ms:(base_ms + i)
+         ~px:"100.0"
+         ~sz:"1.0")
+  done;
+  let pos = Hyperliquid.Executions_feed.get_current_position symbol in
+  Hyperliquid.Executions_feed.process_market_data
+    (user_fill
+       ~coin:symbol
+       ~oid:920_000
+       ~tid:920_000
+       ~time_ms:base_ms
+       ~px:"100.0"
+       ~sz:"1.0");
+  Alcotest.(check int)
+    "old fill remains deduplicated beyond the old 256-entry cap"
+    pos
+    (Hyperliquid.Executions_feed.get_current_position symbol)
+;;
+
+let test_processed_tid_evicts_oldest_venue_time () =
+  let symbol = "REPLAYE/USDC" in
+  Hyperliquid.Executions_feed.initialize [ symbol ];
+  let count = 4097 in
+  let base_ms = int_of_float ((Unix.gettimeofday () -. 3600.0) *. 1000.0) in
+  (* Newest-first, as a reconnect snapshot delivers fills. *)
+  let fills =
+    List.init count (fun i ->
+      let n = count - 1 - i in
+      user_fill_json
+        ~coin:symbol
+        ~oid:(930_000 + n)
+        ~tid:(930_000 + n)
+        ~time_ms:(base_ms + n)
+        ~px:"100.0"
+        ~sz:"1.0")
+  in
+  Hyperliquid.Executions_feed.process_market_data (user_fills fills);
+  let pos = Hyperliquid.Executions_feed.get_current_position symbol in
+  Hyperliquid.Executions_feed.process_market_data
+    (user_fill
+       ~coin:symbol
+       ~oid:934_096
+       ~tid:934_096
+       ~time_ms:(base_ms + 4096)
+       ~px:"100.0"
+       ~sz:"1.0");
+  Alcotest.(check int)
+    "newest tid retained"
+    pos
+    (Hyperliquid.Executions_feed.get_current_position symbol);
+  Hyperliquid.Executions_feed.process_market_data
+    (user_fill
+       ~coin:symbol
+       ~oid:930_000
+       ~tid:930_000
+       ~time_ms:base_ms
+       ~px:"100.0"
+       ~sz:"1.0");
+  Alcotest.(check bool)
+    "oldest tid evicted"
+    true
+    (Hyperliquid.Executions_feed.get_current_position symbol > pos)
+;;
+
 let () =
   Alcotest.run
     "Hyperliquid Executions Feed"
@@ -613,6 +733,18 @@ let () =
             "spot fill reports no PnL"
             `Quick
             test_spot_fill_has_no_realized_pnl
+        ; Alcotest.test_case
+            "replayed tid survives reconnect cleanup"
+            `Quick
+            test_replayed_tid_survives_cleanup
+        ; Alcotest.test_case
+            "processed tids cover the snapshot window"
+            `Quick
+            test_processed_tid_covers_snapshot_window
+        ; Alcotest.test_case
+            "processed tid eviction drops oldest venue time"
+            `Quick
+            test_processed_tid_evicts_oldest_venue_time
         ] )
     ]
 ;;
